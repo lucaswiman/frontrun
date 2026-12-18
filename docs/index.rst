@@ -8,18 +8,16 @@ Frontrun Documentation
 
 Deterministic concurrency testing for Python.
 
-Race conditions are hard to test because they depend on timing. A test that
-passes 95% of the time is worse than a test that always fails, because it
-breeds false confidence. Frontrun replaces timing-dependent thread interleaving
-with deterministic scheduling, so race conditions either always happen or
-never happen. Free-threaded Python (3.14t, 3.15t) raises the stakes: races the
-GIL kept narrow become real, and frontrun --- which supports free-threaded
-builds --- exists to enumerate those interleavings and prove which one is buggy.
+Frontrun lets you test how threads, asyncio tasks, or Python processes
+interleave. Write an invariant and let the scheduler look for an ordering
+that breaks it. For example, the :doc:`quickstart` shows exactly how two
+threads can lose an increment. You can run the same test on standard
+and free-threaded Python (3.14t and 3.15t).
 
 Four approaches, in order of decreasing interpretability:
 
-1. **DPOR** --- systematic exploration of every meaningfully different
-   interleaving, with causal conflict analysis.
+1. **DPOR** --- systematic exploration of conflicting operations
+   within the search bounds, with causal conflict analysis.
 2. **Bytecode exploration** --- random opcode-level schedules that often find
    races very efficiently, including races invisible to DPOR.
 3. **Marker schedule exploration** --- exhaustive exploration of all
@@ -49,7 +47,7 @@ choice — see :doc:`virtual_clock`.
    dpor_guide
    dpor
    vector-clocks
-   search
+   search_strategies
    examples
    orm_race
    sql-technical-details
@@ -64,9 +62,8 @@ choice — see :doc:`virtual_clock`.
 Getting Started
 ---------------
 
-The front door is :func:`frontrun.explore` --- point it at shared state, some
-workers, and an invariant, and DPOR explores every meaningfully different
-interleaving, no annotations needed:
+Pass a state factory, workers, and an invariant to :func:`frontrun.explore`.
+The default DPOR search looks for a schedule that violates the invariant.
 
 .. code-block:: python
 

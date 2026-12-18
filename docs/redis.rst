@@ -15,7 +15,7 @@ Consider two threads operating on the same Redis server.  Thread A executes:
 
 .. code-block:: python
 
-   val = r.get("counter")      # reads key "counter"
+   val = int(r.get("counter")) # reads key "counter"
    r.set("counter", val + 1)   # writes key "counter"
 
 Thread B executes:
@@ -54,15 +54,16 @@ commands like ``FLUSHDB``.  The parser covers all major Redis command groups:
 - Pub/Sub: ``PUBLISH`` (write to channel), ``SUBSCRIBE``/``PSUBSCRIBE`` (read from channel).
 - Geo commands: ``GEOPOS``/``GEODIST`` (read), ``GEOADD`` (write),
   ``GEORADIUS``/``GEORADIUSBYMEMBER`` (read, or read+write if ``STORE``/``STOREDIST`` is used).
-- Script commands: ``EVAL``/``EVALSHA``/``FCALL`` conservatively report all
-  key arguments as read+write (scripts may do anything).
-- Transaction control: ``MULTI``/``EXEC``/``DISCARD``/``WATCH``/``UNWATCH`` are
-  flagged as ``is_transaction_control=True`` with no key sets.
-- Server/cluster commands: ``PING``, ``INFO``, ``CONFIG``, ``CLUSTER``, etc. produce
-  empty read/write sets (no DPOR conflict).
+- Script commands (``EVAL``, ``EVALSHA``, ``FCALL``) report writes on declared
+  keys. Read-only variants report reads.
+- ``MULTI``, ``EXEC``, ``DISCARD`` and ``UNWATCH`` carry no keys.
+  ``WATCH`` reports reads on the watched keys.
+- Stateless commands such as ``PING`` and ``INFO`` require no key access.
 
-Over 160 Redis commands are handled explicitly; any unrecognised command falls
-back to a conservative read+write classification on all its key arguments.
+The reporting layer treats unknown commands, failed key extraction, and
+scripts with no declared keys as database-wide and server-wide writes.
+This can add interleavings even when the arguments appear to name
+different keys.
 
 **Stage 2 -- Monkey-patching** (``_redis_client.py`` for sync,
 ``_redis_client_async.py`` for async).
@@ -70,17 +71,16 @@ back to a conservative read+write classification on all its key arguments.
 ``execute_command()`` method that every high-level redis-py method
 (``r.get()``, ``r.set()``, ``r.hset()``, etc.) funnels through.  The wrapper:
 
-1. Calls ``parse_redis_access()`` on the command and arguments.
-2. Suppresses the coarser endpoint-level socket I/O report for this call
-   (sets a thread-local flag that the socket monkey-patch checks).
-3. Calls the real ``execute_command()`` to execute the command on Redis.
-4. Reports each read key as a ``"read"`` and each write key as a ``"write"``
-   via the active ``IOReporter`` callback, on resource ID
+1. Classifies the command with ``parse_redis_access()``.
+2. Reports its accesses to the scheduler. A key's resource ID looks like
    ``redis:<key>:db=redis:<host>:<port>/<db>``.
+3. Runs the command with duplicate socket reports suppressed when the
+   accesses were reported.
 
 The ``:db=`` suffix scopes each key to its server *and* database number, so
-keys on different Redis servers (or different logical databases of the same
-server) are always independent, even if they have the same name.
+ordinary single-key operations on different logical databases can be
+independent even if they use the same key name. Server-wide writes such
+as ``FLUSHALL`` conflict across databases.
 
 **Stage 3 -- DPOR engine** (same Rust engine as for bytecode and SQL).
 The engine receives ``(thread_id, resource_id, access_kind)`` tuples and tracks
@@ -93,8 +93,7 @@ alternative ordering is explored in a future execution.
 Scheduling points and TOCTOU races
 ------------------------------------
 
-Redis interception injects explicit DPOR scheduling points (``scheduler.pause()``)
-around each Redis command.  This gives DPOR tight boundaries to explore:
+Redis interception adds DPOR scheduling points around key accesses.
 
 .. code-block:: python
 
@@ -121,11 +120,10 @@ DPOR backtrack points from connection management code.
 Pipeline support
 -----------------
 
-Each command in a redis-py pipeline is intercepted individually when
-``pipe.execute()`` runs (the wrapper walks the accumulated command stack).
-The commands are batched and sent to Redis in one round trip, but DPOR sees
-each command's read/write set separately and can explore interleaving at the
-command level.
+When ``pipe.execute()`` runs, Frontrun reports the keys of each queued
+command. The synchronous scheduler places scheduling points around the
+batch. It cannot insert another worker between individual commands
+within that batch.
 
 .. code-block:: python
 
@@ -138,15 +136,10 @@ command level.
 Transaction support (MULTI/EXEC)
 ----------------------------------
 
-``MULTI``/``EXEC`` blocks are handled as follows:
-
-- ``MULTI`` is flagged as transaction control; no resource is reported.
-- Commands inside the transaction are classified normally and their read/write
-  sets are buffered.
-- ``EXEC`` flushes the buffered sets atomically to the DPOR engine.
-- ``DISCARD`` clears the buffer without reporting.
-
-This mirrors the SQL transaction grouping behaviour (``BEGIN``/``COMMIT``).
+A redis-py transactional pipeline queues commands locally, then sends
+them with ``MULTI`` and ``EXEC`` at ``execute()``. Frontrun reports the
+queued accesses together. A preceding ``WATCH`` runs immediately and
+reports its own reads.
 
 
 Activation
@@ -191,27 +184,24 @@ would conflict with every other send/recv to the same server.  Ten Redis
 commands in each of two threads would generate roughly 200 spurious conflict
 pairs, causing DPOR to explore a combinatorial explosion of interleavings that
 cannot actually differ in outcome.  Suppressing the socket-level reports and
-replacing them with per-key resource IDs means DPOR only explores orderings
-that can genuinely change the result.
+replacing them with per-key resource IDs reduces the number of redundant
+orderings DPOR explores.
 
 
 Command coverage verification
 -------------------------------
 
-The test suite (``tests/test_redis_parsing.py``) includes a
-``TestCommandCoverage`` class that verifies all 160+ core Redis commands are
-handled explicitly --- none fall through to the conservative fallback.  It also
-checks that no command appears in multiple mutually-exclusive classification
-sets (e.g. both ``_SINGLE_KEY_READ_CMDS`` and ``_SINGLE_KEY_WRITE_CMDS``).
-
-This coverage test is run as part of ``make test``.
+``tests/test_redis_parsing.py`` checks key extraction against the Redis
+command table. ``tests/test_redis_scope_completeness.py`` checks the
+fallback for unknown commands and failed key extraction, as well as
+cross-database and server-wide access reporting.
 
 
 Known limitations
 ------------------
 
 - **Lua scripts** (``EVAL``, ``EVALSHA``, ``FCALL``): classified conservatively
-  as read+write on all declared key arguments.  The actual keys accessed inside
+  as writes on declared key arguments.  The actual keys accessed inside
   the script are not inspected.
 - **Pub/Sub channels**: treated as independent resources from regular keys.
   A ``PUBLISH`` to ``"events"`` and a ``GET`` on ``"events"`` do not conflict

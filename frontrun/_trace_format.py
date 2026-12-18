@@ -534,8 +534,7 @@ def _merge_consecutive(events: list[SourceLineEvent]) -> list[SourceLineEvent]:
 def condense_trace(lines: list[SourceLineEvent], *, max_lines: int = 30) -> list[SourceLineEvent | CollapsedRun]:
     """Condense a trace to show only the essential interleaving.
 
-    Strategy:
-    1. Always filter to events involved in cross-thread data conflicts
+    1. When available, keep events involved in cross-thread data conflicts
        (same attribute accessed by 2+ threads with at least one write).
        After filtering, re-merge consecutive same-line events that were
        previously separated by now-removed entries.

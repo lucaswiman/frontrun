@@ -4,10 +4,9 @@ Quick Start
 Finding a race automatically
 ----------------------------
 
-The front door is :func:`frontrun.explore`: hand it a way to build shared
-state, some workers, and an invariant, and DPOR systematically explores every
-meaningfully different thread interleaving until one breaks the invariant or
-all of them are proven safe. No annotations needed:
+Save the following test as ``test_counter.py``. Give :func:`frontrun.explore`
+a way to build shared state, some workers, and an invariant. By default,
+DPOR searches for a counterexample with up to two preemptions per execution.
 
 .. code-block:: python
 
@@ -30,11 +29,12 @@ all of them are proven safe. No annotations needed:
        )
        result.assert_holds()
 
-Run it through the ``frontrun`` CLI wrapper --- plain ``pytest`` skips
-``frontrun.explore()`` tests (see :doc:`installation`):
+Run it through the ``frontrun`` CLI wrapper. Plain ``pytest`` skips this
+threaded test by default (see :doc:`installation`).
 
 .. code-block:: bash
 
+   pip install pytest
    frontrun pytest test_counter.py
 
 The failure output names the conflicting accesses, shows the interleaved
@@ -249,11 +249,16 @@ scheduled tasks.
 Prefer ``assert_holds()`` over manual asserts
 ----------------------------------------------
 
-Instead of writing ``assert result.property_holds, result.explanation`` after
-every exploration call, use the convenience helper :meth:`InterleavingResult.assert_holds`::
+Use :meth:`~frontrun.common.InterleavingResult.assert_holds` to check that the
+invariant held on the interleavings tested. A failure raises ``AssertionError``
+with the counterexample explanation. An inconclusive run, such as a timeout
+before the first interleaving completed, raises ``frontrun.InconclusiveExploration``
+with the reason.
+
+.. code-block:: python
 
    result = frontrun.explore(setup=setup, workers=[thread1, thread2], invariant=invariant)
-   result.assert_holds()  # raises AssertionError with explanation on failure
+   result.assert_holds()
 
 An optional ``msg_prefix`` is prepended to the explanation, which is handy
 when multiple assertions appear in one test::

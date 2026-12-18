@@ -17,8 +17,8 @@ the filter to include specific installed packages.
 ``trace_packages`` parameter
 -----------------------------
 
-All exploration entry points accept an optional ``trace_packages``
-argument — a list of package-name patterns using :mod:`fnmatch` syntax
+In-process exploration with ``frontrun.explore`` accepts an optional
+``trace_packages`` argument — a list of package-name patterns using :mod:`fnmatch` syntax
 (``*`` matches any string, ``?`` matches one character).
 
 .. code-block:: python

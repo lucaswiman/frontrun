@@ -6,12 +6,10 @@ Frontrun's DPOR, bytecode, and marker approaches all interleave concurrency
 exploration extends the same idea to **separate Python processes** that contend
 on shared *external* state (SQL and Redis).
 
-Each worker process runs frontrun's SQL/Redis interception and coordinates with
-a parent coordinator over a socket. The Rust DPOR engine drives the search, so
-equivalent interleavings are pruned (partial-order reduction) and cross-worker
-``SELECT FOR UPDATE`` deadlocks are detected --- the same guarantees as the
-in-process DPOR path, applied at external-access (SQL statement / Redis command)
-granularity.
+Each worker runs Frontrun's SQL and Redis interception and communicates
+with a parent coordinator over a socket. By default the Rust DPOR engine
+searches for conflicting orderings of SQL statements and Redis commands.
+The coordinator also checks for cross-worker lock cycles.
 
 .. note::
 
@@ -24,10 +22,8 @@ inside a worker is not interleaved the way threads are. This is coarser than
 thread scheduling by design: the interesting cross-process races are the ones
 that go through the shared database or cache.
 
-Unlike the in-process DPOR path, cross-process exploration does **not** require
-the ``frontrun`` CLI wrapper (there is no ``LD_PRELOAD`` C-level I/O to
-intercept); a plain ``pytest`` run works, since each worker installs frontrun's
-Python-level SQL/Redis interception itself.
+Cross-process exploration works under plain ``pytest``. Each worker installs
+its own Python-level interception, so the ``frontrun`` CLI is optional.
 
 
 Which entry point?
@@ -44,7 +40,7 @@ There are two public entry points; pick by how you want to define workers:
      - ``explore_processes()``
    * - Worker is
      - any callable — **closures and lambdas too** (serialised with dill)
-     - a ``"module:callable"`` **target string** run in a fresh interpreter
+     - a ``"module:callable"`` **target** run in a fresh interpreter
    * - Args reach the worker via
      - **dill** serialisation of ``setup()``'s return (tuples, dicts, closures)
      - **JSON** through the environment (scalars/lists/str-keyed dicts only)
@@ -68,8 +64,8 @@ async interface (including ``count=`` to replicate a worker) and returns the sam
 :class:`~frontrun.common.InterleavingResult` (``property_holds`` /
 ``counterexample`` / ``explanation`` / ``assert_holds``).
 
-Install the ``process`` extra (``pip install frontrun[process]``), which pulls in
-dill for serialising workers. Two differences are inherent to using processes:
+Install the ``process`` extra with ``pip install "frontrun[process]"``. It includes
+dill for serialising workers and sqlglot for SQL interception.
 
 * Workers are **serialised with dill**, so closures and lambdas work as well as
   module-level functions (dill handles more than the stdlib pickle that
@@ -129,7 +125,8 @@ before workers start. Put the test in a ``.py`` file, or use
            invariant=lambda state: read(state) == 2,
            execution="process",
        )
-       assert not result.property_holds        # lost-update race found across processes
+       assert result.property_holds is False
+       assert result.failure_kind == "invariant"
        assert result.counterexample is not None
 
 Compare with the same test written against a safe, single-statement increment
@@ -171,12 +168,13 @@ callables, it spawns each worker as a real OS process running a
            setup=lambda: reset_counter(db),   # your DB reset helper
            invariant=lambda _state: read_counter(db) == 2,
        )
-       assert not result.ok
+       assert result.ok is False
        assert result.failure_kind == "invariant"
        assert result.failing_schedule is not None
 
-``processes`` is a mapping of label → :class:`~frontrun.Subprocess` (labels are
-preserved in ``result.worker_labels``) or a plain sequence. ``Subprocess(target, args)`` names a
+Pass a mapping of labels to :class:`~frontrun.Subprocess` objects, a sequence,
+or a single spec with ``count=N``. Mapping labels appear in ``result.worker_labels``.
+``Subprocess(target, args)`` names a
 ``"module:callable"`` and its positional ``args``; the args are passed to the
 child as **JSON through the environment**, so they must be JSON-serialisable
 **and survive a JSON round-trip**: a tuple arrives as a list and a dict with
@@ -206,26 +204,24 @@ that handle is passed to ``invariant(state)``, which checks the state afterwards
    * - Field
      - Meaning
    * - ``ok``
-     - ``True`` if at least one interleaving completed and no failure was
-       found, ``False`` for a concrete failure, or ``None`` when no
-       interleaving completed (for example, ``total_timeout`` expired during
-       worker startup).  Treat ``None`` as inconclusive, not as a pass.
+     - ``True`` for a pass on the interleavings tested, ``False`` for a
+       concrete failure, or ``None`` for an inconclusive run. An incomplete
+       execution can make the result inconclusive even after earlier
+       interleavings completed.
    * - ``failure``
      - Human-readable description of the first violation, or ``None``.
    * - ``failure_kind``
-     - One of ``"invariant"``, ``"worker_error"``, ``"deadlock"``,
-       ``"timeout"`` (the scheduler's ``deadlock_timeout`` expired — a worker
-       blocked outside frontrun's model or a statement outran the budget, so
-       the schedule was never driven to completion), ``"nondeterministic"``,
-       ``"step_limit"`` (a run exceeded the exhaustive coordinator's
-       per-run scheduling-point bound), ``"branch_limit"`` (an execution
-       exceeded the DPOR strategy's ``max_branches`` scheduling points and was
-       truncated — the reported schedule is the truncated prefix, not a
-       verified counterexample), or ``None``.
+     - ``"invariant"``, ``"worker_error"``, or ``"deadlock"`` for a failure.
+       ``None`` for a pass or an inconclusive run.
+   * - ``truncation``
+     - Why exploration stopped early, when known. Check this field when
+       ``ok is None``. For example, an execution that hits ``max_branches``
+       or ``max_steps_per_run`` has no verified failing schedule. A budget
+       that limits the number of completed runs can also leave
+       ``ok=True`` with ``exhausted=False``.
    * - ``failing_schedule``
      - The interleaving (a list of worker ids) that triggered the failure. For
-       a deadlock this is the schedulable prefix that led into the detected
-       lock cycle; ``failure`` carries the cycle description. Process mode
+       a deadlock this is the schedulable prefix leading to the deadlock. Process mode
        does not yet expose a public ``run_with_schedule`` replay API, so
        ``reproduce_on_failure`` is rejected rather than silently ignored.
    * - ``worker_labels``
@@ -254,12 +250,8 @@ The :class:`~frontrun.common.InterleavingResult` returned by
 ``explore(execution="process")`` carries the same structured information:
 ``exhausted``, ``failure_kind``, and ``failures`` are copied from the
 underlying ``CrossProcessResult`` alongside the human-readable
-``explanation``.  An ``ok`` result is converted through the pass-certificate
-chokepoint: it certifies ``property_holds=True`` only with at least one
-completed iteration and clean-completion evidence for every worker, and a
-zero-iteration truncation (e.g. ``total_timeout`` expiring during worker
-startup) becomes ``property_holds=None`` with the truncation cause in
-``inconclusive_reason``.
+``explanation``. For an inconclusive run, ``property_holds`` is ``None``
+and ``inconclusive_reason`` gives the reason from ``truncation``.
 
 
 Strategies and worker reuse
@@ -316,10 +308,15 @@ Deadlock detection
 ------------------
 
 When workers take row locks (``SELECT ... FOR UPDATE``) in conflicting orders,
-the coordinator's wait-for graph detects the cycle and reports
-``failure_kind == "deadlock"`` --- the same machinery as the in-process DPOR
-path. This needs a store with real row locks (PostgreSQL/MySQL); SQLite has
-none, so the example requires a running Postgres:
+the coordinator looks for cycles in the wait-for graph. A cycle with an exact
+schedule gives ``failure_kind == "deadlock"``. If contention redirects a turn
+after DPOR has recorded it, the schedule no longer matches the execution.
+In that case, the result is inconclusive and ``truncation`` includes the
+cycle description if one was observed.
+
+The example uses the exhaustive coordinator to enumerate the lock orders
+without DPOR redirects. It requires PostgreSQL and the psycopg2 driver.
+SQLite uses a database-wide write lock and lacks ``SELECT ... FOR UPDATE``.
 
 .. code-block:: python
 
@@ -347,18 +344,18 @@ table-reset helper):
            "w1": frontrun.Subprocess("myapp.transfer:lock_two", (dsn, 2, 1)),
        },
        setup=lambda: reset_accounts(dsn),
-       invariant=lambda _state: True,   # we are looking for the deadlock, not a data race
-       stop_on_first=False,
+       invariant=lambda _state: True,   # check for deadlocks only
+       strategy="exhaustive",
    )
-   assert not result.ok
+   if result.ok is None:
+       raise RuntimeError(result.truncation or "Inconclusive exploration")
+   assert result.ok is False
    assert result.failure_kind == "deadlock"
    assert result.failing_schedule is not None
 
-``stop_on_first=False`` matters here: physical row-lock contention can
-redirect an early interleaving before the lock cycle is reached, and with
-``stop_on_first=True`` exploration stops at that first (fail-closed,
-``failure_kind="nondeterministic"``) result. Letting exploration continue
-allows the concrete deadlock cycle to supersede it.
+With DPOR, ``stop_on_first=False`` continues after a concrete failure.
+A redirected turn still stops the search. If an earlier execution already
+found a failure, the coordinator retains it and sets ``exhausted=False``.
 
 
 Redis workers
@@ -379,7 +376,7 @@ performs a racy GET/SET, while the coordinator resets and checks the counter:
            setup=reset_redis_counter,
            invariant=lambda _state: read_redis_counter() == 2,
        )
-       assert not result.ok
+       assert result.ok is False
        assert result.failure_kind == "invariant"
 
 Redis exploration requires the ``redis`` package and a running server (the demo
@@ -406,28 +403,28 @@ each ``worker(state)``:
        redis.Redis.from_url(REDIS_URL).set("counter", 0)
        return REDIS_URL  # picklable handle passed to each worker(state)/invariant(state)
 
-   result = frontrun.explore(
-       setup=setup,
-       workers=increment,
-       count=2,
-       invariant=lambda url: int(redis.Redis.from_url(url).get("counter")) == 2,
-       execution="process",
-   )
-   assert not result.property_holds   # lost update found across processes
+   def test_redis_process_counter():
+       result = frontrun.explore(
+           setup=setup,
+           workers=increment,
+           count=2,
+           invariant=lambda url: int(redis.Redis.from_url(url).get("counter")) == 2,
+           execution="process",
+       )
+       assert result.property_holds is False
+       assert result.failure_kind == "invariant"
 
 
 Running the tests
 -----------------
 
-Cross-process tests spawn real processes and are marked with the pytest ``e2e``
-marker. They run as part of the default suite (``make test-3.14`` applies no
-marker filter); the marker exists so they can also be selected on their own:
+The fast suite (``make test-3.14``) excludes tests marked ``e2e`` or
+``integration``. Run the subprocess tests separately.
 
 .. code-block:: bash
 
-   make test-e2e-3.14                 # only the cross-process e2e tests, 3.14 venv
-   pytest -m e2e                      # or select the marker directly
+   make test-e2e-3.14          # e2e tests that need no external services
+   make test-integration-3.14  # includes e2e tests marked integration
 
-The SQLite tests need nothing beyond the standard library. The Redis tests are
-additionally marked ``integration`` and are skipped unless ``redis`` is
-installed and a server is reachable.
+The SQLite examples use the standard library driver. The Redis tests require
+``redis`` and a reachable server.

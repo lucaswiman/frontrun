@@ -10,12 +10,10 @@ What DPOR does
 
 DPOR and the invariant have separate jobs:
 
-- **DPOR decides which interleavings to run.** It watches every shared-memory
-  access, detects which operations *conflict* (access the same object with at
-  least one write), and uses that information to skip redundant orderings.
-  Two interleavings that only differ in the order of independent operations
-  (e.g. two reads, or accesses to different objects) are equivalent, so DPOR
-  runs only one representative from each equivalence class.
+- **DPOR decides which interleavings to run.** It observes shared-memory
+  accesses in traced code. When two threads access the same location and
+  at least one writes, the operations *conflict*. DPOR uses conflicts to
+  choose alternative schedules and skip redundant orderings.
 
 - **The invariant decides whether a bug occurred.** After all workers finish,
   ``frontrun.explore()`` calls your invariant on the final state. DPOR has no
@@ -44,7 +42,8 @@ Putting the two together:
 1. DPOR picks an interleaving (based on conflict analysis).
 2. ``setup()`` creates fresh state; the threads run under that interleaving.
 3. The invariant checks the final state.
-4. Repeat until all distinct interleavings are covered.
+4. Repeat until the search finishes, a bound is reached, or a failure
+   triggers ``stop_on_first``.
 
 
 What it can and cannot find
@@ -54,7 +53,7 @@ DPOR explores alternative interleavings only where it detects a *conflict*
 --- two threads accessing the same object with at least one write. The
 detection mechanisms are layered from fine-grained to coarse:
 
-**Fine-grained detection (precise, no false conflicts):**
+**Fine-grained detection:**
 
 - Attribute reads and writes (``self.x``, ``obj.field = ...``)
 - Subscript reads and writes (``d[key]``, ``lst[i] = ...``)
@@ -62,13 +61,13 @@ detection mechanisms are layered from fine-grained to coarse:
 - Thread spawn and join
 - **Redis commands** --- ``execute_command()`` is intercepted on redis-py
   clients when ``detect_io=True``, which covers Redis in both sync
-  and async contexts.  Each command is classified as a read or write on
-  specific keys; two threads operating on *different* keys are
-  independent.  See :doc:`redis`.
+  and async contexts. Frontrun tracks individual keys when it can
+  identify them and falls back to broader scopes for unknown commands.
+  See :doc:`redis`.
 - **SQL statements** --- ``cursor.execute()`` is intercepted at the DBAPI
-  layer.  Statements are parsed to per-table (or per-row) resource IDs; two
-  threads touching *different* tables or rows are independent.  See
-  :doc:`sql-technical-details`.
+  layer.  Install ``frontrun[sql]`` for table and row detection. When
+  the parser cannot identify the tables, Frontrun conservatively reports a
+  database-wide write. See :doc:`sql-technical-details`.
 
 **Coarse endpoint-level detection (can cause combinatorial explosion):**
 
@@ -149,7 +148,7 @@ The ``frontrun.explore()`` function is the main entry point:
        invariant=lambda c: c.value == 2,
    )
 
-   assert result.property_holds, result.explanation
+   result.assert_holds()
 
 **Parameters:**
 
@@ -169,15 +168,13 @@ The ``frontrun.explore()`` function is the main entry point:
 
 ``preemption_bound`` *(default: 2)*
     Maximum number of preemptions (context switches away from a runnable
-    thread) per execution. A bound of 2 catches the vast majority of real
-    bugs. Set to ``None`` for unbounded exploration, but be aware that
-    this can be exponentially slower.
+    thread) per execution. Set to ``None`` to remove the preemption
+    limit. Other bounds, including ``max_executions``, still apply.
 
 ``stop_on_first`` *(default: True)*
     If ``True``, stop exploring as soon as the first invariant violation
     is found.  Set to ``False`` to continue exploring and collect all
-    failing interleavings.  Use ``False`` when you want an exhaustive
-    census of every distinct race in the program.
+    failing interleavings within the search bounds.
 
 ``max_executions`` *(default: None)*
     Safety cap on total executions. Useful for CI where you want a time
@@ -236,7 +233,7 @@ The ``frontrun.explore()`` function is the main entry point:
     sleep-set effectiveness.  For exhaustive exploration where minimizing
     total executions matters, DFS is the best choice.
 
-    See :doc:`search` for a detailed comparison of all strategies.
+    See :doc:`search_strategies` for a detailed comparison of all strategies.
 
 
 Interpreting results
@@ -258,6 +255,9 @@ Interpreting results
        reproduction_attempts: int = 0                    # number of replay attempts
        reproduction_successes: int = 0                   # how many replays reproduced the failure
        sql_anomaly: SqlAnomaly | None = None             # classified SQL isolation anomaly (if any)
+       races_detected: bool = False                      # race failure with error_on_any_race=True
+       exhausted: bool | None = None                     # search coverage in process mode
+       failure_kind: str | None = None                   # failure category in process mode
        inconclusive_reason: str | None = None            # cause + remedy when property_holds is None
 
 ``property_holds`` carries one of **three verdicts** (see
@@ -282,10 +282,10 @@ interleaved source lines, the conflict pattern (lost update, write-write, etc.),
 and reproduction statistics. This is the same output for both ``frontrun.explore``
 and ``frontrun.explore_random``.
 
-If ``num_explored`` is 1, your threads probably don't share any
-state --- the engine saw no conflicts and skipped everything. This is a sign
-that either the test is trivially correct or the shared state is not being
-accessed in a way the tracer can see (e.g. through a C extension).
+``num_explored`` counts executions. A single execution can mean that DPOR
+saw no conflict, hit a bound, or stopped at the first failure. A pass
+covers the interleavings tested. Only :doc:`cross_process` reports
+``exhausted``. Thread and async results leave it set to ``None``.
 
 
 Example: verifying that a lock fixes a race
@@ -324,7 +324,7 @@ a lock eliminates it:
            workers=[lambda c: c.increment(), lambda c: c.increment()],
            invariant=lambda c: c.value == 2,
        )
-       assert result.property_holds, result.explanation  # fails — has a race!
+       result.assert_holds()  # fails — has a race!
 
    def test_safe_counter_is_correct():
        result = frontrun.explore(
@@ -332,7 +332,7 @@ a lock eliminates it:
            workers=[lambda c: c.increment(), lambda c: c.increment()],
            invariant=lambda c: c.value == 2,
        )
-       assert result.property_holds, result.explanation
+       result.assert_holds()
 
 
 Example: multiple shared objects
@@ -362,7 +362,7 @@ detected separately:
            workers=[lambda b: b.transfer(50), lambda b: b.transfer(50)],
            invariant=lambda b: b.a + b.b == 200,
        )
-       assert result.property_holds, result.explanation  # fails — total is not conserved
+       result.assert_holds()  # fails — total is not conserved
 
 
 C-level I/O interception via ``LD_PRELOAD``
@@ -428,7 +428,7 @@ wrappers that handle this automatically.
        invariant=lambda s: s.login_count == 2,
        lock_timeout=500,  # optional, milliseconds
    )
-   assert result.property_holds, result.explanation
+   result.assert_holds()
 
 ``django_dpor`` wraps ``frontrun.explore`` and:
 
@@ -456,7 +456,7 @@ All extra keyword arguments are forwarded to ``frontrun.explore``.
        invariant=lambda s: _read_count() == 2,
        lock_timeout=500,  # optional, milliseconds
    )
-   assert result.property_holds, result.explanation
+   result.assert_holds()
 
 ``sqlalchemy_dpor`` wraps ``frontrun.explore`` and:
 
@@ -497,7 +497,7 @@ result:
        invariant=lambda s: s.login_count == 2,
        lock_timeout=500,
    )
-   assert result.property_holds, result.explanation
+   result.assert_holds()
 
 .. code-block:: python
 
@@ -518,10 +518,9 @@ per-task connection.
 Redis key-level detection
 --------------------------
 
-DPOR intercepts ``execute_command()`` on redis-py clients and classifies each
-Redis command as a read or write on one or more specific keys.  The DPOR engine
-then treats each Redis key as an independent resource, the same way it treats
-Python-level attribute accesses.
+DPOR intercepts ``execute_command()`` on redis-py clients. Use an isolated
+test server for the examples below. The ``redis_port`` fixture supplies
+its port. Each ``setup()`` resets the keys before a run.
 
 **Sync usage** (``detect_io=True`` is the default; no extra parameter needed):
 
@@ -556,7 +555,7 @@ Python-level attribute accesses.
            invariant=invariant,
            detect_io=True,          # enables Redis key-level patching (default)
        )
-       assert not result.property_holds   # race detected!
+       assert result.property_holds is False  # lost update
 
 **Async usage** (``detect_io=True`` covers Redis):
 
@@ -564,24 +563,33 @@ Python-level attribute accesses.
 
    import asyncio
 
+   import redis
    import redis.asyncio as aioredis
 
    import frontrun
 
    def test_async_redis_check_then_act(redis_port):
-       async def maybe_init(state):
-           r = aioredis.Redis(port=redis_port, decode_responses=True)
-           if not await r.exists("resource"):
-               await r.set("resource", "initialized")
-           await r.aclose()
+       def setup():
+           with redis.Redis(port=redis_port) as r:
+               r.delete("resource", "init_count")
 
-       asyncio.run(frontrun.explore(
-           setup=lambda: None,
+       async def maybe_init(state):
+           async with aioredis.Redis(port=redis_port) as r:
+               if not await r.exists("resource"):
+                   await r.set("resource", "initialized")
+                   await r.incr("init_count")
+
+       def initialized_once(state):
+           with redis.Redis(port=redis_port) as r:
+               return r.get("init_count") == b"1"
+
+       result = asyncio.run(frontrun.explore(
+           setup=setup,
            workers=maybe_init,
            count=2,
-           invariant=lambda s: True,
-           detect_io=True,
+           invariant=initialized_once,
        ))
+       assert result.property_holds is False
 
 DPOR inserts fine-grained scheduling points around each Redis command, so it
 can explore the gap between an ``EXISTS`` check and the subsequent ``SET`` ---
@@ -591,15 +599,17 @@ the classic TOCTOU (check-then-act) race window.
 
 - Any two operations on the *same* key where at least one is a write.
 - Pipeline batches: each command in the pipeline is reported individually.
-- ``MULTI``/``EXEC`` transactions: commands between ``MULTI`` and ``EXEC`` are
-  buffered and reported atomically.
+- Transactional pipelines report their queued commands together at
+  ``execute()``.
 
 **What is independent (no conflict, no extra interleavings):**
 
 - Two reads on the same key (e.g. two ``GET`` commands).
-- Any operations on *different* keys, even on the same Redis server.
-- Server-level commands (``PING``, ``INFO``, ``CONFIG``, etc.) that carry no
-  key-level semantics.
+- Ordinary single-key operations on *different* keys.
+- Stateless commands such as ``PING`` and ``INFO``.
+
+Database-wide commands and unrecognised commands can conflict with
+operations on any key.
 
 For the full command classification and technical details, see :doc:`redis`.
 

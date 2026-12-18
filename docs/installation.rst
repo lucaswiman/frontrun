@@ -1,7 +1,8 @@
 Installation
 =============
 
-Frontrun requires Python 3.11 or later.
+Frontrun requires Python 3.11 or later. Supported free-threaded builds
+are Python 3.14t and 3.15t.
 
 .. code-block:: bash
 
@@ -10,16 +11,15 @@ Frontrun requires Python 3.11 or later.
 Optional extras
 ---------------
 
-The ergonomic ``frontrun.explore(execution="process")`` entry point serialises
-worker callables and ``setup()`` state with `dill
-<https://pypi.org/project/dill/>`_, shipped as the ``process`` extra:
+* ``pip install "frontrun[sql]"`` adds sqlglot for table and row detection.
+* ``pip install "frontrun[sql,sql-async]"`` also installs aiosqlite for
+  asynchronous SQLite access.
+* ``pip install "frontrun[process]"`` installs both sqlglot and dill for
+  :doc:`cross_process`. Both process APIs require sqlglot in each worker.
+  Only ``frontrun.explore(execution="process")`` needs dill.
+  ``frontrun.explore_processes()`` uses importable targets and JSON arguments.
 
-.. code-block:: bash
-
-   pip install "frontrun[process]"
-
-The lower-level ``frontrun.explore_processes()`` entry point uses importable
-module targets and JSON-serialisable arguments, so it does not require dill.
+Install client libraries such as ``redis`` or ``psycopg2`` separately.
 
 CLI Setup
 ----------
@@ -55,7 +55,10 @@ CLI can find it.
 Pytest Plugin
 --------------
 
-Installing frontrun registers a pytest plugin via the ``pytest11`` entry point.
+Install pytest separately with ``pip install pytest``. Frontrun registers its
+plugin via the ``pytest11`` entry point. To run ``async def`` tests,
+install ``pytest-asyncio`` and use ``pytest --asyncio-mode=auto``.
+
 The plugin patches ``threading.Lock``, ``threading.RLock``, ``queue.Queue``,
 and related primitives with cooperative versions **before test collection**.
 
@@ -67,8 +70,9 @@ explicitly requested:
 
    frontrun pytest                    # cooperative lock patching is active (auto)
    pytest --frontrun-patch-locks      # explicitly enable without CLI
-   pytest --no-frontrun-patch-locks   # explicitly disable even under CLI
+   frontrun pytest --no-frontrun-patch-locks  # disable automatic patching
 
-Tests that use ``frontrun.explore()`` or ``frontrun.explore_random()`` will be
-automatically skipped when run without the frontrun CLI, preventing
-confusing failures when the environment isn't properly set up.
+Plain ``pytest`` skips synchronous thread exploration with DPOR or the
+random strategy by default. ``--frontrun-patch-locks`` enables cooperative
+locks without the CLI's native I/O interception. Async and cross-process
+exploration can run under plain ``pytest``.
