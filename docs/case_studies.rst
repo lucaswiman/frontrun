@@ -12,12 +12,10 @@ install`` gives you.
 These are not exotic bugs. They are ordinary *check-then-act* and
 *read-modify-write* patterns — the kind that are easy to write and genuinely
 hard to see in review, because the CPython GIL keeps the racy window narrow
-enough that they almost always pass under normal testing. frontrun's job is to
-make that window deterministic: it either produces the exact interleaving that
-breaks an invariant, replayable every time, or it proves the invariant holds
-across every meaningfully different schedule. The point of this page is that the
-same workflow that finds the lost update in the two-line counter on the front
-page works, without modification, on code you already depend on.
+enough that they almost always pass under normal testing. Frontrun records
+the interleaving that breaks the invariant and replays it to check
+reproducibility. The same workflow that finds the lost update in the
+two-line counter works on code you already depend on.
 
 Both write-ups include the complete test and the trace frontrun prints, verified
 against ``python-http-client`` 3.3.7 (the HTTP layer inside ``sendgrid`` 6.12.5)
@@ -27,7 +25,7 @@ and run it through the ``frontrun`` CLI (plain ``pytest`` skips
 
 .. code-block:: bash
 
-   pip install frontrun python-http-client==3.3.7 python-socketio==5.16.3
+   pip install frontrun pytest python-http-client==3.3.7 python-socketio==5.16.3
    frontrun pytest test_case_studies.py
 
 .. contents::

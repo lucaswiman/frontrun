@@ -32,7 +32,7 @@ Enable it with the ``clock=`` parameter of :func:`frontrun.explore`:
         invariant=lambda c: c.expired(),
         clock="virtual",               # default "real"
     )
-    assert result.property_holds
+    result.assert_holds()
 
 Both sync (threads) and async (asyncio tasks) workers are supported, with
 ``strategy="dpor"`` and ``strategy="random"``.
@@ -120,10 +120,13 @@ to move timer firings around:
     result = frontrun.explore(
         setup=State,
         workers=[rmw_worker, delayed_writer],
-        invariant=lambda s: s.x == 100,
+        invariant=lambda s: s.x in (100, 101),  # either serial order is valid
         clock="explored",
     )
-    assert not result.property_holds   # found: timer fired inside the RMW window
+    assert result.property_holds is False  # the increment overwrote 100 with 1
+
+The two serial orders leave ``x`` at 100 or 101. Only a write between the
+read and the increment's write can leave ``x`` at 1.
 
 Under ``clock="virtual"`` the same test passes (the delayed write always
 lands last); under ``clock="explored"`` DPOR finds the interleaving where

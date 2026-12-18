@@ -5,8 +5,8 @@ This module provides a mechanism to control thread execution order by marking
 synchronization points in code with special comments and enforcing a predefined
 execution schedule using Python's tracing facilities.
 
-Example usage:
-    ```python
+.. code-block:: python
+
     from frontrun.common import Schedule, Step
     from frontrun.trace_markers import TraceExecutor
 
@@ -23,7 +23,6 @@ Example usage:
 
     executor = TraceExecutor(schedule)
     executor.run({"thread1": worker_function, "thread2": worker_function})
-    ```
 """
 
 import threading
@@ -320,13 +319,12 @@ def frontrun(
     Returns:
         The TraceExecutor instance (useful for inspection)
 
-    Example:
-        ```python
+    .. code-block:: python
+
         frontrun(
             schedule=Schedule([Step("t1", "marker1"), Step("t2", "marker1")]),
             threads={"t1": worker_func, "t2": worker_func},
         )
-        ```
     """
     if thread_args is None:
         thread_args = {}

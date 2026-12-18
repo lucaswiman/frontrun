@@ -27,8 +27,8 @@ Thread B executes:
 Without SQL-level detection, both statements produce ``send()``/``recv()``
 on the same socket (``localhost:5432``).  DPOR sees a write-write conflict
 on a single ``ObjectId`` and explores O(n!) interleavings -- none of which
-can actually race, because the two statements touch different rows on
-different tables.
+can actually race, because the two statements touch different rows in
+the same table.
 
 With SQL detection enabled, the data flows through six stages:
 
@@ -36,10 +36,9 @@ With SQL detection enabled, the data flows through six stages:
 ``parse_sql_access(sql)`` returns a ``SqlAccessResult`` whose main fields
 are ``read_tables``, ``write_tables``, ``lock_intent``, and ``tx_op``
 (plus ``temporal_clauses``, ``delete_tables``, and the parsed ``ast``).
-All statements go through sqlglot for full AST analysis; string-based
-handling exists only for constructs sqlglot cannot parse (``LOCK TABLE``,
-``SAVEPOINT``, ``PREPARE``, and similar).  Statements that fail to parse
-entirely return empty sets, falling back to endpoint-level detection.
+Install ``frontrun[sql]`` to enable sqlglot's syntax tree analysis.
+Frontrun handles some constructs directly, including ``LOCK TABLE`` and
+``SAVEPOINT``. When parsing fails, the cursor reports a database-wide write.
 Transaction control statements (BEGIN, COMMIT, ROLLBACK, SAVEPOINT) are
 detected and returned as ``tx_op`` with no table sets.
 
@@ -95,22 +94,17 @@ The Refinement Hierarchy
 
 .. code-block:: text
 
-   Row-level  <  Table-level  <  Endpoint-level
-   (finest)                      (coarsest)
+   Row-level  <  Table-level  <  Database-wide
+   (finest)                      (coarsest SQL scope)
 
-Each layer is a sound refinement of the one below.  Endpoint-level
-treats all SQL to the same host:port as conflicting -- sound but
-explores many unnecessary interleavings.  Table-level parses SQL to
-extract table names; operations on different tables are independent,
-and same-table operations use Adya Read/Write classification.
-Row-level (when both operations have complete PK predicates) treats
-same-table, different-PK operations as independent.
+When Frontrun can identify a table but cannot resolve the row predicates,
+it tracks the table. When it cannot identify the tables at all, the cursor
+reports a write to the database resource. Parsed data accesses also read
+that resource, so an opaque statement conflicts with all of them. This
+works even for SQLite, where there is no network endpoint to observe.
 
-When parsing fails, the system falls back to the next coarser layer.
-Parse failure returns empty table sets, so endpoint-level suppression
-never fires and socket-level detection remains in effect.  When
-parameter resolution fails, row-level falls back to table-level.
-Fallback is always in the conservative direction.
+Endpoint-level detection still covers traffic from drivers that bypass
+the SQL hooks.
 
 
 Transaction Grouping

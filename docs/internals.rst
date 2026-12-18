@@ -24,15 +24,12 @@ line like ``self.value = temp + 1`` compiles to several opcodes:
 
 The GIL (Global Interpreter Lock) ensures that only one thread executes
 Python bytecode at a time, but it does *not* guarantee that a thread
-runs an entire source line atomically.  CPython can release the GIL
-between any two opcodes (and periodically does, to give other threads a
-chance to run).  So ``self.value = temp + 1`` is not atomic --- another
-thread can execute between ``LOAD_FAST`` and ``STORE_ATTR``.
+runs an entire source line atomically. The exact points where CPython can
+switch threads depend on the interpreter version and the operations involved.
 
-The free-threaded build (Python 3.13t+) removes the GIL entirely,
-allowing true parallel execution.  But even with the GIL, the
-interleaving window between opcodes is enough to produce race conditions
-in pure Python code.  The classic lost-update bug:
+On free-threaded builds (Frontrun supports 3.14t and 3.15t), threads can
+execute Python code in parallel. Frontrun can schedule threads at bytecode
+boundaries even on a GIL build. Consider this lost update.
 
 .. code-block:: python
 

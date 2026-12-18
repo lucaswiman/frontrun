@@ -52,7 +52,7 @@ wrong tool to prove it: the marker executor serializes execution between
 markers, so a thread that blocks on the lock while its peer is paused at a
 marker stalls the schedule (the run fails with a ``TimeoutError`` rather
 than certifying anything). Use DPOR instead — it understands lock blocking
-and explores every meaningfully different interleaving:
+and can explore alternative lock acquisition orders.
 
 .. code-block:: python
 
@@ -80,8 +80,8 @@ and explores every meaningfully different interleaving:
 Automatic Race Finding with DPOR
 ----------------------------------
 
-DPOR systematically explores all meaningfully different interleavings.
-No markers needed --- it detects shared-memory conflicts automatically:
+DPOR detects shared-memory conflicts and explores alternative orderings
+without markers.
 
 .. code-block:: python
 
@@ -101,7 +101,7 @@ No markers needed --- it detects shared-memory conflicts automatically:
        invariant=lambda c: c.value == 2,
    )
 
-   assert result.property_holds, result.explanation
+   result.assert_holds()
 
 Output when the race is found:
 
@@ -109,15 +109,15 @@ Output when the race is found:
 
    Race condition found after 2 interleavings.
 
-     Write-write conflict: threads 0 and 1 both wrote to value.
+     Lost update: threads 0 and 1 both read Counter.value before either wrote it back.
 
-     Thread 0 | counter.py:7             temp = self.value
+     Thread 0 | counter.py:8              temp = self.value
               | [read Counter.value]
-     Thread 0 | counter.py:8             self.value = temp + 1
+     Thread 1 | counter.py:8              temp = self.value
+              | [read Counter.value]
+     Thread 1 | counter.py:9              self.value = temp + 1
               | [write Counter.value]
-     Thread 1 | counter.py:7             temp = self.value
-              | [read Counter.value]
-     Thread 1 | counter.py:8             self.value = temp + 1
+     Thread 0 | counter.py:9              self.value = temp + 1
               | [write Counter.value]
 
      Reproduced 10/10 times (100%)
@@ -154,23 +154,23 @@ state in C extensions), but the error traces are less interpretable:
        seed=42,
    )
 
-   assert result.property_holds, result.explanation
+   result.assert_holds()
 
-Output:
+Example output on Python 3.14 (the schedule can vary across versions):
 
 .. code-block:: text
 
-   Race condition found after 1 interleavings.
+   Race condition found after 2 interleavings.
 
      Lost update: threads 0 and 1 both read value before either wrote it back.
 
-     Thread 1 | counter.py:7             temp = self.value
+     Thread 0 | counter.py:8              temp = self.value
               | [read value]
-     Thread 0 | counter.py:7             temp = self.value
+     Thread 1 | counter.py:8              temp = self.value
               | [read value]
-     Thread 1 | counter.py:8             self.value = temp + 1
+     Thread 1 | counter.py:9              self.value = temp + 1
               | [write value]
-     Thread 0 | counter.py:8             self.value = temp + 1
+     Thread 0 | counter.py:9              self.value = temp + 1
               | [write value]
 
      Reproduced 10/10 times (100%)

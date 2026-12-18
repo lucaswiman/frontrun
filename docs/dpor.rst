@@ -473,7 +473,7 @@ effectiveness.
   ``max_executions``): use **bit-reversal** or **round-robin** to maximize
   diversity early.
 
-See :doc:`search` for a detailed comparison of all strategies and the
+See :doc:`search_strategies` for a detailed comparison of all strategies and the
 theoretical basis for the optimality trade-off.
 
 

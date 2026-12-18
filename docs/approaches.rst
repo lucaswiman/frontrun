@@ -9,10 +9,11 @@ interpretability, coverage, and the kinds of bugs they can find.
 DPOR (Systematic Exploration)
 ------------------------------
 
-DPOR (Dynamic Partial Order Reduction) *systematically* explores every
-meaningfully different thread interleaving. Where the bytecode explorer
-samples randomly, DPOR guarantees completeness: every distinct interleaving
-is tried exactly once and redundant orderings are never re-run.
+DPOR (Dynamic Partial Order Reduction) tracks conflicting operations and
+explores alternative orderings. It skips redundant schedules where it can
+show that the operations are independent. By default the search stops at
+the first failure and allows up to two preemptions per execution. See
+:doc:`dpor_guide` for the search bounds.
 
 Like the bytecode explorer, DPOR instruments at the opcode level and needs no
 manual markers. It automatically detects attribute reads/writes, subscript
@@ -87,12 +88,11 @@ level --- no markers needed.
 
 **How It Works:**
 
-Each thread is run with a ``sys.settrace`` callback that sets
-``f_trace_opcodes = True`` on every frame, so the callback fires at every
-*bytecode instruction* rather than every source line. At each opcode the thread
-calls ``scheduler.wait_for_turn()``, which blocks until the schedule says it's
-that thread's turn. Only user code is traced --- stdlib and threading internals
-are skipped.
+Frontrun receives instruction events through ``sys.monitoring`` on Python
+3.12+ and through ``sys.settrace`` with ``f_trace_opcodes`` enabled on 3.11.
+The random scheduler uses these events to decide which thread gets the
+next turn. By default the tracer skips the standard library and installed
+packages. See :doc:`trace_filtering` to include a package under test.
 
 Because the scheduler controls which thread runs each opcode, any blocking call
 that happens in C code (like ``threading.Lock.acquire()``) would deadlock --- the
@@ -100,9 +100,8 @@ blocked thread holds a scheduler turn but can't make progress. To prevent this,
 all standard threading and queue primitives (``Lock``, ``RLock``,
 ``Semaphore``, ``BoundedSemaphore``, ``Event``, ``Condition``, ``Queue``,
 ``LifoQueue``, ``PriorityQueue``) are monkey-patched with cooperative versions
-that spin-yield via the scheduler instead of blocking. The patching is scoped
-to each test run: primitives are replaced before ``setup()`` and restored
-afterwards.
+that spin-yield via the scheduler instead of blocking. Under ``frontrun pytest``, the plugin patches these
+primitives before collection and restores them at session teardown.
 
 Random exploration (``strategy="random"``) does property-based exploration in the style of
 `Hypothesis <https://hypothesis.readthedocs.io/>`_: it generates random
@@ -387,7 +386,7 @@ passed to each ``worker(state)`` and to ``invariant(state)``:
 The lower-level :func:`frontrun.explore_processes` spawns
 :class:`frontrun.Subprocess` targets (``"module:callable"`` + args) as real OS
 processes and offers ``strategy="dpor"`` (default) or ``"exhaustive"``, plus
-``reuse_workers=True`` to keep workers alive across iterations. See
+``reuse_workers=True`` to keep workers alive across DPOR iterations. See
 :doc:`cross_process` for the full guide.
 
 

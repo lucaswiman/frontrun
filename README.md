@@ -6,11 +6,11 @@ Deterministic concurrency testing for Python.
 pip install frontrun
 ```
 
-Frontrun runs your concurrent code under a scheduler it controls, explores the ways threads (or asyncio tasks, or OS processes) can interleave, and — when an interleaving breaks your invariant — hands you a deterministic, replayable counterexample plus a causal explanation of exactly which operations conflicted. Races either reproduce every time or are proven absent at the explored granularity: no `sleep()` tuning, no stress loops, no flaky retries. In the spirit of Rust's [loom](https://github.com/tokio-rs/loom), for Python.
+Frontrun controls how threads, asyncio tasks, or Python processes interleave. Give it an invariant and it searches for a schedule that breaks it. For a thread race, you get a schedule you can replay and an explanation of which operations conflicted. In the spirit of Rust's [loom](https://github.com/tokio-rs/loom), for Python.
 
 ## Sixty seconds: find a race and prove it
 
-This counter is not atomic. Frontrun finds the interleaving that proves it — no markers, no annotations, no code changes:
+Save this test as `test_counter.py`. Frontrun finds the interleaving that makes the counter lose an update.
 
 ```python
 import frontrun
@@ -33,26 +33,33 @@ def test_counter_is_atomic():
     result.assert_holds()
 ```
 
-The test fails, and the failure message is the deliverable — a causal trace of the conflicting accesses:
+Run it through the `frontrun` wrapper so pytest enables cooperative scheduling. Plain `pytest` skips this test by default.
+
+```bash
+pip install pytest
+frontrun pytest test_counter.py
+```
+
+The test fails with a trace like this.
 
 ```
 Race condition found after 2 interleavings.
 
-  Lost update: threads 0 and 1 both read value before either wrote it back.
+  Lost update: threads 0 and 1 both read Counter.value before either wrote it back.
 
-  Thread 0 | counter.py:7             temp = self.value
+  Thread 0 | test_counter.py:8         temp = self.value
            | [read Counter.value]
-  Thread 1 | counter.py:7             temp = self.value
+  Thread 1 | test_counter.py:8         temp = self.value
            | [read Counter.value]
-  Thread 0 | counter.py:8             self.value = temp + 1
+  Thread 1 | test_counter.py:9         self.value = temp + 1
            | [write Counter.value]
-  Thread 1 | counter.py:8             self.value = temp + 1
+  Thread 0 | test_counter.py:9         self.value = temp + 1
            | [write Counter.value]
 
   Reproduced 10/10 times (100%)
 ```
 
-Behind that output: frontrun detected the shared-memory accesses at the bytecode level, used DPOR (dynamic partial order reduction, powered by a Rust engine with vector clocks) to prune the 6 possible interleavings down to the 2 meaningfully different ones, found the lost update, and replayed the counterexample schedule 10 more times to confirm it reproduces deterministically. For a detailed walkthrough of how this works, see the [DPOR algorithm documentation](docs/dpor.rst).
+Both threads read `0` before either writes `1`. [DPOR](docs/dpor.rst) (dynamic partial order reduction) found this lost update on the second interleaving and reproduced it on all ten replays. By default, exploration stops at the first failure.
 
 ## Not just toy counters: real, unmodified libraries
 
@@ -65,7 +72,7 @@ These are ordinary check-then-act and read-modify-write patterns — easy to wri
 
 ## Why deterministic scheduling?
 
-Race conditions are hard to test because they depend on timing. A test that fails 5% of the time is worse than a test that always fails — it breeds false confidence, gets retried until green, and ships the bug. Frontrun replaces timing-dependent thread interleaving with deterministic scheduling, so a race either always happens or never happens, and a found counterexample is a constructive proof: run these operations in this exact order and the invariant fails.
+Race conditions are hard to test because they depend on timing. A test that fails 5% of the time is worse than a test that always fails — it breeds false confidence, gets retried until green, and ships the bug. Frontrun lets you replay the schedule that broke the invariant. A passing result covers the interleavings actually tested. The [search bounds](docs/dpor_guide.rst) matter when you interpret that result.
 
 **Free-threaded Python raises the stakes.** The GIL never made `+=` atomic — it just kept race windows narrow enough that tests usually pass. On free-threaded builds (3.14t, 3.15t), threads run truly concurrently and the races the GIL used to hide become real. Frontrun supports Python 3.11–3.15, including free-threaded Python 3.14t and 3.15t, and exists for exactly this transition: enumerate the interleavings your code can experience, and prove which one is buggy before it ships.
 
@@ -75,7 +82,7 @@ Race conditions are hard to test because they depend on timing. A test that fail
 
 | Approach | What you get | Reach for it when |
 |---|---|---|
-| **DPOR** (`strategy="dpor"`, the default) | Systematic coverage of every meaningfully different interleaving, causal conflict explanations, deadlock detection | You want thoroughness and an explanation of *why* the race happens |
+| **DPOR** (`strategy="dpor"`, the default) | Systematic search over conflicting operations, causal conflict explanations, deadlock detection | You want thoroughness and an explanation of *why* the race happens |
 | **Random bytecode exploration** (`strategy="random"`) | Fast probabilistic search over opcode-level schedules, no annotations needed | You want quick fuzzing, or the shared state lives where DPOR can't see it (e.g. inside C extensions) |
 | **Marker schedule exploration** (`explore_marker_interleavings`) | Exhaustive search over all interleavings of your `# frontrun:` markers | You can annotate the critical sections and want completeness at that granularity |
 | **Trace markers** (`TraceExecutor`) | One exact, hand-scripted interleaving | You already know the race window and want a deterministic regression test |
@@ -86,7 +93,7 @@ All approaches have async variants, and `frontrun.explore()` detects async worke
 
 ### 1. DPOR (Systematic Exploration)
 
-DPOR (Dynamic Partial Order Reduction) *systematically* explores every meaningfully different thread interleaving. It automatically detects shared-memory accesses at the bytecode level — attribute reads/writes, subscript accesses, lock operations — and uses vector clocks to determine which orderings are equivalent. Two interleavings that differ only in the order of independent operations (two reads of different objects, say) produce the same outcome, so DPOR runs only one representative from each equivalence class. The quick-start example above uses DPOR: it explored exactly 2 interleavings out of the 6 possible, because the other 4 are equivalent to one of the first two.
+DPOR detects shared-memory accesses at the bytecode level, including attribute reads and writes, subscript accesses, and lock operations. It uses vector clocks to skip schedules that differ only in the order of independent operations. By default, each execution allows up to two preemptions. Set `preemption_bound=None` to remove that limit and `stop_on_first=False` to continue after a failure.
 
 DPOR also detects deadlocks, via wait-for-graph cycle analysis. Here it finds the circular wait in the classic 3-philosopher dining problem:
 
@@ -94,15 +101,15 @@ DPOR also detects deadlocks, via wait-for-graph cycle analysis. Here it finds th
 
 The timeline shows each thread's lock acquisitions (green), context switches (pink arrows), and the point where the deadlock is detected. Run `make screenshot` to regenerate this image from `examples/dpor_dining_philosophers.py`.
 
-**Search strategies:** The default DFS strategy is optimal for **exhaustive exploration** (`stop_on_first=False`) — it produces the minimum number of executions. When the trace space is very large and you have a limited execution budget (`stop_on_first=True` or a low `max_executions`), use a non-DFS strategy like `search="bit-reversal"` to spread exploration across diverse conflict points early, finding bugs faster on average. See [search strategy documentation](docs/search.rst) for details.
+Depth-first search (DFS) is the default. With a small `max_executions` budget, try `search="bit-reversal"` to explore different conflict points early. See [Search Strategies](docs/search_strategies.rst).
 
-**Scope and limitations:** DPOR tracks Python bytecode-level conflicts (attribute and subscript reads/writes, lock operations) plus I/O. Redis key-level conflicts are detected by intercepting redis-py's `execute_command()`; activate with `detect_io=True` (works in both sync and async from 0.5). SQL conflicts are detected by intercepting DBAPI `cursor.execute()`. These key/table-level detectors are important: raw socket detection uses `host:port` as the resource ID, so every send and recv to the same server appears to conflict — without key-level or SQL-level refinement this causes a combinatorial explosion of spurious interleavings. C-extension shared state (NumPy arrays, etc.) is not tracked at all. The `frontrun` CLI adds C-level socket interception via `LD_PRELOAD` for opaque drivers, also at the coarse `host:port` level.
+With `detect_io=True` (the default), DPOR also tracks I/O. It intercepts redis-py's `execute_command()` to identify Redis keys and DBAPI `cursor.execute()` to identify SQL tables and rows. For SQL parsing, run `pip install "frontrun[sql]"`. The CLI also intercepts socket traffic from opaque C drivers at the coarser `host:port` level. DPOR can't observe shared state managed entirely inside a C extension.
 
 ### 2. Bytecode Exploration (Random Strategy)
 
-Bytecode exploration generates random opcode-level schedules and checks an invariant under each one, in the style of [Hypothesis](https://hypothesis.readthedocs.io/). Each thread fires a [`sys.settrace`](https://docs.python.org/3/library/sys.html#sys.settrace) callback at every bytecode instruction, pausing to wait for its scheduler turn. No markers or annotations needed.
+Bytecode exploration generates random opcode-level schedules and checks an invariant under each one, in the style of [Hypothesis](https://hypothesis.readthedocs.io/). Frontrun uses `sys.monitoring` on Python 3.12+ and `sys.settrace` on 3.11 to schedule threads at bytecode boundaries. No markers or annotations needed.
 
-The random strategy often finds races very quickly — sometimes on the first attempt. It can also find races that are invisible to DPOR, because it doesn't need to understand *why* a schedule is bad; it just checks whether the invariant holds after the threads finish. If a C extension mutates shared state in a way that breaks your invariant, random exploration will stumble into it. DPOR won't, because it can't see the C-level mutation.
+The random strategy often finds races very quickly — sometimes on the first attempt. It can also find races that are invisible to DPOR, because it doesn't need to understand *why* a schedule is bad; it just checks whether the invariant holds after the threads finish. For example, random exploration can expose a race between calls to a C extension even when DPOR can't see the shared state inside it.
 
 The trade-off: error traces are less interpretable. You get the specific opcode schedule that broke the invariant and a best-effort interleaved source trace, but not the causal conflict analysis that DPOR provides.
 
@@ -138,13 +145,13 @@ Race condition found after 2 interleavings.
 
   Lost update: threads 0 and 1 both read value before either wrote it back.
 
-  Thread 1 | counter.py:7             temp = self.value
+  Thread 0 | test_counter.py:8         temp = self.value
            | [read value]
-  Thread 0 | counter.py:7             temp = self.value
+  Thread 1 | test_counter.py:8         temp = self.value
            | [read value]
-  Thread 1 | counter.py:8             self.value = temp + 1
+  Thread 0 | test_counter.py:9         self.value = temp + 1
            | [write value]
-  Thread 0 | counter.py:8             self.value = temp + 1
+  Thread 1 | test_counter.py:9         self.value = temp + 1
            | [write value]
 
   Reproduced 10/10 times (100%)
@@ -227,7 +234,9 @@ Resource identity is derived from the socket's peer address (`host:port`) or the
 
 ### Redis Key-Level Conflict Detection
 
-DPOR goes beyond coarse socket-level detection for Redis: it intercepts `execute_command()` on redis-py clients, classifies each command as a read or write on specific keys, and reports per-key resource IDs to the engine. Two threads operating on different Redis keys are independent; only operations on the same key (with at least one write) trigger interleaving exploration.
+DPOR goes beyond coarse socket-level detection for Redis: it intercepts `execute_command()` on redis-py clients, classifies each command as a read or write on specific keys, and reports per-key resource IDs to the engine. Ordinary operations on different keys are independent. Database-wide commands and commands with unknown scope can conflict across keys.
+
+The examples below use the `redis` package and a `redis_port` fixture pointing to an isolated test server. To run `async def` tests with pytest, install `pytest-asyncio` and use `frontrun pytest --asyncio-mode=auto`.
 
 **Sync DPOR** — Redis patching is active automatically when `detect_io=True` (the default):
 
@@ -254,19 +263,29 @@ def test_redis_counter_race(redis_port):
         invariant=lambda s: int(redis.Redis(port=redis_port).get("counter")) == 2,
         detect_io=True,   # default — activates Redis key-level patching
     )
-    assert not result.property_holds  # DPOR finds the lost-update race
+    assert result.property_holds is False  # DPOR finds the lost-update race
 ```
 
 **Async DPOR** — `detect_io=True` covers Redis in async too:
 
-Seed `counter` to `0` before exploration (and reset it between independent
-test runs), just as the synchronous example's `setup` does.
+Seed `counter` to `0` before exploration by resetting it in `setup` for every
+interleaving and replay. Both `setup` and `invariant` are synchronous even
+when workers are async.
 
 ```python
 import frontrun
+import redis
 import redis.asyncio as aioredis
 
 async def test_async_redis_race(redis_port):
+    def setup():
+        with redis.Redis(port=redis_port) as r:
+            r.set("counter", 0)
+
+    def invariant(state):
+        with redis.Redis(port=redis_port) as r:
+            return int(r.get("counter")) == 2
+
     async def increment(state):
         r = aioredis.Redis(port=redis_port, decode_responses=True)
         val = int(await r.get("counter"))
@@ -274,21 +293,22 @@ async def test_async_redis_race(redis_port):
         await r.aclose()
 
     result = await frontrun.explore(
-        setup=lambda: None,
+        setup=setup,
         workers=increment,
         count=2,
-        invariant=lambda s: True,  # check Redis directly in a real test
+        invariant=invariant,
         detect_io=True,
     )
+    assert result.property_holds is False
 ```
 
 The same key-level precision applies to hashes (`HGET`/`HSET`), lists, sets, sorted sets, and all other Redis data structures — 160+ commands are classified. See the [Redis technical details](docs/redis.rst) for a full walkthrough.
 
 ### Cross-Process Exploration
 
-The approaches above interleave concurrency *within one Python process*. Cross-process exploration extends DPOR to **separate Python processes** that contend on shared *external* state (SQL and Redis). Each worker runs frontrun's SQL/Redis interception and coordinates with a parent over a socket; the Rust DPOR engine drives the search at external-access granularity, pruning equivalent interleavings and detecting cross-worker `SELECT FOR UPDATE` deadlocks.
+The approaches above interleave concurrency *within one Python process*. Cross-process exploration extends DPOR to **separate Python processes** that contend on shared *external* state (SQL and Redis). Each worker runs frontrun's SQL/Redis interception and coordinates with a parent over a socket; the Rust DPOR engine explores alternative orderings of SQL statements and Redis commands.
 
-`frontrun.explore(..., execution="process")` mirrors the threads/async interface (install the `process` extra: `pip install frontrun[process]`). The only differences are inherent to processes: workers are serialised with **dill** (so closures and lambdas work, not just module-level functions), and `setup()` returns a **handle** to the external state (e.g. a SQLite path or DB URL) that is passed to each `worker(state)` and to `invariant(state)`. `setup` and `invariant` run in the coordinator process; workers run in their own spawned processes. It returns the same `InterleavingResult` as threads/async.
+Run `pip install "frontrun[process]"` to install dill and sqlglot. `frontrun.explore(..., execution="process")` serialises workers with dill, so closures and lambdas work too. The coordinator runs `setup()` and passes a handle to the external state (e.g. a SQLite path or DB URL) to each `worker(state)` and to `invariant(state)`. The result is the same `InterleavingResult` used for threads and async tasks.
 
 This multiprocessing path must be launched from a file-backed `.py` module, not stdin, `python -c`, or a REPL/notebook cell. For those environments, use `explore_processes()` with importable `"module:callable"` targets.
 
@@ -330,7 +350,8 @@ def test_counter_race(tmp_path):
         invariant=lambda state: read(state) == 2,
         execution="process",
     )
-    assert not result.property_holds  # lost-update race found across processes
+    assert result.property_holds is False
+    assert result.failure_kind == "invariant"
 ```
 
 `execution="process"` accepts sync `strategy="dpor"` only; async workers and other strategies raise `ValueError`. SQLite needs nothing extra; Redis workers need the `redis` package and a running server.
@@ -352,11 +373,13 @@ result = frontrun.explore_processes(
     strategy="exhaustive",
     max_iterations=50,
 )
-if not result.ok:
+if result.ok is None:
+    raise RuntimeError(result.truncation or "Inconclusive exploration")
+if result.ok is False:
     raise AssertionError(result.failure)
 ```
 
-`strategy="dpor"` (default) prunes equivalent interleavings and detects deadlocks; `strategy="exhaustive"` brute-forces every interleaving as a reduction-free cross-check. `reuse_workers=True` keeps workers alive across clean iterations (available on both entry points with DPOR; the lower-level exhaustive strategy rejects it). After a deadlock or aborted iteration, frontrun kills the poisoned processes and launches fresh ones before continuing. Thread execution rejects worker reuse because Python cannot safely terminate a stuck thread. Cross-process tests spawn real processes and are marked with the pytest `e2e` marker — run them via `make test-e2e-3.14` or `pytest -m e2e`. (Cross-process mode installs its interception in Python, so it does not need the `frontrun` CLI wrapper.)
+The default `strategy="dpor"` prunes equivalent interleavings. The lower-level API also offers `strategy="exhaustive"` as a cross-check. Both entry points support `reuse_workers=True` with DPOR to keep workers alive across clean iterations. See the [cross-process guide](docs/cross_process.rst) for worker reuse, deadlocks, and how to interpret `truncation` and `exhausted`.
 
 ### Virtual Clock: Timeout, Retry, and TTL Races
 
@@ -383,10 +406,10 @@ def delayed_writer(s):    # a retry/timer firing one virtual second later
 result = frontrun.explore(
     setup=State,
     workers=[rmw_worker, delayed_writer],
-    invariant=lambda s: s.x == 100,
+    invariant=lambda s: s.x in (100, 101),  # either serial order is valid
     clock="explored",
 )
-assert not result.property_holds  # found: the timer fired inside the RMW window
+assert result.property_holds is False  # found: the timer fired inside the RMW window
 ```
 
 Works for sync and async workers with both `strategy="dpor"` and `strategy="random"`. Raw event-loop timers stay on the wall clock, but `asyncio.wait_for`, `asyncio.timeout`, and `asyncio.timeout_at` inside explored tasks use virtual deadlines. Passing a `time.monotonic()`-derived absolute deadline into `loop.call_at` inside an explored task mixes virtual and loop time, so the callback may fire at the wrong wall-clock time or not during the run; see [Virtual clock](docs/virtual_clock.rst) for this and the other semantics and limitations.
@@ -532,12 +555,12 @@ requested:
 ```bash
 frontrun pytest                    # cooperative lock patching is active (auto)
 pytest --frontrun-patch-locks      # explicitly enable without CLI
-pytest --no-frontrun-patch-locks   # explicitly disable even under CLI
+frontrun pytest --no-frontrun-patch-locks  # disable automatic patching
 ```
 
-Tests that use `frontrun.explore()` or `frontrun.explore_random()` will be
-**automatically skipped** when run without the frontrun CLI, preventing
-confusing failures when the environment isn't properly set up.
+Plain `pytest` skips synchronous DPOR and random thread exploration by default. The
+`--frontrun-patch-locks` flag enables cooperative locks without native I/O
+interception. Async and process exploration can run without the CLI.
 
 ## Platform Compatibility
 
@@ -558,8 +581,11 @@ confusing failures when the environment isn't properly set up.
 
 ### Prefer `assert_holds()` over manual asserts
 
-`InterleavingResult` exposes a convenience helper that raises `AssertionError`
-with the race explanation on failure and returns `None` silently on success:
+`result.assert_holds()` returns normally on a pass, raises `AssertionError` with the
+explanation on failure, and raises `frontrun.InconclusiveExploration` if the
+run was inconclusive. When testing that Frontrun finds a known bug, use
+`assert result.property_holds is False` so an inconclusive run (`None`)
+can't satisfy the assertion.
 
 ```python
 result = frontrun.explore(setup=setup, workers=[thread1, thread2], invariant=invariant)
@@ -575,10 +601,7 @@ result.assert_holds(msg_prefix="transfer race: ")
 ### Running Tests
 
 ```bash
-# Build everything and run tests
-make test-3.11
-
-# Or via the frontrun CLI
-make build-dpor-3.11 build-io
-frontrun .venv-3.11/bin/pytest -v
+make test-3.14              # fast suite
+make test-e2e-3.14          # subprocess tests without external services
+make test-integration-3.14  # integration tests, including Redis and PostgreSQL
 ```
