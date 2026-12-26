@@ -171,8 +171,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
     )
     clock = clock_config.mode
     # Compute serializable baseline if requested.
-    with trace_filter_scope(trace_packages):
-        serial_valid_states, serial_hash_fn = compute_serializable_baseline_sync(setup, threads, serializable_invariant)
+    serial_valid_states, serial_hash_fn = compute_serializable_baseline_sync(setup, threads, serializable_invariant)
 
     num_threads = len(threads)
     # With a virtual clock the engine gets one extra thread: the clock actor
@@ -190,6 +189,8 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
     # certify_pass() at the end, from evidence gathered below.
     result = InterleavingResult(property_holds=None)
     workers_entered = [False] * num_threads
+    completed_executions = 0
+    degradation_events: list[str] = []
     stable_ids = StableObjectIds()
     # Shared lock serialising ALL PyO3 calls to engine/execution objects.
     # On free-threaded Python, PyO3 &mut self borrows panic rather than
@@ -425,6 +426,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                             raise
 
                     result.num_explored += 1
+                    result.unique_interleavings = result.num_explored
 
                     # Fail closed on the coverage claim (issue #250): a worker
                     # blocked on a modeled row lock after its engine step was
@@ -449,14 +451,15 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                     # DPOR schedule, so invariant/race/serializability checks below
                     # must be skipped rather than scored as a normal completion.
                     scheduler_timed_out = isinstance(scheduler._error, TimeoutError)
-                    _evaluate_invariant = _scheduler_run_evaluable(scheduler._error)
+                    scheduler_truncated = scheduler._truncated
+                    _evaluate_invariant = _scheduler_run_evaluable(scheduler._error) and not scheduler_truncated
                     if scheduler_timed_out:
                         # Python threads cannot be terminated safely. Once a run
                         # times out, survivors may continue outside scheduler
                         # control and no later execution is trustworthy, so the
                         # search stops here and never claims full coverage.
-                        clear_instr_cache()
                         result.exhausted = False
+                        _record_execution(emit=True)
                         if result.property_holds is False:
                             # An earlier execution already proved a counterexample.
                             # The timeout bounds how much more of the space was
@@ -472,6 +475,16 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                         )
                         result.explanation = result.inconclusive_reason
                         return result
+                    if scheduler_truncated:
+                        result.exhausted = False
+                        trunc_msg = (
+                            f"DPOR execution {result.num_explored} was truncated at max_branches={max_branches} "
+                            "(inconclusive); increase max_branches to explore the full execution."
+                        )
+                        if not degradation_events:
+                            degradation_events.append(trunc_msg)
+                        _record_execution(emit=True)
+                        break
                     if _deadlock_err is not None:
                         with engine_lock:
                             schedule = execution.schedule_trace
@@ -486,8 +499,14 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                         if reproduce_on_failure > 0 and result.reproduction_attempts == 0 and not runner.timed_out:
                             _record_reproduction(schedule_list, None)
 
+                        if runner.timed_out:
+                            # A worker thread failed to unwind after deadlock;
+                            # do not launch further executions with survivors.
+                            result.exhausted = False
+                            _record_execution(emit=True)
+                            return result
+
                         if stop_on_first:
-                            clear_instr_cache()
                             _record_execution(emit=True)
                             return result
 
@@ -512,7 +531,6 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                                 races_detected=True,
                             )
                             if stop_on_first:
-                                clear_instr_cache()
                                 _record_execution(emit=True)
                                 return result
 
@@ -526,7 +544,6 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                                 schedule = execution.schedule_trace
                             record_dpor_failure(result, list(schedule), ser_explanation)
                             if stop_on_first:
-                                clear_instr_cache()
                                 _record_execution(emit=True)
                                 return result
 
@@ -572,17 +589,17 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                         if result.sql_anomaly is None:
                             result.sql_anomaly = classify_sql_anomaly(recorder.events)
                         if stop_on_first:
-                            clear_instr_cache()
                             _record_execution(emit=True)
                             return result
 
-                    # Clear instruction cache between executions to avoid stale code ids
-                    clear_instr_cache()
+                    if _evaluate_invariant:
+                        completed_executions += 1
 
                     # Collect report data before next_execution() consumes pending races
                     _record_execution()
 
         finally:
+            clear_instr_cache()
             set_lock_timeout(prev_lock_timeout)
             if preload_dispatcher is not None:
                 preload_dispatcher.stop()
@@ -596,14 +613,12 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
         # Failures recorded with stop_on_first=False fall through to here.
         return result
     # No failure found: certify (or honestly refuse to certify) the pass.
-    # dpor_exploration_iter always yields the baseline execution, so a
-    # zero-execution outcome can only mean the total_timeout budget expired
-    # before it completed.
     return certify_pass(
         result=result,
         evidence=PassEvidence(
-            executions=result.num_explored,
+            executions=completed_executions,
             workers_executed=workers_entered,
+            degradation_events=degradation_events,
             vacuous_reason=(
                 f"total_timeout={total_timeout!r}s elapsed before any interleaving completed; "
                 "increase total_timeout or reduce the workload"

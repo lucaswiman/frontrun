@@ -21,8 +21,32 @@ import threading
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 
-# Directories to never trace into (stdlib, site-packages)
-_SKIP_DIRS: frozenset[str] = frozenset(p for p in sys.path if "lib/python" in p or "site-packages" in p)
+from frontrun._real_threading import lock as real_lock
+
+
+def _is_skip_sys_path(entry: str) -> bool:
+    if not entry:
+        return False
+    norm = entry.replace("\\", "/")
+    return (
+        "lib/python" in norm
+        or "lib64/python" in norm
+        or "site-packages" in norm
+        or "/Lib" in norm
+        or norm.endswith("/Lib")
+    )
+
+
+def _normalize_dir_prefix(entry: str) -> str:
+    return entry if entry.endswith(os.sep) else entry + os.sep
+
+
+# Directories to never trace into (stdlib, site-packages), pre-sorted longest-first
+# with trailing os.sep so prefix checks cannot match sibling directories
+# (e.g. ".../site-packages_extra").
+_SKIP_DIRS: tuple[str, ...] = tuple(
+    sorted({_normalize_dir_prefix(p) for p in sys.path if _is_skip_sys_path(p)}, key=len, reverse=True)
+)
 
 _THREADING_FILE = threading.__file__
 
@@ -41,12 +65,9 @@ def _filename_to_module(filename: str) -> str | None:
     path separators to dots.  Returns ``None`` for non-``.py`` files or
     files outside site-packages.
     """
-    # Longest prefix wins: on stock layouts a stdlib dir and its site-packages
-    # child are both in _SKIP_DIRS, so a file can match two prefixes.  Sorting
-    # by length (descending) makes the mapping deterministic and picks the most
-    # specific package name — iterating the frozenset directly would depend on
-    # PYTHONHASHSEED and silently break trace_packages filtering run-to-run.
-    for skip_dir in sorted(_SKIP_DIRS, key=len, reverse=True):
+    # _SKIP_DIRS is pre-sorted longest-first with trailing os.sep so a
+    # site-packages child beats its parent stdlib directory deterministically.
+    for skip_dir in _SKIP_DIRS:
         if filename.startswith(skip_dir):
             rel = filename[len(skip_dir) :]
             if rel.startswith(os.sep):
@@ -94,9 +115,18 @@ class TraceFilter:
             self._pattern: re.Pattern[str] | None = re.compile(combined)
         else:
             self._pattern = None
+        self._cache: dict[str, bool] = {}
 
     def should_trace_file(self, filename: str) -> bool:
         """Check whether *filename* should be traced."""
+        cached = self._cache.get(filename)
+        if cached is not None:
+            return cached
+        result = self._should_trace_file_uncached(filename)
+        self._cache[filename] = result
+        return result
+
+    def _should_trace_file_uncached(self, filename: str) -> bool:
         if filename == _THREADING_FILE:
             return False
         if filename.startswith("<frozen"):
@@ -134,7 +164,7 @@ _DEFAULT_FILTER = TraceFilter()
 # always sets and clears the filter outside the worker-thread window, so
 # there is no concurrent mutation.
 
-_active_filter_lock = threading.Lock()
+_active_filter_lock = real_lock()
 _active_filter: TraceFilter | None = None
 
 

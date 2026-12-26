@@ -31,6 +31,7 @@ import datetime as _datetime
 import math
 import time
 import warnings
+import weakref
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -64,6 +65,9 @@ _REAL_TIME_FUNCTIONS = {
     _real_time_ns: "time.time_ns",
     _real_monotonic_ns: "time.monotonic_ns",
     _real_perf_counter_ns: "time.perf_counter_ns",
+}
+_REAL_TIME_FUNCTION_IDS: dict[int, tuple[Any, str]] = {
+    id(func): (func, label) for func, label in _REAL_TIME_FUNCTIONS.items()
 }
 _warned_captured_refs: set[tuple[str, str, str, str]] = set()
 
@@ -129,10 +133,9 @@ def validate_clock_options(
 
 
 #: Code objects already scanned by :func:`warn_if_captured_time_reference`.
-#: Scanning is O(globals+locals), so we do it at most once per code object per
-#: process.  ``id``-reuse across freed code objects is possible but harmless
-#: here (code objects for explored workers stay alive for the run's duration).
-_scanned_code_objects: set[CodeType] = set()
+#: Scanning is O(globals+locals), so we do it at most once per live code object.
+#: A WeakSet avoids pinning dynamically created code objects for process lifetime.
+_scanned_code_objects: weakref.WeakSet[CodeType] = weakref.WeakSet()
 _diagnostics_lock = _rt.lock()
 
 
@@ -167,9 +170,10 @@ def warn_if_captured_time_reference(frame: Any) -> None:
             except RuntimeError:
                 continue
         for name, value in items:
-            label = next((candidate for func, candidate in _REAL_TIME_FUNCTIONS.items() if value is func), None)
-            if label is None:
+            entry = _REAL_TIME_FUNCTION_IDS.get(id(value))
+            if entry is None or value is not entry[0]:
                 continue
+            label = entry[1]
             key = (code.co_filename, qualname, name, label)
             with _diagnostics_lock:
                 if key in _warned_captured_refs:

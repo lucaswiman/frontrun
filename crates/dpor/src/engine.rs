@@ -561,9 +561,17 @@ impl DporEngine {
                     && attempt.thread_id != release.thread_id
                 {
                     if attempt.path_id > release.path_id {
-                        self.path.insert_wakeup(release.path_id, attempt.thread_id);
+                        self.path.insert_reversal_wakeup(
+                            release.path_id,
+                            attempt.path_id,
+                            attempt.thread_id,
+                        );
                     } else if !attempt.acquired {
-                        self.path.insert_wakeup(attempt.path_id, release.thread_id);
+                        self.path.insert_reversal_wakeup(
+                            attempt.path_id,
+                            release.path_id,
+                            release.thread_id,
+                        );
                     }
                 }
             }
@@ -1543,5 +1551,103 @@ mod tests {
         // Without a leaked preference for T0, active_thread 1 must be chosen at pos 1.
         assert_eq!(engine.schedule(&mut exec2), Some(1));
         assert_eq!(engine.schedule(&mut exec2), Some(1));
+    }
+
+    /// Soundness regression: when a deferred lock attempt (e.g. explored-clock
+    /// timeout) comes from an actor that was disabled at `release.path_id` and
+    /// enabled by another worker afterward, reversing `(release, attempt)` must
+    /// wake the enabling worker at `release.path_id` even under unbounded DPOR.
+    #[test]
+    fn test_deferred_lock_attempt_reversal_wakes_enabling_thread_when_actor_disabled() {
+        const LOCK_ID: u64 = 7;
+        for bound in [Some(2), None] {
+            let mut engine = DporEngine::new(3, bound, 1000, Some(30), SearchStrategy::Dfs);
+            let mut saw_timeout_while_held = false;
+
+            loop {
+                let mut exec = engine.begin_execution();
+                exec.block_thread(2); // clock actor starts disabled
+                let mut lock_held_by: Option<usize> = None;
+                let mut t0_pc = 0usize;
+                let mut t1_pc = 0usize;
+                let mut timed_out = false;
+                let mut clock_armed = false;
+
+                while let Some(tid) = engine.schedule(&mut exec) {
+                    let pid = engine.path.current_position() - 1;
+                    match tid {
+                        0 => match t0_pc {
+                            0 => {
+                                lock_held_by = Some(0);
+                                engine.process_sync(&mut exec, 0, SyncEvent::LockAcquire { lock_id: LOCK_ID }, Some(pid));
+                                t0_pc = 1;
+                            }
+                            1 => {
+                                lock_held_by = None;
+                                engine.process_sync(&mut exec, 0, SyncEvent::LockRelease { lock_id: LOCK_ID }, Some(pid));
+                                exec.unblock_thread(1);
+                                t0_pc = 2;
+                                exec.finish_thread(0);
+                            }
+                            _ => unreachable!(),
+                        },
+                        1 => match t1_pc {
+                            0 => {
+                                // Arm timed acquire; clock actor 2 becomes enabled and preferred.
+                                clock_armed = true;
+                                exec.unblock_thread(2);
+                                engine.prefer_next_thread(2);
+                                if lock_held_by.is_none() {
+                                    lock_held_by = Some(1);
+                                    engine.process_sync(&mut exec, 1, SyncEvent::LockAcquire { lock_id: LOCK_ID }, Some(pid));
+                                    t1_pc = 1;
+                                } else {
+                                    exec.block_thread(1);
+                                }
+                            }
+                            1 => {
+                                if !timed_out {
+                                    lock_held_by = None;
+                                    engine.process_sync(&mut exec, 1, SyncEvent::LockRelease { lock_id: LOCK_ID }, Some(pid));
+                                }
+                                t1_pc = 2;
+                                exec.finish_thread(1);
+                            }
+                            _ => unreachable!(),
+                        },
+                        2 => {
+                            assert!(clock_armed);
+                            clock_armed = false;
+                            engine.process_sync(
+                                &mut exec,
+                                2,
+                                SyncEvent::LockAttempt { lock_id: LOCK_ID, acquired: false },
+                                Some(pid),
+                            );
+                            if lock_held_by == Some(0) {
+                                timed_out = true;
+                                saw_timeout_while_held = true;
+                                t1_pc = 1;
+                                exec.unblock_thread(1);
+                            }
+                            exec.block_thread(2);
+                        }
+                        _ => unreachable!(),
+                    }
+                    if t0_pc == 2 && t1_pc == 2 {
+                        exec.finish_thread(2);
+                    }
+                }
+
+                if saw_timeout_while_held || !engine.next_execution_after(&exec) {
+                    break;
+                }
+            }
+
+            assert!(
+                saw_timeout_while_held,
+                "failed to explore timeout-before-release with preemption_bound={bound:?}"
+            );
+        }
     }
 }

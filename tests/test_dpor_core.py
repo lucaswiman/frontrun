@@ -226,7 +226,7 @@ def test_dpor_exploration_iter_stops_when_deadline_expires_mid_run(
         fake_now[0] += 1.0
         return t
 
-    monkeypatch.setattr(concurrency.time, "monotonic", _monotonic)
+    monkeypatch.setattr(concurrency, "real_monotonic", _monotonic)
 
     lock = _RecordingLock()
 
@@ -244,7 +244,7 @@ def test_dpor_exploration_iter_does_not_run_schedule_planned_after_deadline(
     from frontrun._dpor_core import concurrency, dpor_exploration_iter
 
     fake_now = [0.0]
-    monkeypatch.setattr(concurrency.time, "monotonic", lambda: fake_now[0])
+    monkeypatch.setattr(concurrency, "real_monotonic", lambda: fake_now[0])
 
     class SlowPlanningEngine(_StubEngine):
         def next_execution(self) -> bool:

@@ -5,13 +5,15 @@ from __future__ import annotations
 from typing import Any
 
 try:
-    from frontrun._dpor import PyDporEngine  # type: ignore[reportAttributeAccessIssue]
+    from frontrun._dpor import PyDporEngine, PyExecution  # type: ignore[reportAttributeAccessIssue]
 except ModuleNotFoundError as _err:
     raise ModuleNotFoundError(
         "frontrun._dpor_core requires the frontrun._dpor Rust extension.\n"
         "Build it with:  make build-dpor-3.14   (or build-dpor-3.11 / build-dpor-3.14t)\n"
         "Or install from source:  pip install -e ."
     ) from _err
+
+__all__ = ["PyDporEngine", "PyExecution", "make_dpor_engine"]
 
 
 def make_dpor_engine(

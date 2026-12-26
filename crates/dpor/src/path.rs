@@ -364,7 +364,8 @@ impl Path {
             if !siblings.is_empty() {
                 branch.wakeup = siblings;
             }
-        } else if chosen != fallback && within_bound(fallback) {
+        }
+        if guided.is_none() && preference.is_some() && chosen != fallback && within_bound(fallback) {
             // Preferring an enabled clock actor changes exploration order.
             // Keep the normal continuation where this worker runs first.
             branch.wakeup.insert(&[fallback]);
@@ -483,6 +484,39 @@ impl Path {
         }
 
         self.branches[path_id].wakeup.insert(&[thread_id]);
+    }
+
+    /// Insert a wakeup at `target_pos` to reverse a deferred lock-release /
+    /// attempt pair with `actor_thread` at `source_pos`.
+    ///
+    /// When `actor_thread` is disabled at `target_pos` (for example, an
+    /// explored-clock actor only enabled once another worker arms a timed wait,
+    /// or a waiter unblocked by an intermediate thread), wakes the first
+    /// independent enabling thread from `compute_notdep`.
+    pub fn insert_reversal_wakeup(
+        &mut self,
+        target_pos: usize,
+        source_pos: usize,
+        actor_thread: usize,
+    ) {
+        if target_pos >= self.branches.len() {
+            return;
+        }
+        let disabled_at_target = self.branches[target_pos]
+            .threads
+            .get(actor_thread)
+            .copied()
+            == Some(ThreadStatus::Disabled);
+        if !disabled_at_target {
+            self.insert_wakeup(target_pos, actor_thread);
+            return;
+        }
+        if source_pos > target_pos {
+            let (notdep, _) = self.compute_notdep(target_pos, source_pos, actor_thread);
+            if notdep.len() > 1 {
+                self.insert_wakeup(target_pos, notdep[0]);
+            }
+        }
     }
 
     /// Another initial can cover the reversal only if its prefix can commute

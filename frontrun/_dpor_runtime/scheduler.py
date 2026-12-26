@@ -23,6 +23,7 @@ from frontrun._dpor_core import (
     sync_clock_actor,
     wake_sync_id,
 )
+from frontrun._opcode_observer import _safe_getattr
 from frontrun._opcode_observer import anchor_label as _anchor_label
 from frontrun._virtual_clock import VirtualClock, WakeEvent, real_monotonic
 
@@ -125,6 +126,7 @@ class DporScheduler:
         self._deadlines = self._clock_port.coordinator
         self._spin_waiters = self._clock_port.spin_waiters
         self._finished = False
+        self._truncated = False
         self._error: Exception | None = None
         self._threads_done: set[int] = set()
         self._current_thread: int | None = None
@@ -535,10 +537,8 @@ class DporScheduler:
                         self._condition.notify_all()
                         return
                 # Close the wake happens-before edge (clock advance → resume).
-                report_sync = getattr(self.engine, "report_sync", None)
-                if report_sync is not None:
-                    with self._engine_lock:
-                        report_sync(self.execution, thread_id, "lock_acquire", wake_sync_id(thread_id), None)
+                with self._engine_lock:
+                    self.engine.report_sync(self.execution, thread_id, "lock_acquire", wake_sync_id(thread_id), None)
             finally:
                 _scheduler_tls._in_dpor_machinery = prev_machinery
 
@@ -617,6 +617,11 @@ class DporScheduler:
 
                 self._exact_deadlock_candidate_at = None
                 scheduled = self.engine.schedule(self.execution)
+                if scheduled is None and getattr(self.execution, "truncated", False):
+                    self._truncated = True
+                    self._finished = True
+                    self._last_scheduled_path_id = None
+                    return None
                 # Save the selected position before another schedule call advances it.
                 _pp = getattr(self.engine, "path_position", None)
                 self._last_scheduled_path_id = _pp - 1 if _pp is not None else None
@@ -687,7 +692,13 @@ class DporScheduler:
                             if next_thread is None and len(self._threads_done) >= self.num_threads:
                                 self._finished = True
                             self._condition.notify_all()
-                            continue
+                            if (
+                                next_thread is not None
+                                or self._exact_deadlock_candidate_at is not None
+                                or self._finished
+                                or self._error is not None
+                            ):
+                                continue
                         if self._reschedule_done_current_unlocked():
                             continue
                         self._error = TimeoutError(
@@ -829,6 +840,7 @@ class DporScheduler:
                             _pending_io.extend(_io_pairs)
                         else:
                             _dpor_tls.pending_io = _io_pairs
+                            self._pending_io_by_thread[thread_id] = _io_pairs
                             _pending_io = _io_pairs
                 # NOTE: We intentionally do NOT skip scheduling inside explicit
                 # SQL transactions.  SQL atomicity is handled separately by
@@ -899,13 +911,23 @@ class DporScheduler:
                     if not self._condition.wait(timeout=self._condition_wait_timeout()):
                         if self._reschedule_done_current_unlocked():
                             continue
+                        if self._exact_deadlock_candidate_at is not None:
+                            self._current_thread = self._schedule_next()
+                            self._condition.notify_all()
+                            continue
                         if self.virtual_clock is not None and self._current_thread is None:
                             next_thread = self._schedule_next()
                             self._current_thread = next_thread
                             if next_thread is None and len(self._threads_done) >= self.num_threads:
                                 self._finished = True
                             self._condition.notify_all()
-                            continue
+                            if (
+                                next_thread is not None
+                                or self._exact_deadlock_candidate_at is not None
+                                or self._finished
+                                or self._error is not None
+                            ):
+                                continue
                         self._error = TimeoutError(
                             f"DPOR deadlock: waiting for thread {thread_id}, current is {self._current_thread}"
                         )
@@ -957,13 +979,21 @@ class DporScheduler:
                         self._condition.notify_all()
                         return True
 
-                    if not self._condition.wait(timeout=self.deadlock_timeout):
+                    if not self._condition.wait(timeout=self._condition_wait_timeout()):
                         if self._reschedule_done_current_unlocked():
                             continue
-                        if self.virtual_clock is not None and self._schedule_idle_current_unlocked():
-                            # Idle under a virtual clock (e.g. after a timed-wait
-                            # give-up): reschedule instead of stalling.
+                        if self._exact_deadlock_candidate_at is not None:
+                            self._current_thread = self._schedule_next()
+                            self._condition.notify_all()
                             continue
+                        if self.virtual_clock is not None and self._schedule_idle_current_unlocked():
+                            if (
+                                self._current_thread is not None
+                                or self._exact_deadlock_candidate_at is not None
+                                or self._finished
+                                or self._error is not None
+                            ):
+                                continue
                         self._error = TimeoutError(
                             f"DPOR I/O deadlock before {resource_id}: waiting for thread {thread_id}, "
                             f"current is {self._current_thread}"
@@ -1019,6 +1049,14 @@ class DporScheduler:
                 self._release_row_locks_unlocked(thread_id)
                 # Clean up stale row-lock-blocked entry (safety net).
                 self._row_lock_blocked.pop(thread_id, None)
+                # Clear any active sync/IO turn owned by the exiting thread
+                # (safety net if a worker aborted mid-turn before after_* ran).
+                if self._active_sync_thread == thread_id:
+                    self._active_sync_thread = None
+                    self._next_thread_after_sync = None
+                if self._active_io_thread == thread_id:
+                    self._active_io_thread = None
+                    self._next_thread_after_io = None
                 # If the done thread was the current one, schedule next
                 if self._current_thread == thread_id:
                     next_thread = self._schedule_next()
@@ -1163,8 +1201,8 @@ class DporScheduler:
                     # Find the object in frame locals — look for instances of the right type
                     for local_val in frame.f_locals.values():
                         if type(local_val).__name__ == obj_type_name:
-                            val = getattr(local_val, attr, _SENTINEL)
-                            if val is not _SENTINEL and not callable(val):
+                            val = _safe_getattr(local_val, attr)
+                            if val is not None and not callable(val):
                                 value_repr = _safe_repr(val)
                                 break
             elif opcode in ("LOAD_GLOBAL", "STORE_GLOBAL") and instr:
@@ -1459,14 +1497,31 @@ class DporScheduler:
                     if self._current_thread == thread_id:
                         self._current_thread = holder
                         self._condition.notify_all()
-                    # Wait for the holder to release
-                    if not self._condition.wait(timeout=self.deadlock_timeout):
-                        self._row_lock_blocked.pop(thread_id, None)
-                        self._engine_unblock_thread(thread_id)
-                        if graph is not None:
-                            graph.remove_waiting(thread_id, lock_int_id, kind="row_lock")
-                        if self._finished or self._error:
-                            return acquired
+                    # Wait until the holder actually releases the row lock (looping
+                    # over spurious notifications from unrelated scheduler steps so
+                    # we stay blocked in the engine and wait-for graph until ready).
+                    wait_deadline = real_monotonic() + self.deadlock_timeout
+                    timed_out = False
+                    while (
+                        not self._finished
+                        and self._error is None
+                        and self._active_row_locks.get(res_id) not in (None, thread_id)
+                    ):
+                        remaining = wait_deadline - real_monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            break
+                        if not self._condition.wait(timeout=remaining):
+                            if self._active_row_locks.get(res_id) not in (None, thread_id):
+                                timed_out = True
+                                break
+                    self._row_lock_blocked.pop(thread_id, None)
+                    self._engine_unblock_thread(thread_id)
+                    if graph is not None:
+                        graph.remove_waiting(thread_id, lock_int_id, kind="row_lock")
+                    if self._finished or self._error:
+                        return acquired
+                    if timed_out:
                         err = TimeoutError(
                             f"DPOR row-lock wait timed out: thread {thread_id} waiting for {res_id!r} "
                             f"held by thread {holder}"
@@ -1475,12 +1530,6 @@ class DporScheduler:
                             self._error = err
                         self._condition.notify_all()
                         raise SchedulerAbort(str(err))
-                    self._row_lock_blocked.pop(thread_id, None)
-                    self._engine_unblock_thread(thread_id)
-                    if graph is not None:
-                        graph.remove_waiting(thread_id, lock_int_id, kind="row_lock")
-                    if self._finished or self._error:
-                        return acquired
                     if not self._wait_for_row_lock_turn_unlocked(thread_id):
                         return acquired
                 if already_held:
@@ -1491,11 +1540,9 @@ class DporScheduler:
                 acquired.append(res_id)
                 # Report row-lock acquire to the DPOR engine so vector clocks
                 # reflect the serialization from database row locking.
-                _elock = getattr(self, "_engine_lock", None)
-                if _elock is not None:
-                    _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
-                    with _elock:
-                        self.engine.report_sync(self.execution, thread_id, "lock_acquire", lock_int_id, _saved_path_id)
+                _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
+                with self._engine_lock:
+                    self.engine.report_sync(self.execution, thread_id, "lock_acquire", lock_int_id, _saved_path_id)
         return acquired
 
     def _release_row_locks_unlocked(self, thread_id: int, resources: list[str] | None = None) -> bool:
@@ -1508,12 +1555,10 @@ class DporScheduler:
             return False
         # Report each release to the DPOR engine so vector clocks
         # reflect the serialization from database row locking.
-        _elock = getattr(self, "_engine_lock", None)
-        if _elock is not None:
-            _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
-            for _res_id, lid in released:
-                with _elock:
-                    self.engine.report_sync(self.execution, thread_id, "lock_release", lid, _saved_path_id)
+        _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
+        for _res_id, lid in released:
+            with self._engine_lock:
+                self.engine.report_sync(self.execution, thread_id, "lock_release", lid, _saved_path_id)
         return True
 
     def release_row_locks(self, thread_id: int, resources: list[str] | None = None) -> None:
@@ -1700,14 +1745,20 @@ class _ReplayDporScheduler(DporScheduler):
         return self._wait_for_turn(thread_id)
 
     def report_and_wait(self, frame: Any, thread_id: int) -> bool:
-        # Process the opcode to keep the shadow stack in sync with
-        # exploration.  Without this, _call_might_report_access sees an
-        # empty shadow stack during replay and skips CALL scheduling
-        # points that existed during exploration, desynchronising the
-        # schedule and preventing reproduction.
+        from frontrun._cooperative import _scheduler_tls
+
+        if not self._wait_for_turn(thread_id):
+            return False
+        # Process the opcode after acquiring our turn (under the machinery
+        # guard so GC __del__ during _process_opcode never re-enters locks).
         if frame is not None:
-            _process_opcode(frame, self, thread_id)
-        return self._wait_for_turn(thread_id)
+            prev_guard = getattr(_scheduler_tls, "_in_dpor_machinery", False)
+            _scheduler_tls._in_dpor_machinery = True
+            try:
+                _process_opcode(frame, self, thread_id)
+            finally:
+                _scheduler_tls._in_dpor_machinery = prev_guard
+        return True
 
     def _wait_for_turn(self, thread_id: int) -> bool:
         with self._condition:
@@ -1960,9 +2011,18 @@ class _IOAnchoredReplayScheduler(DporScheduler):
         return self._wait_for_turn(thread_id)
 
     def report_and_wait(self, frame: Any, thread_id: int) -> bool:
+        from frontrun._cooperative import _scheduler_tls
+
+        if not self._wait_for_turn(thread_id):
+            return False
         if frame is not None:
-            _process_opcode(frame, self, thread_id)
-        return self._wait_for_turn(thread_id)
+            prev_guard = getattr(_scheduler_tls, "_in_dpor_machinery", False)
+            _scheduler_tls._in_dpor_machinery = True
+            try:
+                _process_opcode(frame, self, thread_id)
+            finally:
+                _scheduler_tls._in_dpor_machinery = prev_guard
+        return True
 
     def before_io(self, thread_id: int, resource_id: str) -> bool:
         from frontrun._cooperative import _scheduler_tls
@@ -1972,6 +2032,11 @@ class _IOAnchoredReplayScheduler(DporScheduler):
             try:
                 while True:
                     if self._finished or self._error:
+                        return False
+
+                    self._wake_scheduled_sleeper()
+                    self._replay_wake_current_timed_waiter()
+                    if self._replay_check_exact_deadlock_unlocked():
                         return False
 
                     if self._current_thread in self._threads_done:
@@ -2011,12 +2076,14 @@ class _IOAnchoredReplayScheduler(DporScheduler):
                         self._condition.notify_all()
                         return True
 
-                    if not self._condition.wait(timeout=self.deadlock_timeout):
+                    if not self._condition.wait(timeout=self._condition_wait_timeout()):
                         if self._current_thread in self._threads_done:
                             self._current_thread = self._schedule_next()
                             if self._current_thread is None and len(self._threads_done) >= self.num_threads:
                                 self._finished = True
                             self._condition.notify_all()
+                            continue
+                        if self._exact_deadlock_candidate_at is not None:
                             continue
                         self._error = TimeoutError(
                             f"DPOR IO-anchored replay deadlock before {resource_id}: "
@@ -2097,8 +2164,3 @@ class _IOAnchoredReplayScheduler(DporScheduler):
                     )
                     self._condition.notify_all()
                     return False
-
-
-# ---------------------------------------------------------------------------
-# DPOR Bytecode Runner
-# ---------------------------------------------------------------------------

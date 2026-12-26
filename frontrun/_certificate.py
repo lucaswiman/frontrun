@@ -76,6 +76,8 @@ class PassEvidence:
 def _make_inconclusive(result: InterleavingResult, reason: str) -> InterleavingResult:
     result.property_holds = None
     result.inconclusive_reason = reason
+    if result.exhausted is True:
+        result.exhausted = False
     if result.explanation is None:
         result.explanation = reason
     return result
@@ -124,8 +126,8 @@ def certify_pass(*, evidence: PassEvidence, result: InterleavingResult | None = 
                 "and no cause (degradation event / vacuous reason) explains the gap"
             )
         reason = (
-            evidence.vacuous_reason
-            or "; ".join(evidence.degradation_events)
+            "; ".join(evidence.degradation_events)
+            or evidence.vacuous_reason
             or "exploration completed no interleavings; increase the time/iteration budget or reduce the workload"
         )
         return _make_inconclusive(result, reason)

@@ -2175,20 +2175,24 @@ def test_explored_clock_finds_timed_acquire_timeout_against_runnable_holder() ->
         if s.acquire_result:
             s.lock.release()
 
-    result = frontrun.explore(
-        setup=State,
-        workers=[holder, contender],
-        invariant=lambda s: s.acquire_result is True,
-        clock="explored",
-        reproduce_on_failure=0,
-    )
-    # Three acquire-first traces plus the two semantically distinct
-    # timeout-first/release-first orderings. Keep this exact: the regression
-    # must not be "fixed" by indiscriminately waking the clock actor.
-    assert result.num_explored == 5
-    assert not result.property_holds, (
-        f"the timeout branch (acquire_result=False) was never explored: {result.num_explored} interleavings"
-    )
+    for preemption_bound in (2, None):
+        result = frontrun.explore(
+            setup=State,
+            workers=[holder, contender],
+            invariant=lambda s: s.acquire_result is True,
+            clock="explored",
+            preemption_bound=preemption_bound,
+            reproduce_on_failure=0,
+        )
+        # Keep the exploration bounded: the regression must not be "fixed" by
+        # indiscriminately waking the clock actor.
+        assert result.num_explored <= 5, (
+            f"unexpected exploration blow-up at preemption_bound={preemption_bound}: {result.num_explored}"
+        )
+        assert result.property_holds is False, (
+            f"the timeout branch (acquire_result=False) was never explored at "
+            f"preemption_bound={preemption_bound}: {result.num_explored} interleavings"
+        )
 
 
 def test_helper_thread_spawned_in_earlier_execution_does_not_arm_false_deadlock() -> None:

@@ -1880,14 +1880,11 @@ class TestLoadSpecialNameMapping:
         if sys.version_info < (3, 14):
             pytest.skip("LOAD_SPECIAL only exists on Python 3.14+")
 
-        import inspect
+        from frontrun._opcode_observer import _SPECIAL_NAMES
 
-        from frontrun._opcode_observer import _process_opcode
-
-        src = inspect.getsource(_process_opcode)
-        # Find the LOAD_SPECIAL handler and verify it maps args 2 and 3
-        assert "__aenter__" in src, "_process_opcode's LOAD_SPECIAL handler should map arg 2 to '__aenter__'"
-        assert "__aexit__" in src, "_process_opcode's LOAD_SPECIAL handler should map arg 3 to '__aexit__'"
+        # Verify LOAD_SPECIAL arg mapping covers async context managers (args 2 and 3)
+        assert _SPECIAL_NAMES[2] == "__aenter__", "LOAD_SPECIAL should map arg 2 to '__aenter__'"
+        assert _SPECIAL_NAMES[3] == "__aexit__", "LOAD_SPECIAL should map arg 3 to '__aexit__'"
 
     def test_async_context_manager_dpor_finds_race(self) -> None:
         """DPOR should find races in async context managers using __aenter__/__aexit__.

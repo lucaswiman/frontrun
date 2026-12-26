@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import _io as _io_module
 import builtins as _builtins_mod
+import collections as _collections_mod
 import dis
 import functools as _functools_mod
 import operator as _operator_mod
 import sys
 import threading
 import types
+import weakref
 from collections import deque
 from collections.abc import Callable
 from itertools import chain, dropwhile, islice
@@ -66,6 +68,7 @@ __all__ = [
     "teardown_opcode_monitoring",
     "uninstall_thread_line_trace",
     "uninstall_thread_opcode_trace",
+    "unwind_shadow_stack_for_exception",
 ]
 
 
@@ -106,41 +109,147 @@ class ShadowStack:
 # Instruction cache
 # ---------------------------------------------------------------------------
 
-# Pre-analyzed instruction cache: code object -> {offset -> instruction}.
+# Pre-analyzed instruction & exception-table caches keyed weakly by code object.
 #
-# Keyed by the code object itself (not ``id(code)``).  Using the code
-# object as the dict key keeps a strong reference, which prevents the
-# object from being garbage-collected while cached.  This eliminates the
-# stale-cache bug where a GC'd code object's id was reused by a new one
-# within a single DPOR execution.
-_INSTR_CACHE: dict[Any, dict[int, dis.Instruction]] = {}
+# Keying by the code object itself inside a WeakKeyDictionary avoids both the
+# stale-id bug and unbounded retention of dynamically compiled code objects,
+# while keeping worker functions cached across DPOR executions.
+_INSTR_CACHE: weakref.WeakKeyDictionary[Any, dict[int, dis.Instruction]] = weakref.WeakKeyDictionary()
+# Fast per-offset tuple:
+#   (opname, arg, argval, is_direct_shared, stack_effect, is_subscr_binop, is_inplace_binop)
+_FastInstr = tuple[str, int, Any, bool, int | None, bool, bool]
+_FAST_INSTR_CACHE: weakref.WeakKeyDictionary[Any, dict[int, _FastInstr]] = weakref.WeakKeyDictionary()
+# Exception handler table per code object: target_offset -> (stack_depth, push_lasti)
+_EXC_HANDLER_CACHE: weakref.WeakKeyDictionary[Any, dict[int, tuple[int, bool]]] = weakref.WeakKeyDictionary()
 # Must use real_lock() — not threading.Lock() — to avoid cooperative re-entry
 # when the pytest plugin patches threading.Lock globally.
 _INSTR_CACHE_LOCK = real_lock()
 
 
+def _parse_exception_table(code: Any) -> dict[int, tuple[int, bool]]:
+    """Decode CPython 3.11+ ``co_exceptiontable`` into ``{target_offset: (depth, lasti)}``."""
+    table: bytes = getattr(code, "co_exceptiontable", b"")
+    if not table:
+        return {}
+    handlers: dict[int, tuple[int, bool]] = {}
+    i = 0
+    n = len(table)
+
+    def read_varint() -> int:
+        nonlocal i
+        b = table[i]
+        i += 1
+        val = b & 0x3F
+        while b & 0x40:
+            val <<= 6
+            b = table[i]
+            i += 1
+            val |= b & 0x3F
+        return val
+
+    try:
+        while i < n:
+            _start = read_varint() * 2
+            _length = read_varint() * 2
+            target = read_varint() * 2
+            dl = read_varint()
+            handlers[target] = (dl >> 1, bool(dl & 1))
+    except IndexError:
+        return handlers
+    return handlers
+
+
+def _populate_code_caches(code: Any) -> tuple[dict[int, dis.Instruction], dict[int, _FastInstr]]:
+    mapping: dict[int, dis.Instruction] = {}
+    fast: dict[int, _FastInstr] = {}
+    for instr in dis.get_instructions(code):
+        opname = instr.opname
+        arg = instr.arg or 0
+        argrepr = instr.argrepr or ""
+        is_subscr = opname == "BINARY_OP" and ("[" in argrepr or "NB_SUBSCR" in argrepr.upper())
+        is_inplace = opname == "BINARY_OP" and argrepr.endswith("=")
+        is_direct = opname in _DIRECT_SHARED_OPCODES or is_subscr
+        try:
+            effect: int | None = dis.stack_effect(instr.opcode, instr.arg)
+        except (ValueError, TypeError):
+            effect = None
+        mapping[instr.offset] = instr
+        fast[instr.offset] = (opname, arg, instr.argval, is_direct, effect, is_subscr, is_inplace)
+    handlers = _parse_exception_table(code)
+    _INSTR_CACHE[code] = mapping
+    _FAST_INSTR_CACHE[code] = fast
+    _EXC_HANDLER_CACHE[code] = handlers
+    return mapping, fast
+
+
 def _get_instructions(code: Any) -> dict[int, dis.Instruction]:
     """Get a mapping from byte offset to Instruction for a code object."""
-    # Fast path: already cached (safe to read without lock on GIL builds;
-    # on free-threaded builds dict reads are internally locked)
     cached = _INSTR_CACHE.get(code)
     if cached is not None:
         return cached
     with _INSTR_CACHE_LOCK:
-        # Double-check after acquiring lock
-        if code in _INSTR_CACHE:
-            return _INSTR_CACHE[code]
-        mapping = {}
-        for instr in dis.get_instructions(code):
-            mapping[instr.offset] = instr
-        _INSTR_CACHE[code] = mapping
+        cached = _INSTR_CACHE.get(code)
+        if cached is not None:
+            return cached
+        mapping, _ = _populate_code_caches(code)
         return mapping
 
 
+def _get_fast_instructions(code: Any) -> dict[int, _FastInstr]:
+    """Get pre-analyzed per-offset tuples for *code*."""
+    cached = _FAST_INSTR_CACHE.get(code)
+    if cached is not None:
+        return cached
+    with _INSTR_CACHE_LOCK:
+        cached = _FAST_INSTR_CACHE.get(code)
+        if cached is not None:
+            return cached
+        _, fast = _populate_code_caches(code)
+        return fast
+
+
+def _get_exc_handlers(code: Any) -> dict[int, tuple[int, bool]]:
+    """Get ``{target_offset: (depth, lasti)}`` for *code*'s exception table."""
+    cached = _EXC_HANDLER_CACHE.get(code)
+    if cached is not None:
+        return cached
+    with _INSTR_CACHE_LOCK:
+        cached = _EXC_HANDLER_CACHE.get(code)
+        if cached is not None:
+            return cached
+        _populate_code_caches(code)
+        return _EXC_HANDLER_CACHE.get(code, {})
+
+
+def unwind_shadow_stack_for_exception(code: Any, offset: int, frame: Any, scheduler: Any) -> None:
+    """Unwind *frame*'s shadow stack to the exception handler's expected depth.
+
+    When an exception is raised mid-expression and caught by an ``except`` or
+    ``finally`` handler inside the same frame, CPython truncates the evaluation
+    stack to ``entry.depth`` and pushes ``(lasti?, exception)``.  Mirroring
+    that unwind keeps iterator markers and surrounding operands aligned.
+    """
+    entry = _get_exc_handlers(code).get(offset)
+    if entry is None:
+        return
+    depth, push_lasti = entry
+    shadow = scheduler.get_shadow_stack(id(frame))
+    if len(shadow.stack) > depth:
+        del shadow.stack[depth:]
+    else:
+        while len(shadow.stack) < depth:
+            shadow.stack.append(None)
+    if push_lasti:
+        shadow.stack.append(None)
+    shadow.stack.append(None)  # the caught exception object
+
+
 def clear_instr_cache() -> None:
-    """Clear the instruction cache (called between DPOR executions)."""
+    """Clear the instruction caches."""
     with _INSTR_CACHE_LOCK:
         _INSTR_CACHE.clear()
+        _FAST_INSTR_CACHE.clear()
+        _EXC_HANDLER_CACHE.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +336,20 @@ except ImportError:
     pass
 _IO_CLIENT_TYPES: tuple[type, ...] = tuple(_io_client_types)
 del _io_client_types
+
+_SUPPRESSED_IO_TYPES: tuple[type, ...] = _IO_WRAPPER_TYPES + _IO_CLIENT_TYPES
+_MUTABLE_CONTAINERS: tuple[type, ...] = (list, dict, set, bytearray, deque)
+_SPECIAL_NAMES: dict[int, str] = {0: "__enter__", 1: "__exit__", 2: "__aenter__", 3: "__aexit__"}
+_VIEW_METHODS: frozenset[str] = frozenset({"items", "keys", "values", "__iter__", "__reversed__"})
+_TUPLEGETTER_TYPE: type | None = getattr(_collections_mod, "_tuplegetter", None)
+
+# Conservative fail-closed sentinels:
+# - _UNKNOWN_OBJECT_SENTINEL merges attribute/subscript accesses when the
+#   shadow stack could not track the receiver (e.g. ``get_box().count += 1``).
+# - _CLOSURE_CELL_SENTINEL merges closure cell accesses by variable name so
+#   distinct closures sharing a ``nonlocal`` cell still conflict.
+_UNKNOWN_OBJECT_SENTINEL = object()
+_CLOSURE_CELL_SENTINEL = object()
 
 # DB cursor types: tracked at Python object level even though they are also
 # I/O client types.  Two threads sharing a single cursor is a real race
@@ -354,8 +477,17 @@ def _safe_getattr(obj: Any, attr: str) -> Any:
             candidate = cls_dict[attr]
             # Data descriptors have __set__ or __delete__ in addition to __get__.
             # These include property, cached_property, and ORM descriptors.
-            # Skip them to avoid triggering side-effectful getters.
+            # Skip them to avoid triggering side-effectful getters, EXCEPT for
+            # side-effect-free C slot descriptors (``__slots__``) and
+            # ``collections.namedtuple`` field getters.
             if hasattr(candidate, "__set__") or hasattr(candidate, "__delete__"):
+                if isinstance(candidate, types.MemberDescriptorType) or (
+                    _TUPLEGETTER_TYPE is not None and isinstance(candidate, _TUPLEGETTER_TYPE)
+                ):
+                    try:
+                        return candidate.__get__(obj, type(obj))
+                    except AttributeError:
+                        return None
                 return None
             # Non-data descriptors (regular methods, staticmethod, classmethod)
             # are safe to invoke via getattr.
@@ -376,17 +508,20 @@ def _make_object_key(obj_id: int, name: Any) -> int:
 # Module-level reverse map: object_key -> human-readable description.
 # Set to a dict when report collection is active, None otherwise.
 _object_key_reverse_map: dict[int, str] | None = None
+_REVERSE_MAP_LOCK = real_lock()
 
 
 def get_object_key_reverse_map() -> dict[int, str] | None:
     """Return the current reverse map (or None if not collecting)."""
-    return _object_key_reverse_map
+    with _REVERSE_MAP_LOCK:
+        return _object_key_reverse_map
 
 
 def set_object_key_reverse_map(rmap: dict[int, str] | None) -> None:
     """Set or clear the reverse map for object key descriptions."""
     global _object_key_reverse_map
-    _object_key_reverse_map = rmap
+    with _REVERSE_MAP_LOCK:
+        _object_key_reverse_map = rmap
 
 
 class StableObjectIds:
@@ -426,9 +561,10 @@ class StableObjectIds:
     # stall exploration.  These are generous; typical state graphs are tiny.
     _MAX_PREREGISTER_OBJECTS = 100_000
 
-    __slots__ = ("_map", "_next_id", "_preregistered")
+    __slots__ = ("_lock", "_map", "_next_id", "_preregistered")
 
     def __init__(self) -> None:
+        self._lock = real_lock()
         self._map: dict[int, int] = {}
         self._next_id = 0
         # Stable IDs assigned by pre_register (setup-reachable objects).
@@ -437,8 +573,7 @@ class StableObjectIds:
         # distinguish instances of the same class (defect #22).
         self._preregistered: set[int] = set()
 
-    def get(self, obj: object) -> int:
-        """Return the stable ID for *obj*, assigning one on first access."""
+    def _get_unlocked(self, obj: object) -> int:
         py_id = id(obj)
         stable_id = self._map.get(py_id)
         if stable_id is None:
@@ -447,100 +582,77 @@ class StableObjectIds:
             self._next_id += 1
         return stable_id
 
+    def get(self, obj: object) -> int:
+        """Return the stable ID for *obj*, assigning one on first access."""
+        with self._lock:
+            return self._get_unlocked(obj)
+
     def pre_register(self, root: object) -> None:
-        """Assign stable IDs to *root*'s object graph in deterministic order.
-
-        Called once per execution, right after ``setup()`` and before any
-        worker runs.  Performs a deterministic breadth-first traversal of the
-        graph reachable from *root* and calls :meth:`get` on each object so
-        the counter IDs are assigned in a **schedule-independent** order that
-        is identical across executions (since ``setup()`` rebuilds the same
-        logical graph each time).
-
-        Traversal order is fully determined by structure, never by runtime
-        scheduling:
-
-        * ``__dict__`` attributes — sorted by attribute name.
-        * ``list`` / ``tuple`` — index order.
-        * ``dict`` — value insertion order (part of Python's language-level
-          mapping contract and therefore stable for deterministic ``setup``).
-        * ``set`` / ``frozenset`` — **skipped** (iteration order is not
-          deterministic across processes), so their elements register lazily.
-
-        Cycles are handled via a visited set; primitive leaf values (``str``,
-        ``int``, ``float``, ``bool``, ``bytes``, ``None``) are not registered
-        because they are never used as DPOR access objects.
-        """
+        """Assign stable IDs to *root*'s object graph in deterministic order."""
         seen: set[int] = set()
         queue: deque[object] = deque([root])
         count = 0
-        while queue and count < self._MAX_PREREGISTER_OBJECTS:
-            obj = queue.popleft()
-            oid = id(obj)
-            if oid in seen:
-                continue
-            seen.add(oid)
-            # Skip primitive/immutable leaves: never DPOR access objects and
-            # potentially interned/shared (registering them is harmless but
-            # pointless and could explode the walk).
-            if obj is None or isinstance(obj, (str, bytes, int, float, bool, complex)):
-                continue
-            # Assign this object's stable ID now, in deterministic order,
-            # and record it as pre-registered (run-stable identity).
-            self._preregistered.add(self.get(obj))
-            count += 1
-            self._enqueue_children(obj, queue)
+        with self._lock:
+            while queue and count < self._MAX_PREREGISTER_OBJECTS:
+                obj = queue.popleft()
+                oid = id(obj)
+                if oid in seen:
+                    continue
+                seen.add(oid)
+                if obj is None or isinstance(obj, (str, bytes, int, float, bool, complex)):
+                    continue
+                self._preregistered.add(self._get_unlocked(obj))
+                count += 1
+                self._enqueue_children(obj, queue)
 
     @staticmethod
     def _enqueue_children(obj: object, queue: deque[object]) -> None:
         """Append *obj*'s children to *queue* in a deterministic order."""
-        # Instance attributes, sorted by name (always str — no repr needed).
-        obj_dict = getattr(obj, "__dict__", None)
+        try:
+            obj_dict = object.__getattribute__(obj, "__dict__")
+        except AttributeError:
+            obj_dict = None
         if isinstance(obj_dict, dict):
             queue.extend(obj_dict[key] for key in sorted(obj_dict))
+        obj_type = type(obj)
+        slot_descriptors: dict[str, types.MemberDescriptorType] = {}
+        for cls in obj_type.__mro__:
+            for name, val in cls.__dict__.items():
+                if name not in slot_descriptors and isinstance(val, types.MemberDescriptorType):
+                    slot_descriptors[name] = val
+        if slot_descriptors:
+            for name in sorted(slot_descriptors):
+                try:
+                    queue.append(slot_descriptors[name].__get__(obj, obj_type))
+                except AttributeError:
+                    pass
         if isinstance(obj, (list, tuple)):
             queue.extend(obj)
         elif isinstance(obj, dict):
-            # Never sort by key repr: the default object repr embeds a memory
-            # address, so two otherwise-identical setup graphs can assign
-            # different instance suffixes to replay anchors.  Dict insertion
-            # order is language-defined and is the deterministic setup()
-            # contract already required by exploration/replay.
             queue.extend(obj.values())
-        # set/frozenset deliberately omitted: iteration order is not stable
-        # across processes, so registering their elements here would itself
-        # be schedule-independent but process-dependent; leave them lazy.
 
     def is_preregistered(self, obj: object) -> bool:
-        """Whether *obj* got its stable ID from :meth:`pre_register`.
-
-        Only pre-registered IDs are deterministic across the exploration and
-        replay runs (first-touch IDs depend on the runtime schedule), so only
-        they are safe to embed in replay anchor labels.
-        """
-        stable_id = self._map.get(id(obj))
-        return stable_id is not None and stable_id in self._preregistered
+        """Whether *obj* got its stable ID from :meth:`pre_register`."""
+        with self._lock:
+            stable_id = self._map.get(id(obj))
+            return stable_id is not None and stable_id in self._preregistered
 
     def reset_for_execution(self) -> None:
-        """Clear the mapping at the start of each execution.
-
-        Since ``frontrun.explore`` creates fresh state objects each execution,
-        old ``id(obj)`` values are stale.  The mapping is rebuilt by
-        :meth:`pre_register` (and, for objects created mid-run, lazily during
-        replay).
-        """
-        self._map.clear()
-        self._next_id = 0
-        self._preregistered.clear()
+        """Clear the mapping at the start of each execution."""
+        with self._lock:
+            self._map.clear()
+            self._next_id = 0
+            self._preregistered.clear()
 
 
 def _register_object_key(key: int, obj: Any, name: Any) -> None:
     """Register a human-readable description for an object key in the reverse map."""
-    rmap = _object_key_reverse_map
-    if rmap is not None and key not in rmap:
-        type_name = type(obj).__name__
-        name_str = str(name) if name is not None else ""
-        rmap[key] = f"{type_name}.{name_str}" if name_str else type_name
+    with _REVERSE_MAP_LOCK:
+        rmap = _object_key_reverse_map
+        if rmap is not None and key not in rmap:
+            type_name = type(obj).__name__
+            name_str = str(name) if name is not None else ""
+            rmap[key] = f"{type_name}.{name_str}" if name_str else type_name
 
 
 # ---------------------------------------------------------------------------
@@ -589,6 +701,8 @@ def anchor_label(obj: Any, name: Any, stable_ids: StableObjectIds | None = None)
     differ between the exploration run and each replay run, so the type-level
     label is the strongest identity that is still comparable across runs.
     """
+    if obj is _UNKNOWN_OBJECT_SENTINEL or obj is _CLOSURE_CELL_SENTINEL:
+        return None
     type_name = type(obj).__name__
     if type_name in _ANCHOR_GENERIC_TYPES:
         return None
@@ -658,19 +772,52 @@ def _report_access(
         getattr(engine, method_name)(execution, thread_id, key, kind_str)
 
 
-def _subscript_key_name(key: Any) -> Any:
+def _normalize_subscr_key(container: Any, key: Any) -> Any:
+    """Normalize negative sequence indices so ``lst[-1]`` and ``lst[len-1]`` merge."""
+    if isinstance(key, int) and not isinstance(key, bool) and key < 0 and isinstance(container, (list, bytearray)):
+        n = len(container)
+        idx = n + key
+        if 0 <= idx < n:
+            return idx
+    return key
+
+
+def _subscript_key_name(key: Any, container: Any = None) -> Any:
     """Normalize a subscript key for object key computation.
 
     For string keys, return the string directly so it matches LOAD_ATTR/STORE_ATTR
-    argval (e.g. 'value' instead of "'value'").  For non-string keys, use repr()
-    as a fallback to distinguish types (e.g. int 0 vs string '0').
+    argval (e.g. ``'value'``).  For hashable non-string keys, tag with ``("__key__", key)``
+    so equal Python dict keys like ``1``, ``True``, and ``1.0`` hash identically
+    while remaining distinct from the string ``"1"``.
     """
+    if container is not None:
+        key = _normalize_subscr_key(container, key)
     if isinstance(key, str):
         return key
     try:
-        return repr(key)
-    except Exception:
-        return "__subscr__"
+        hash(key)
+    except TypeError:
+        try:
+            return repr(key)
+        except Exception:
+            return "__subscr__"
+    return ("__key__", key)
+
+
+def _safe_subscr_get(container: Any, key: Any) -> Any:
+    """Safely look up ``container[key]`` for exact builtin ``dict``/``list``/``tuple``."""
+    ctype = type(container)
+    if ctype is dict:
+        try:
+            return container.get(key)
+        except TypeError:
+            return None
+    if (ctype is list or ctype is tuple) and isinstance(key, int):
+        try:
+            return container[key]
+        except IndexError:
+            return None
+    return None
 
 
 def _expand_slice_reads(
@@ -684,7 +831,7 @@ def _expand_slice_reads(
 ) -> None:
     """Report per-element reads for slice accesses.
 
-    When ``buf[0:4]`` is read, report individual keys "0", "1", "2", "3" so that
+    When ``buf[0:4]`` is read, report individual normalized index keys so that
     DPOR sees conflicts between slice reads and individual element writes.
     """
     if not isinstance(key, slice):
@@ -695,7 +842,7 @@ def _expand_slice_reads(
         return
     try:
         for idx in range(*key.indices(length)):
-            _report_access(engine, execution, thread_id, container, repr(idx), lock, stable_ids, "read")
+            _report_access(engine, execution, thread_id, container, _subscript_key_name(idx), lock, stable_ids, "read")
     except (TypeError, ValueError):
         pass
 
@@ -714,7 +861,8 @@ def _expand_slice_reads(
 # must go through the full scheduler yield path.  Everything else just updates
 # the shadow stack without yielding.
 
-_SHARED_ACCESS_OPCODES = frozenset(
+# Opcodes that ALWAYS require a scheduling point (unconditionally shared).
+_DIRECT_SHARED_OPCODES = frozenset(
     {
         # Attribute access on (potentially shared) objects
         "LOAD_ATTR",
@@ -722,74 +870,138 @@ _SHARED_ACCESS_OPCODES = frozenset(
         "DELETE_ATTR",
         "LOAD_METHOD",  # 3.11 only (folded into LOAD_ATTR in 3.12)
         "LOAD_SPECIAL",  # 3.14+ context manager __enter__/__exit__
+        "LOAD_SUPER_ATTR",  # 3.12+ super().attr
         # Global / name access
         "LOAD_GLOBAL",
         "STORE_GLOBAL",
+        "DELETE_GLOBAL",
         "LOAD_NAME",
+        "STORE_NAME",
+        "DELETE_NAME",
+        "LOAD_FROM_DICT_OR_GLOBALS",
+        "LOAD_FROM_DICT_OR_DEREF",
         # Closure / cell variable access
         "LOAD_DEREF",
         "STORE_DEREF",
+        "DELETE_DEREF",
         # Subscript / slice access
         "BINARY_SUBSCR",
         "STORE_SUBSCR",
         "DELETE_SUBSCR",
         "BINARY_SLICE",
         "STORE_SLICE",
-        # BINARY_OP may be subscript on 3.14 (checked at call site)
-        "BINARY_OP",
-        # Function / method calls (may invoke C-level methods)
-        "CALL",
-        "CALL_KW",
-        "CALL_FUNCTION_EX",
-        # Iterator operations on (potentially mutable) containers
-        "GET_ITER",
-        "FOR_ITER",
     }
 )
 
+# Opcodes that MAY access shared state depending on shadow-stack operands.
+_CONDITIONAL_SHARED_OPCODES = frozenset(
+    {
+        "GET_ITER",
+        "FOR_ITER",
+        "CONTAINS_OP",
+        "TO_BOOL",
+        "UNPACK_SEQUENCE",
+        "UNPACK_EX",
+        "COMPARE_OP",
+        "DICT_UPDATE",
+        "DICT_MERGE",
+        "LIST_EXTEND",
+        "SET_UPDATE",
+        "BINARY_OP",
+    }
+)
 
 _CALL_OPCODES = frozenset({"CALL", "CALL_KW", "CALL_FUNCTION_EX"})
 
+_SHARED_ACCESS_OPCODES = _DIRECT_SHARED_OPCODES | _CONDITIONAL_SHARED_OPCODES | _CALL_OPCODES
 
-def _call_might_report_access(shadow: ShadowStack, argc: int) -> bool:
+
+def _call_stack_layout(opname: str, arg: int, stack_len: int) -> tuple[int, int, int]:
+    """Return ``(callable_start_from_end, arg_end_offset_from_end, eff_argc)`` for a CALL opcode."""
+    if opname == "CALL":
+        return arg + 1, 0, arg
+    if opname == "CALL_KW":
+        return arg + 2, 1, arg
+    if _PY_VERSION >= (3, 14):
+        return 3, 2, 0
+    if arg & 1:
+        return 3, 2, 0
+    return 2, 1, 0
+
+
+def _iter_call_callable_candidates(shadow: ShadowStack, opname: str, arg: int) -> tuple[Any, ...]:
+    """Return the 1 or 2 shadow-stack slots that can hold the callable (never arguments)."""
+    stack = shadow.stack
+    slen = len(stack)
+    start_depth, _, _ = _call_stack_layout(opname, arg, slen)
+    out: list[Any] = []
+    for depth in (start_depth + 1, start_depth):
+        if 0 < depth <= slen:
+            item = stack[-depth]
+            if item is not None:
+                out.append(item)
+    return tuple(out)
+
+
+def _call_might_report_access(shadow: ShadowStack, argc: int, opname: str = "CALL") -> bool:
     """Quick pre-check: does this CALL likely involve a C-method that reports access?
 
-    Mirrors the detection strategies in ``_process_opcode``'s CALL handler.
-    Returns True if any detectable C-method pattern is found on the shadow stack.
-    False negatives would miss accesses; false positives are harmless (extra scheduling).
+    Inspects only the callable slots (never argument slots) to avoid false
+    matches on arguments like ``setattr(s, 'fn', list)``.
     """
-    scan_depth = min(argc + 3, len(shadow.stack))
-    for i in range(scan_depth):
-        item = shadow.stack[-(i + 1)]
-        if item is None:
-            continue
+    for item in _iter_call_callable_candidates(shadow, opname, argc):
         item_type = type(item)
 
-        # Strategy 1: Passthrough builtins (setattr, getattr, len, etc.)
         if id(item) in _PASSTHROUGH_BUILTINS:
             return True
 
-        # Strategy 2: Bound C methods on mutable __self__
         if item_type is _BUILTIN_METHOD_TYPE or item_type is _METHOD_WRAPPER_TYPE:
             self_obj = getattr(item, "__self__", None)
             if self_obj is not None:
                 if not isinstance(self_obj, _IMMUTABLE_TYPES):
-                    return True  # C method on mutable object
-                # Check for immutable-self methods that read arguments (e.g. str.join)
+                    return True
                 method_name = getattr(item, "__name__", None)
                 if method_name in _IMMUTABLE_SELF_ARG_READERS:
                     return True
 
-        # Strategy 2b: Container constructors (list, dict, etc.)
         if item_type is type and item in _CONTAINER_CONSTRUCTORS:
             return True
 
-        # Strategy 3: Wrapper descriptors on mutable types
         if item_type is _WRAPPER_DESCRIPTOR_TYPE:
             objclass = getattr(item, "__objclass__", None)
             if objclass is not None and not issubclass(objclass, _IMMUTABLE_TYPES):
                 return True
 
+    return False
+
+
+def _conditional_opcode_might_report(opname: str, arg: int, is_inplace: bool, shadow: ShadowStack) -> bool:
+    """Return True if a conditional-shared opcode will report a shared-memory access."""
+    if opname == "GET_ITER":
+        return _get_iter_might_report_access(shadow)
+    if opname == "FOR_ITER":
+        return _for_iter_might_report_access(shadow)
+    if opname in ("CONTAINS_OP", "UNPACK_SEQUENCE", "UNPACK_EX"):
+        top = shadow.peek(0)
+        return top is not None and not isinstance(top, _IMMUTABLE_TYPES)
+    if opname == "TO_BOOL":
+        return isinstance(shadow.peek(0), _MUTABLE_CONTAINERS)
+    if opname == "COMPARE_OP":
+        return isinstance(shadow.peek(0), _MUTABLE_CONTAINERS) or isinstance(shadow.peek(1), _MUTABLE_CONTAINERS)
+    if opname in ("DICT_UPDATE", "DICT_MERGE", "LIST_EXTEND", "SET_UPDATE"):
+        src = shadow.peek(0)
+        dst = shadow.peek(arg)
+        return (src is not None and not isinstance(src, _IMMUTABLE_TYPES)) or (
+            dst is not None and not isinstance(dst, _IMMUTABLE_TYPES)
+        )
+    if opname == "BINARY_OP":
+        right = shadow.peek(0)
+        left = shadow.peek(1)
+        if is_inplace:
+            return (left is not None and not isinstance(left, _IMMUTABLE_TYPES)) or isinstance(
+                right, _MUTABLE_CONTAINERS
+            )
+        return isinstance(left, _MUTABLE_CONTAINERS) or isinstance(right, _MUTABLE_CONTAINERS)
     return False
 
 
@@ -831,31 +1043,11 @@ def _untraced_genexpr_source_name(code: Any) -> str | None:
 
 
 def _is_shared_opcode(code: Any, instruction_offset: int) -> bool:
-    """Check whether an opcode at the given offset might access shared state.
-
-    Returns True for opcodes in _SHARED_ACCESS_OPCODES, with a special case
-    for BINARY_OP: only subscript variants (``[]``, ``NB_SUBSCR``) are shared;
-    arithmetic variants (+, -, *, etc.) are not.
-
-    CALL opcodes are NOT checked here — they require shadow stack inspection
-    via ``_call_might_report_access`` and are handled separately in the callbacks.
-    """
-    instrs = _get_instructions(code)
-    instr = instrs.get(instruction_offset)
-    if instr is None:
+    """Check whether an opcode at the given offset is unconditionally shared."""
+    fast = _get_fast_instructions(code).get(instruction_offset)
+    if fast is None:
         return False
-    op = instr.opname
-    # CALL opcodes are handled separately (need shadow stack inspection)
-    if op in _CALL_OPCODES:
-        return False
-    if op not in _SHARED_ACCESS_OPCODES:
-        return False
-    # BINARY_OP is only shared when it's a subscript operation (3.14+)
-    if op == "BINARY_OP":
-        argrepr = instr.argrepr
-        if not argrepr or ("[" not in argrepr and "NB_SUBSCR" not in argrepr.upper()):
-            return False
-    return True
+    return fast[3]
 
 
 def _process_opcode(
@@ -863,23 +1055,14 @@ def _process_opcode(
     scheduler: Any,
     thread_id: int,
 ) -> None:
-    """Process a single opcode, updating the shadow stack and reporting accesses.
-
-    Handles opcodes across Python 3.11-3.15, including:
-    - 3.13: LOAD_FAST_LOAD_FAST, STORE_FAST_STORE_FAST
-    - 3.14: LOAD_FAST_BORROW, LOAD_FAST_BORROW_LOAD_FAST_BORROW,
-            STORE_FAST_LOAD_FAST, STORE_FAST_MAYBE_NULL, LOAD_FAST_AND_CLEAR,
-            LOAD_SMALL_INT, BINARY_SUBSCR removal
-    - 3.15: LOAD_COMMON_CONSTANT, virtual iterator index slots
-    """
+    """Process a single opcode, updating the shadow stack and reporting accesses."""
     code = frame.f_code
-    instrs = _get_instructions(code)
-    instr = instrs.get(frame.f_lasti)
-    if instr is None:
+    fast = _get_fast_instructions(code).get(frame.f_lasti)
+    if fast is None:
         return
+    op, instr_arg, instr_argval, _, precomputed_effect, is_subscr_binop, is_inplace_binop = fast
 
     shadow = scheduler.get_shadow_stack(id(frame))
-    op = instr.opname
     previous_opcode = shadow.last_opcode
     shadow.last_opcode = op
     engine = scheduler.engine
@@ -888,11 +1071,7 @@ def _process_opcode(
     recorder = scheduler.trace_recorder
     sids = scheduler._stable_ids
 
-    if op == "RESUME" and instr.arg == 0 and not shadow.stack:
-        # 3.15 initializes generator-expression iterators before
-        # RETURN_GENERATOR, without emitting monitoring instruction events.
-        # The matching prologue proves that this local contains the original
-        # source, so restore the iterator pair when the body first resumes.
+    if op == "RESUME" and instr_arg == 0 and not shadow.stack:
         source_name = _untraced_genexpr_source_name(code)
         if source_name is not None:
             iterable = frame.f_locals[source_name]
@@ -906,17 +1085,11 @@ def _process_opcode(
     # === LOAD instructions: push values onto the shadow stack ===
 
     if op in ("LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_BORROW"):
-        # LOAD_FAST_BORROW is new in 3.14: same semantics as LOAD_FAST
-        # but uses a borrowed reference internally.
-        val = frame.f_locals.get(instr.argval)
+        val = frame.f_locals.get(instr_argval)
         shadow.push(val)
 
     elif op in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"):
-        # New in 3.13: pushes two locals in one instruction.
-        # LOAD_FAST_BORROW_LOAD_FAST_BORROW is the 3.14 variant using
-        # borrowed references internally (same observable semantics).
-        # argval is a tuple of two variable names.
-        argval = instr.argval
+        argval = instr_argval
         if isinstance(argval, tuple) and len(argval) == 2:
             shadow.push(frame.f_locals.get(argval[0]))
             shadow.push(frame.f_locals.get(argval[1]))
@@ -925,18 +1098,12 @@ def _process_opcode(
             shadow.push(None)
 
     elif op == "LOAD_GLOBAL":
-        val = frame.f_globals.get(instr.argval)
+        val = frame.f_globals.get(instr_argval)
         if val is None:
-            # Fall back to builtins (setattr, getattr, type, dict, object, etc.)
             _fb = getattr(frame, "f_builtins", None)
             if isinstance(_fb, dict):
-                val = _fb.get(instr.argval)
-        # LOAD_GLOBAL with NULL flag (bit 0 of arg) pushes an
-        # extra NULL slot.  The value/NULL order flipped in 3.13:
-        #   3.11-3.12: [NULL, value]  (NULL below, value on TOS)
-        #   3.13+:     [value, NULL]  (value below, NULL on TOS)
-        # (see CPython dis argrepr: "NULL + name" pre-3.13 vs "name + NULL" 3.13+)
-        if instr.arg is not None and instr.arg & 1:
+                val = _fb.get(instr_argval)
+        if instr_arg & 1:
             if _PY_VERSION >= (3, 13):
                 shadow.push(val)
                 shadow.push(None)
@@ -945,68 +1112,84 @@ def _process_opcode(
                 shadow.push(val)
         else:
             shadow.push(val)
-        # Report a READ on the module's globals dict for this variable name.
-        # Without this, LOAD_GLOBAL/STORE_GLOBAL races are invisible to DPOR.
-        # Uses span semantics so repeated loads retain both the earliest and
-        # latest backtrack anchors, enabling a write between two reads.
-        _report_access(engine, execution, thread_id, frame.f_globals, instr.argval, elock, sids, "first_read")
+        _report_access(engine, execution, thread_id, frame.f_globals, instr_argval, elock, sids, "first_read")
 
     elif op == "LOAD_NAME":
-        # Used in exec/eval code (module-level scope).  Like LOAD_GLOBAL
-        # but checks locals first, then globals, then builtins.
-        val = frame.f_locals.get(instr.argval)
+        val = frame.f_locals.get(instr_argval)
         if val is None:
-            val = frame.f_globals.get(instr.argval)
+            val = frame.f_globals.get(instr_argval)
         if val is None:
             _fb = getattr(frame, "f_builtins", None)
             if isinstance(_fb, dict):
-                val = _fb.get(instr.argval)
+                val = _fb.get(instr_argval)
         shadow.push(val)
+        _report_access(engine, execution, thread_id, frame.f_locals, instr_argval, elock, sids, "first_read")
+        if frame.f_locals is not frame.f_globals:
+            _report_access(engine, execution, thread_id, frame.f_globals, instr_argval, elock, sids, "first_read")
+
+    elif op == "LOAD_FROM_DICT_OR_GLOBALS":
+        mapping = shadow.pop()
+        val = mapping.get(instr_argval) if isinstance(mapping, dict) else None
+        if val is None:
+            val = frame.f_globals.get(instr_argval)
+        if val is None:
+            _fb = getattr(frame, "f_builtins", None)
+            if isinstance(_fb, dict):
+                val = _fb.get(instr_argval)
+        shadow.push(val)
+        if mapping is not None and not isinstance(mapping, _IMMUTABLE_TYPES):
+            _report_access(engine, execution, thread_id, mapping, instr_argval, elock, sids, "first_read")
+        _report_access(engine, execution, thread_id, frame.f_globals, instr_argval, elock, sids, "first_read")
+
+    elif op == "LOAD_FROM_DICT_OR_DEREF":
+        mapping = shadow.pop()
+        val = mapping.get(instr_argval) if isinstance(mapping, dict) else None
+        if val is None:
+            val = frame.f_locals.get(instr_argval)
+        shadow.push(val)
+        if mapping is not None and not isinstance(mapping, _IMMUTABLE_TYPES):
+            _report_access(engine, execution, thread_id, mapping, instr_argval, elock, sids, "first_read")
+        if instr_argval in code.co_freevars or instr_argval in code.co_cellvars:
+            _report_access(
+                engine, execution, thread_id, _CLOSURE_CELL_SENTINEL, instr_argval, elock, sids, "first_read"
+            )
 
     elif op == "LOAD_DEREF":
-        val = frame.f_locals.get(instr.argval)
+        val = frame.f_locals.get(instr_argval)
         shadow.push(val)
-        # Report a READ on closure cell/free variables so DPOR sees
-        # cross-thread conflicts.  Using code as the identity works because
-        # threads sharing a closure function share the same code object.
-        varname = instr.argval
+        varname = instr_argval
         if varname in code.co_freevars or varname in code.co_cellvars:
-            _report_access(engine, execution, thread_id, code, varname, elock, sids, "first_read")
+            _report_access(engine, execution, thread_id, _CLOSURE_CELL_SENTINEL, varname, elock, sids, "first_read")
 
     elif op in ("LOAD_CONST", "LOAD_CONST_IMMORTAL", "LOAD_CONST_MORTAL", "LOAD_COMMON_CONSTANT"):
-        shadow.push(instr.argval)
+        shadow.push(instr_argval)
 
     elif op == "LOAD_SMALL_INT":
-        # New in 3.14: pushes a small integer (the oparg itself).
-        shadow.push(instr.arg)
+        shadow.push(instr_arg)
 
     # === Stack manipulation ===
 
     elif op == "COPY":
-        n = instr.arg
-        if n is not None and len(shadow.stack) >= n:
+        n = instr_arg
+        if n > 0 and len(shadow.stack) >= n:
             shadow.push(shadow.stack[-n])
         else:
             shadow.push(None)
 
     elif op == "SWAP":
-        n = instr.arg
-        if n is not None and len(shadow.stack) >= n:
+        n = instr_arg
+        if n > 0 and len(shadow.stack) >= n:
             shadow.stack[-1], shadow.stack[-n] = shadow.stack[-n], shadow.stack[-1]
 
-    # === Attribute access: the instructions we care about most ===
+    # === Attribute access ===
 
     elif op == "LOAD_ATTR":
         obj = shadow.pop()
-        attr = instr.argval
-        # Skip I/O wrapper and client types — their conflicts are tracked by
-        # higher-level reporters (file path, Redis key, SQL table), not by
-        # Python object identity.
-        if obj is None or not isinstance(obj, (_IO_WRAPPER_TYPES + _IO_CLIENT_TYPES)):
+        attr = instr_argval
+        if obj is None:
+            _report_access(engine, execution, thread_id, _UNKNOWN_OBJECT_SENTINEL, attr, elock, sids, "read")
+        elif not isinstance(obj, _SUPPRESSED_IO_TYPES):
             _report_access(engine, execution, thread_id, obj, attr, elock, sids, "read")
-        # Also report on obj.__dict__ so LOAD_ATTR conflicts with
-        # STORE_SUBSCR on the same __dict__ (cross-path detection).
-        # Off by default: doubles wakeup tree insertions for rare benefit.
         if getattr(scheduler, "_track_dunder_dict_accesses", False) and obj is not None:
             try:
                 _obj_dict = object.__getattribute__(obj, "__dict__")
@@ -1016,43 +1199,16 @@ def _process_opcode(
         if recorder is not None and obj is not None:
             recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name=attr, obj=obj)
         if obj is not None:
-            # Only the user-touching attribute resolution is guarded: resolving
-            # ``obj.attr`` can fire a user descriptor/``__getattr__`` that raises,
-            # and that must not abort tracing.  The weak-read report below is
-            # frontrun-internal and must run UNGUARDED — swallowing a failure
-            # there would silently drop the access (under-merging → false pass).
             try:
                 val = _safe_getattr(obj, attr)
             except Exception:
                 val = None
             shadow.push(val)
-            # When the loaded value is a mutable object (but NOT a bound
-            # method), report a WEAK READ on the object itself.  This
-            # detects cases where a container is read indirectly —
-            # e.g. passed to len() or iterated — creating a conflict
-            # with C-level method WRITEs (append, add, etc.) reported
-            # by the CALL handler below.
-            #
-            # We use weak_read (not read) so that loading a dict just
-            # to subscript it doesn't conflict with STORE_SUBSCR's
-            # weak_write on disjoint keys.
-            #
-            # We skip bound methods (loading .append is not a container
-            # read) and immutable types (no mutation possible).
             if val is not None and type(val) is not _BUILTIN_METHOD_TYPE and isinstance(val, (list, dict, set)):
                 _report_access(engine, execution, thread_id, val, "__cmethods__", elock, sids, "weak_read")
         else:
             shadow.push(None)
-        # On 3.12+, LOAD_ATTR with method flag (bit 0 of arg) pushes an extra
-        # self/NULL slot, matching LOAD_METHOD's stack layout.  On 3.11,
-        # LOAD_ATTR with the method flag has stack_effect=0 (no extra push), so
-        # we skip it there.  The value/NULL order flipped in 3.13 (same flip as
-        # LOAD_GLOBAL):
-        #   3.12:  [NULL, value]  (NULL/self below, value on TOS)
-        #   3.13+: [value, NULL]  (value below, NULL/self on TOS)
-        # The value was already pushed above, so for 3.13+ we push NULL on top,
-        # and for 3.12 we insert NULL *below* the value.
-        if _PY_VERSION >= (3, 12) and instr.arg is not None and instr.arg & 1:
+        if _PY_VERSION >= (3, 12) and instr_arg & 1:
             if _PY_VERSION >= (3, 13):
                 shadow.push(None)
             elif shadow.stack:
@@ -1063,34 +1219,35 @@ def _process_opcode(
     elif op == "STORE_ATTR":
         obj = shadow.pop()  # TOS = object
         _val = shadow.pop()  # TOS1 = value
-        # Skip I/O wrapper and client types — their conflicts are tracked by
-        # higher-level reporters, not by Python object identity.
-        if obj is None or not isinstance(obj, (_IO_WRAPPER_TYPES + _IO_CLIENT_TYPES)):
-            _report_access(engine, execution, thread_id, obj, instr.argval, elock, sids, "write")
-        # Also report on obj.__dict__ so STORE_ATTR conflicts with
-        # STORE_SUBSCR on the same __dict__ (cross-path detection).
-        # Off by default: doubles wakeup tree insertions for rare benefit.
+        if obj is None:
+            _report_access(engine, execution, thread_id, _UNKNOWN_OBJECT_SENTINEL, instr_argval, elock, sids, "write")
+        elif not isinstance(obj, _SUPPRESSED_IO_TYPES):
+            _report_access(engine, execution, thread_id, obj, instr_argval, elock, sids, "write")
         if getattr(scheduler, "_track_dunder_dict_accesses", False) and obj is not None:
             try:
                 _obj_dict = object.__getattribute__(obj, "__dict__")
-                _report_access(engine, execution, thread_id, _obj_dict, instr.argval, elock, sids, "write")
+                _report_access(engine, execution, thread_id, _obj_dict, instr_argval, elock, sids, "write")
             except AttributeError:
                 pass
         if recorder is not None and obj is not None:
-            recorder.record(thread_id, frame, opcode=op, access_type="write", attr_name=instr.argval, obj=obj)
+            recorder.record(thread_id, frame, opcode=op, access_type="write", attr_name=instr_argval, obj=obj)
 
     elif op == "LOAD_METHOD":
-        # Python 3.11 only (folded into LOAD_ATTR with method flag in 3.12+).
-        # Pops owner, pushes (method, self/NULL) — net stack effect +1.
         obj = shadow.pop()
-        attr = instr.argval
-        _report_access(engine, execution, thread_id, obj, attr, elock, sids, "read")
+        attr = instr_argval
+        _report_access(
+            engine,
+            execution,
+            thread_id,
+            obj if obj is not None else _UNKNOWN_OBJECT_SENTINEL,
+            attr,
+            elock,
+            sids,
+            "read",
+        )
         if recorder is not None and obj is not None:
             recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name=attr, obj=obj)
         if obj is not None:
-            # Guard only the user attribute resolution (``_safe_getattr`` can
-            # invoke a non-data descriptor whose getter raises); the shadow-stack
-            # push is frontrun-internal and must not be masked.
             try:
                 _method_val = _safe_getattr(obj, attr)
             except Exception:
@@ -1098,30 +1255,50 @@ def _process_opcode(
             shadow.push(_method_val)
         else:
             shadow.push(None)
-        # Extra push for the self/NULL slot (LOAD_METHOD pushes 2 values).
         shadow.push(None)
+
+    elif op == "LOAD_SUPER_ATTR":
+        obj = shadow.pop()  # self
+        _cls = shadow.pop()
+        _super_fn = shadow.pop()
+        attr = instr_argval
+        _report_access(
+            engine,
+            execution,
+            thread_id,
+            obj if obj is not None else _UNKNOWN_OBJECT_SENTINEL,
+            attr,
+            elock,
+            sids,
+            "read",
+        )
+        if recorder is not None and obj is not None:
+            recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name=attr, obj=obj)
+        shadow.push(None)
+        if _PY_VERSION >= (3, 12) and instr_arg & 1:
+            shadow.push(None)
 
     elif op == "DELETE_ATTR":
         obj = shadow.pop()
-        _report_access(engine, execution, thread_id, obj, instr.argval, elock, sids, "write")
+        _report_access(
+            engine,
+            execution,
+            thread_id,
+            obj if obj is not None else _UNKNOWN_OBJECT_SENTINEL,
+            instr_argval,
+            elock,
+            sids,
+            "write",
+        )
         if recorder is not None and obj is not None:
-            recorder.record(thread_id, frame, opcode=op, access_type="write", attr_name=instr.argval, obj=obj)
+            recorder.record(thread_id, frame, opcode=op, access_type="write", attr_name=instr_argval, obj=obj)
 
     elif op == "LOAD_SPECIAL":
-        # New in 3.14: replaces LOAD_ATTR for ``__enter__`` / ``__exit__``
-        # in ``with`` statements.  Pops owner, pushes (attr, self_or_null).
-        # Stack effect = +1 (−1 pop + 2 push).
-        _special_names = {0: "__enter__", 1: "__exit__", 2: "__aenter__", 3: "__aexit__"}
-        _arg = instr.arg if instr.arg is not None else -1
-        attr = _special_names.get(_arg, f"__special_{_arg}__")
+        attr = _SPECIAL_NAMES.get(instr_arg, f"__special_{instr_arg}__")
         obj = shadow.pop()
-        # Skip I/O wrapper and client types (same as LOAD_ATTR).
-        if obj is None or not isinstance(obj, (_IO_WRAPPER_TYPES + _IO_CLIENT_TYPES)):
+        if obj is not None and not isinstance(obj, _SUPPRESSED_IO_TYPES):
             _report_access(engine, execution, thread_id, obj, attr, elock, sids, "read")
         if obj is not None:
-            # Guard only the user attribute resolution (``_safe_getattr`` can
-            # invoke a non-data descriptor whose getter raises); the shadow-stack
-            # push is frontrun-internal and must not be masked.
             try:
                 val = _safe_getattr(obj, attr)
             except Exception:
@@ -1129,48 +1306,42 @@ def _process_opcode(
             shadow.push(val)
         else:
             shadow.push(None)
-        shadow.push(None)  # self_or_null slot
+        shadow.push(None)
 
-    # === Subscript access (dict/list operations) ===
+    # === Subscript access ===
 
     elif op == "BINARY_SUBSCR":
-        # Present on 3.11-3.13. Removed in 3.14 (replaced by BINARY_OP
-        # with subscript oparg).
         key = shadow.pop()
         container = shadow.pop()
-        _kname = _subscript_key_name(key)
-        _report_access(engine, execution, thread_id, container, _kname, elock, sids, "read")
-        # Container-level read for conflict with C-methods and different subscript keys.
+        _kname = _subscript_key_name(key, container)
+        _target = container if container is not None else _UNKNOWN_OBJECT_SENTINEL
+        _report_access(engine, execution, thread_id, _target, _kname, elock, sids, "read")
         if container is not None and not isinstance(container, _IMMUTABLE_TYPES):
             _report_access(engine, execution, thread_id, container, "__cmethods__", elock, sids, "read")
-            # For slice accesses, also report reads on individual element keys
-            # so DPOR sees per-element conflicts with STORE_SUBSCR writes.
             _expand_slice_reads(engine, execution, thread_id, container, key, elock, sids)
         if recorder is not None and container is not None:
-            recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name=_kname, obj=container)
-        shadow.push(None)
+            recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name=str(_kname), obj=container)
+        shadow.push(_safe_subscr_get(container, key))
 
     elif op == "STORE_SUBSCR":
         key = shadow.pop()
         container = shadow.pop()
         _val = shadow.pop()
-        _kname = _subscript_key_name(key)
-        _report_access(engine, execution, thread_id, container, _kname, elock, sids, "write")
-        # Report a container-level weak-write so subscript writes conflict
-        # with C-method reads (e.g. len(), iteration) but two subscript
-        # writes on disjoint keys do NOT conflict with each other.
+        _kname = _subscript_key_name(key, container)
+        _target = container if container is not None else _UNKNOWN_OBJECT_SENTINEL
+        _report_access(engine, execution, thread_id, _target, _kname, elock, sids, "write")
         if container is not None and not isinstance(container, _IMMUTABLE_TYPES):
-            _report_access(engine, execution, thread_id, container, "__cmethods__", elock, sids, "weak_write")
+            _cm_kind: _AccessKind = "write" if isinstance(key, slice) else "weak_write"
+            _report_access(engine, execution, thread_id, container, "__cmethods__", elock, sids, _cm_kind)
         if recorder is not None and container is not None:
-            recorder.record(thread_id, frame, opcode=op, access_type="write", attr_name=_kname, obj=container)
+            recorder.record(thread_id, frame, opcode=op, access_type="write", attr_name=str(_kname), obj=container)
 
     elif op == "BINARY_SLICE":
-        # New in 3.12 (replaces BINARY_SUBSCR for slice operations).
-        # Stack: [container, start, stop] → [result]
         _stop = shadow.pop()
         _start = shadow.pop()
         container = shadow.pop()
-        _report_access(engine, execution, thread_id, container, "__slice__", elock, sids, "read")
+        _target = container if container is not None else _UNKNOWN_OBJECT_SENTINEL
+        _report_access(engine, execution, thread_id, _target, "__slice__", elock, sids, "read")
         if container is not None and not isinstance(container, _IMMUTABLE_TYPES):
             _report_access(engine, execution, thread_id, container, "__cmethods__", elock, sids, "read")
             _expand_slice_reads(engine, execution, thread_id, container, slice(_start, _stop), elock, sids)
@@ -1179,80 +1350,161 @@ def _process_opcode(
         shadow.push(None)
 
     elif op == "STORE_SLICE":
-        # New in 3.12 (replaces STORE_SUBSCR for slice operations).
-        # Stack: [value, container, start, stop] → []
         _stop = shadow.pop()
         _start = shadow.pop()
         container = shadow.pop()
         _val = shadow.pop()
-        _report_access(engine, execution, thread_id, container, "__slice__", elock, sids, "write")
+        _target = container if container is not None else _UNKNOWN_OBJECT_SENTINEL
+        _report_access(engine, execution, thread_id, _target, "__slice__", elock, sids, "write")
         if container is not None and not isinstance(container, _IMMUTABLE_TYPES):
-            _report_access(engine, execution, thread_id, container, "__cmethods__", elock, sids, "weak_write")
+            _report_access(engine, execution, thread_id, container, "__cmethods__", elock, sids, "write")
         if recorder is not None and container is not None:
             recorder.record(thread_id, frame, opcode=op, access_type="write", attr_name="__slice__", obj=container)
 
     elif op == "DELETE_SUBSCR":
         key = shadow.pop()
         container = shadow.pop()
-        _kname = _subscript_key_name(key)
-        _report_access(engine, execution, thread_id, container, _kname, elock, sids, "write")
-        # Container-level write for delete too (regular last-access semantics).
+        _kname = _subscript_key_name(key, container)
+        _target = container if container is not None else _UNKNOWN_OBJECT_SENTINEL
+        _report_access(engine, execution, thread_id, _target, _kname, elock, sids, "write")
         if container is not None and not isinstance(container, _IMMUTABLE_TYPES):
             _report_access(engine, execution, thread_id, container, "__cmethods__", elock, sids, "write")
         if recorder is not None and container is not None:
-            recorder.record(thread_id, frame, opcode=op, access_type="write", attr_name=_kname, obj=container)
+            recorder.record(thread_id, frame, opcode=op, access_type="write", attr_name=str(_kname), obj=container)
+
+    # === Container membership / truthiness / unpacking / comparison / merge ===
+
+    elif op == "CONTAINS_OP":
+        container = shadow.pop()
+        _key = shadow.pop()
+        if container is not None and not isinstance(container, _IMMUTABLE_TYPES):
+            _report_access(engine, execution, thread_id, container, "__cmethods__", elock, sids, "read")
+            if recorder is not None:
+                recorder.record(
+                    thread_id, frame, opcode=op, access_type="read", attr_name="__contains__", obj=container
+                )
+        shadow.push(None)
+
+    elif op == "TO_BOOL":
+        val = shadow.pop()
+        if isinstance(val, _MUTABLE_CONTAINERS):
+            _report_access(engine, execution, thread_id, val, "__cmethods__", elock, sids, "read")
+            if recorder is not None:
+                recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name="__bool__", obj=val)
+        shadow.push(None)
+
+    elif op == "UNPACK_SEQUENCE":
+        iterable = shadow.pop()
+        if iterable is not None and not isinstance(iterable, _IMMUTABLE_TYPES):
+            _report_access(engine, execution, thread_id, iterable, "__cmethods__", elock, sids, "read")
+            if recorder is not None:
+                recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name="__unpack__", obj=iterable)
+        count = instr_arg
+        if isinstance(iterable, (list, tuple)) and type(iterable) in (list, tuple) and len(iterable) == count:
+            for item in reversed(iterable):
+                shadow.push(item)
+        else:
+            for _ in range(count):
+                shadow.push(None)
+
+    elif op == "UNPACK_EX":
+        iterable = shadow.pop()
+        if iterable is not None and not isinstance(iterable, _IMMUTABLE_TYPES):
+            _report_access(engine, execution, thread_id, iterable, "__cmethods__", elock, sids, "read")
+            if recorder is not None:
+                recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name="__unpack__", obj=iterable)
+        total = (instr_arg & 0xFF) + 1 + (instr_arg >> 8)
+        for _ in range(total):
+            shadow.push(None)
+
+    elif op == "COMPARE_OP":
+        right = shadow.pop()
+        left = shadow.pop()
+        if isinstance(left, _MUTABLE_CONTAINERS):
+            _report_access(engine, execution, thread_id, left, "__cmethods__", elock, sids, "read")
+        if isinstance(right, _MUTABLE_CONTAINERS):
+            _report_access(engine, execution, thread_id, right, "__cmethods__", elock, sids, "read")
+        shadow.push(None)
+
+    elif op in ("DICT_UPDATE", "DICT_MERGE", "LIST_EXTEND", "SET_UPDATE"):
+        src = shadow.pop()
+        dst = shadow.peek(instr_arg - 1) if instr_arg > 0 else None
+        if src is not None and not isinstance(src, _IMMUTABLE_TYPES):
+            _report_access(engine, execution, thread_id, src, "__cmethods__", elock, sids, "read")
+        if dst is not None and not isinstance(dst, _IMMUTABLE_TYPES):
+            _report_access(engine, execution, thread_id, dst, "__cmethods__", elock, sids, "write")
 
     # === Arithmetic and binary operations ===
 
     elif op == "BINARY_OP":
-        # On 3.14, BINARY_OP also handles subscript operations (replacing
-        # the removed BINARY_SUBSCR). Check the argrepr for "[]" / subscript.
-        argrepr = instr.argrepr
-        if argrepr and ("[" in argrepr or "NB_SUBSCR" in argrepr.upper()):
+        if is_subscr_binop:
             key = shadow.pop()
             container = shadow.pop()
-            _kname = _subscript_key_name(key)
-            _report_access(engine, execution, thread_id, container, _kname, elock, sids, "read")
-            # Container-level read for subscript access (same as BINARY_SUBSCR).
+            _kname = _subscript_key_name(key, container)
+            _target = container if container is not None else _UNKNOWN_OBJECT_SENTINEL
+            _report_access(engine, execution, thread_id, _target, _kname, elock, sids, "read")
             if container is not None and not isinstance(container, _IMMUTABLE_TYPES):
                 _report_access(engine, execution, thread_id, container, "__cmethods__", elock, sids, "read")
-                # For slice accesses, also report reads on individual element keys
                 _expand_slice_reads(engine, execution, thread_id, container, key, elock, sids)
             if recorder is not None and container is not None:
-                recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name=_kname, obj=container)
-            shadow.push(None)
+                recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name=str(_kname), obj=container)
+            shadow.push(_safe_subscr_get(container, key))
         else:
-            shadow.pop()
-            shadow.pop()
-            shadow.push(None)
+            right = shadow.pop()
+            left = shadow.pop()
+            if is_inplace_binop:
+                if left is not None and not isinstance(left, _IMMUTABLE_TYPES):
+                    _report_access(engine, execution, thread_id, left, "__cmethods__", elock, sids, "write")
+                    if recorder is not None:
+                        recorder.record(
+                            thread_id, frame, opcode=op, access_type="write", attr_name="__inplace__", obj=left
+                        )
+                if isinstance(right, _MUTABLE_CONTAINERS):
+                    _report_access(engine, execution, thread_id, right, "__cmethods__", elock, sids, "read")
+                shadow.push(left if left is not None and not isinstance(left, _IMMUTABLE_TYPES) else None)
+            else:
+                if isinstance(left, _MUTABLE_CONTAINERS):
+                    _report_access(engine, execution, thread_id, left, "__cmethods__", elock, sids, "read")
+                if isinstance(right, _MUTABLE_CONTAINERS):
+                    _report_access(engine, execution, thread_id, right, "__cmethods__", elock, sids, "read")
+                shadow.push(None)
 
-    # === Store instructions ===
+    # === Store / delete instructions ===
 
     elif op == "STORE_GLOBAL":
         shadow.pop()
-        # Report a WRITE on the module's globals dict for this variable name.
-        _report_access(engine, execution, thread_id, frame.f_globals, instr.argval, elock, sids, "write")
+        _report_access(engine, execution, thread_id, frame.f_globals, instr_argval, elock, sids, "write")
+
+    elif op == "DELETE_GLOBAL":
+        _report_access(engine, execution, thread_id, frame.f_globals, instr_argval, elock, sids, "write")
+
+    elif op == "STORE_NAME":
+        shadow.pop()
+        _report_access(engine, execution, thread_id, frame.f_locals, instr_argval, elock, sids, "write")
+
+    elif op == "DELETE_NAME":
+        _report_access(engine, execution, thread_id, frame.f_locals, instr_argval, elock, sids, "write")
 
     elif op == "STORE_DEREF":
         shadow.pop()
-        # Report a WRITE on closure cell/free variables.
-        varname = instr.argval
+        varname = instr_argval
         if varname in code.co_freevars or varname in code.co_cellvars:
-            _report_access(engine, execution, thread_id, code, varname, elock, sids, "write")
+            _report_access(engine, execution, thread_id, _CLOSURE_CELL_SENTINEL, varname, elock, sids, "write")
+
+    elif op == "DELETE_DEREF":
+        varname = instr_argval
+        if varname in code.co_freevars or varname in code.co_cellvars:
+            _report_access(engine, execution, thread_id, _CLOSURE_CELL_SENTINEL, varname, elock, sids, "write")
 
     elif op == "STORE_FAST":
         shadow.pop()
 
     elif op == "STORE_FAST_STORE_FAST":
-        # New in 3.13: pops two values.
         shadow.pop()
         shadow.pop()
 
     elif op == "STORE_FAST_LOAD_FAST":
-        # New in 3.14: stores TOS into one local, then loads another local.
-        # Net stack effect is 0 (pop one, push one) but the fallback handler
-        # sees effect=0 and does nothing, losing the pushed value.
-        argval = instr.argval
+        argval = instr_argval
         shadow.pop()
         if isinstance(argval, tuple) and len(argval) == 2:
             shadow.push(frame.f_locals.get(argval[1]))
@@ -1260,12 +1512,10 @@ def _process_opcode(
             shadow.push(None)
 
     elif op == "STORE_FAST_MAYBE_NULL":
-        # New in 3.14: like STORE_FAST but tolerates NULL on TOS.
         shadow.pop()
 
     elif op == "LOAD_FAST_AND_CLEAR":
-        # Used in comprehensions: loads a local then clears it.
-        val = frame.f_locals.get(instr.argval)
+        val = frame.f_locals.get(instr_argval)
         shadow.push(val)
 
     # === Return/pop ===
@@ -1276,14 +1526,10 @@ def _process_opcode(
     elif op == "POP_TOP":
         shadow.pop()
 
-    # === Build instructions (slice, list, etc.) ===
+    # === Build instructions ===
 
     elif op == "BUILD_SLICE":
-        # BUILD_SLICE pops 2 or 3 items (start, stop, [step]) and pushes a slice object.
-        # The fallback stack_effect handler adjusts the size correctly, but we need
-        # the ACTUAL slice object on the shadow stack so that BINARY_SUBSCR can
-        # detect slice accesses and expand them into per-element reads.
-        argc = instr.arg or 2
+        argc = instr_arg or 2
         items: list[Any] = [shadow.pop() for _ in range(argc)]
         items.reverse()
         try:
@@ -1295,74 +1541,43 @@ def _process_opcode(
             shadow.push(None)
 
     # === Iterator operations ===
-    # GET_ITER creates an iterator from a container. We record the mapping
-    # so that FOR_ITER can report reads on the original container.
 
     elif op == "GET_ITER":
-        # stack: [iterable] → [iterator, index_or_null] on 3.15,
-        # or [iterator] on earlier versions.
-        # We record the iterable→iterator mapping via a mutable marker on the
-        # shadow stack so that FOR_ITER can report per-element reads.
         iterable = shadow.peek()
         if iterable is not None and not isinstance(iterable, _IMMUTABLE_TYPES):
             shadow.pop()
-            # Mutable list marker: [tag, container, iteration_counter]
-            # The counter tracks which element index FOR_ITER is reading,
-            # enabling per-element conflict detection with STORE_SUBSCR writes.
             shadow.push(["__iter_source__", iterable, 0])
-            # Report a container-level read now.  Before PEP 709 (3.12),
-            # comprehensions are compiled as nested functions, and generator
-            # expressions still are, so FOR_ITER can run in a child frame
-            # with a fresh shadow stack that won't see the __iter_source__
-            # marker.  The read here ensures the conflict with STORE_SUBSCR
-            # weak-writes is recorded in the current frame before the
-            # iterator crosses frame boundaries.
             _report_access(engine, execution, thread_id, iterable, "__cmethods__", elock, sids, "first_read")
         else:
             shadow.pop()
             shadow.push(None)
         if _PY_VERSION >= (3, 15):
-            # Virtual iterators keep an auxiliary index/null slot above the
-            # iterator.  Its value is internal; only its stack position matters.
             shadow.push(None)
 
     elif op == "FOR_ITER":
-        # The iterator is below its auxiliary index/null slot on 3.15.
-        # FOR_ITER calls __next__ on the iterator. If the iterator was created
-        # from a mutable container (tracked via GET_ITER), report reads on it.
-        # stack effect = +1 (pushes the yielded value).
-        # We peek at the iterator marker to find the underlying container.
         top = shadow.peek(1 if _PY_VERSION >= (3, 15) else 0)
         if isinstance(top, list) and len(top) == 3 and top[0] == "__iter_source__":
             _iter_container = top[1]
             _iter_counter = top[2]
             if _iter_container is not None and not isinstance(_iter_container, _IMMUTABLE_TYPES):
-                # Per-element read using the iteration counter as the key.
-                # For lists, counter 0, 1, 2... matches STORE_SUBSCR keys "0", "1", "2"...
-                # This creates per-element conflicts enabling fine-grained interleaving.
                 _report_access(
-                    engine, execution, thread_id, _iter_container, repr(_iter_counter), elock, sids, "first_read"
+                    engine,
+                    execution,
+                    thread_id,
+                    _iter_container,
+                    _subscript_key_name(_iter_counter),
+                    elock,
+                    sids,
+                    "first_read",
                 )
-                # Coarse-grained read for conflict with C-method writes (append,
-                # insert, etc.) and other container-level operations.  Uses last-access
-                # (regular) semantics: each iteration overwrites the previous read
-                # position.  This means wakeup tree entries target the LAST iteration,
-                # which allows the other thread to interleave after some elements have
-                # already been read — catching mid-iteration mutation races (e.g.
-                # enumerate + insert).
                 _report_access(engine, execution, thread_id, _iter_container, "__cmethods__", elock, sids, "read")
-            # Increment counter for next iteration (mutable list, in-place update).
             top[2] = _iter_counter + 1
-        shadow.push(None)  # push the yielded value
+        shadow.push(None)
 
     elif op == "END_FOR":
-        # End of for loop — pops the exhausted iterator value.
         shadow.pop()
 
     elif op == "POP_ITER":
-        # Exhausted FOR_ITER jumps over END_FOR, so its speculative yielded
-        # value must also be discarded.  A break reaches POP_ITER after the
-        # yielded value has already been consumed and needs no extra pop.
         if previous_opcode == "FOR_ITER":
             shadow.pop()
         shadow.pop()
@@ -1370,9 +1585,6 @@ def _process_opcode(
             shadow.pop()
 
     elif op == "END_SEND":
-        # Preserve the result while consuming the receiver and, on 3.15,
-        # the auxiliary index/null slot.  Net stack effect alone would pop
-        # the result and leave the receiver's identity on top instead.
         result = shadow.pop()
         shadow.pop()
         if _PY_VERSION >= (3, 15):
@@ -1382,53 +1594,27 @@ def _process_opcode(
     # === Function/method calls ===
 
     elif op == "PRECALL":
-        # Python 3.11 only.  PRECALL is a no-op for the evaluation stack
-        # (it's a cache/optimization hint for the interpreter).  However,
-        # dis.stack_effect reports a negative effect equal to -argc, which
-        # would corrupt the shadow stack if handled by the fallback.
         pass
 
     elif op in _CALL_OPCODES:
-        # Detect C-level method calls and classify as read or write.
-        #
-        # Three detection strategies, tried in order:
-        # 1. Passthrough builtins (setattr, getattr, operator.setitem, etc.)
-        #    — operate on their arguments rather than __self__
-        # 2. Bound C methods (list.append, dict.update, etc.)
-        #    — __self__ is the mutable target object
-        # 3. Wrapper descriptors (object.__setattr__, dict.__setitem__, etc.)
-        #    — unbound C type methods, first argument is the target
-        argc = instr.arg or 0
-        scan_depth = min(argc + 3, len(shadow.stack))
-        _call_handled = False
-        # When a container constructor (enumerate, zip, etc.) wraps a mutable
-        # iterable, we save the source container so that GET_ITER → FOR_ITER
-        # can report per-element reads on the underlying container.
+        _, arg_top_offset, eff_argc = _call_stack_layout(op, instr_arg, len(shadow.stack))
         _constructor_source: Any = None
+        _slen = len(shadow.stack)
 
-        for i in range(scan_depth):
-            item = shadow.stack[-(i + 1)]
-            if item is None:
-                continue
+        for item in _iter_call_callable_candidates(shadow, op, instr_arg):
             item_type = type(item)
 
             # --- Strategy 1: Passthrough builtins ---
-            # These are builtins whose __self__ is a module (builtins, operator)
-            # but that access their ARGUMENTS.  Identified by id(function).
             _pt = _PASSTHROUGH_BUILTINS.get(id(item))
             if _pt is not None:
                 _pt_kind, _pt_obj_idx, _pt_name_idx = _pt
-                # Arguments are always in the top `argc` positions on the stack
-                # regardless of Python version (3.11-3.13:
-                # [NULL, func, args], 3.14: [func, NULL, args]).
-                _slen = len(shadow.stack)
-                _obj_depth = argc - _pt_obj_idx
-                if argc >= _pt_obj_idx + 1 and 0 < _obj_depth <= _slen:
+                _obj_depth = eff_argc - _pt_obj_idx + arg_top_offset
+                if eff_argc >= _pt_obj_idx + 1 and arg_top_offset < _obj_depth <= _slen:
                     _pt_target = shadow.stack[-_obj_depth]
                     _pt_attr: Any = "__cmethods__"
-                    if _pt_name_idx is not None and argc >= _pt_name_idx + 1:
-                        _name_depth = argc - _pt_name_idx
-                        if 0 < _name_depth <= _slen:
+                    if _pt_name_idx is not None and eff_argc >= _pt_name_idx + 1:
+                        _name_depth = eff_argc - _pt_name_idx + arg_top_offset
+                        if arg_top_offset < _name_depth <= _slen:
                             _raw = shadow.stack[-_name_depth]
                             if isinstance(_raw, str):
                                 _pt_attr = _raw
@@ -1437,71 +1623,54 @@ def _process_opcode(
                             _report_access(engine, execution, thread_id, _pt_target, _pt_attr, elock, sids, "read")
                         else:
                             _report_access(engine, execution, thread_id, _pt_target, _pt_attr, elock, sids, "write")
-                _call_handled = True
                 break
 
-            # --- Strategy 2: Bound C methods (existing behavior) ---
+            # --- Strategy 2: Bound C methods ---
             if item_type is _BUILTIN_METHOD_TYPE or item_type is _METHOD_WRAPPER_TYPE:
                 self_obj = getattr(item, "__self__", None)
                 if self_obj is not None and not isinstance(self_obj, _IMMUTABLE_TYPES):
-                    if isinstance(self_obj, (_IO_WRAPPER_TYPES + _IO_CLIENT_TYPES)):
-                        # I/O wrapper and client methods are tracked via
-                        # higher-level reporters; skip __cmethods__ to avoid
-                        # false races from id() reuse on short-lived objects.
-                        # Exception: DB cursor types — two threads sharing a
-                        # single cursor constitutes a real conflict that the
-                        # SQL-level reporter (table/row granularity) misses.
+                    if isinstance(self_obj, _SUPPRESSED_IO_TYPES):
                         if not isinstance(self_obj, _DB_CURSOR_TYPES):
-                            _call_handled = True
                             break
                     method_name = getattr(item, "__name__", None)
                     if method_name in _C_METHOD_READ_ONLY:
                         _report_access(engine, execution, thread_id, self_obj, "__cmethods__", elock, sids, "read")
+                        if method_name in _VIEW_METHODS:
+                            _constructor_source = self_obj
                     else:
                         _report_access(engine, execution, thread_id, self_obj, "__cmethods__", elock, sids, "write")
-                    _call_handled = True
                     break
-                # __self__ is immutable (e.g. str, module) — check if the method
-                # iterates its first argument (e.g. str.join reads the iterable).
                 if self_obj is not None:
                     method_name = getattr(item, "__name__", None)
-                    if method_name in _IMMUTABLE_SELF_ARG_READERS and argc >= 1 and argc <= len(shadow.stack):
-                        _arg_target = shadow.stack[-argc]
+                    _first_arg_depth = eff_argc + arg_top_offset
+                    if method_name in _IMMUTABLE_SELF_ARG_READERS and eff_argc >= 1 and _first_arg_depth <= _slen:
+                        _arg_target = shadow.stack[-_first_arg_depth]
                         if _arg_target is not None and not isinstance(_arg_target, _IMMUTABLE_TYPES):
                             _report_access(
                                 engine, execution, thread_id, _arg_target, "__cmethods__", elock, sids, "read"
                             )
-                        _call_handled = True
                         break
-                    # Otherwise fall through to continue scan
 
             # --- Strategy 2b: Type constructors that iterate arguments ---
-            # list(iterable), dict(iterable), bytes(iterable), enumerate(iterable),
-            # zip(iter1, iter2), map(func, iterable), filter(func, iterable), etc.
             if item_type is type and item in _CONTAINER_CONSTRUCTORS:
-                # Report a READ on each mutable argument (they get iterated).
-                # Also save the first mutable arg as the "source container" so that
-                # if this constructor result is iterated via FOR_ITER, the reads
-                # are attributed to the underlying container (not the wrapper).
-                for _ci in range(argc):
-                    _c_depth = argc - _ci
-                    if _c_depth < 1 or _c_depth > len(shadow.stack):
+                for _ci in range(eff_argc):
+                    _c_depth = eff_argc - _ci + arg_top_offset
+                    if _c_depth <= arg_top_offset or _c_depth > _slen:
                         continue
                     _c_arg = shadow.stack[-_c_depth]
                     if _c_arg is not None and not isinstance(_c_arg, _IMMUTABLE_TYPES):
                         _report_access(engine, execution, thread_id, _c_arg, "__cmethods__", elock, sids, "read")
                         if _constructor_source is None:
                             _constructor_source = _c_arg
-                _call_handled = True
                 break
 
             # --- Strategy 3: Wrapper descriptors (unbound C type methods) ---
             if item_type is _WRAPPER_DESCRIPTOR_TYPE:
                 objclass = getattr(item, "__objclass__", None)
                 if objclass is not None and not issubclass(objclass, _IMMUTABLE_TYPES):
-                    # First argument (self) is always at the bottom of the argc args
-                    if argc >= 1 and argc <= len(shadow.stack):
-                        _wd_target = shadow.stack[-argc]
+                    _first_arg_depth = eff_argc + arg_top_offset
+                    if eff_argc >= 1 and _first_arg_depth <= _slen:
+                        _wd_target = shadow.stack[-_first_arg_depth]
                         if _wd_target is not None and not isinstance(_wd_target, _IMMUTABLE_TYPES):
                             method_name = getattr(item, "__name__", None)
                             if method_name in _C_METHOD_READ_ONLY:
@@ -1512,51 +1681,34 @@ def _process_opcode(
                                 _report_access(
                                     engine, execution, thread_id, _wd_target, "__cmethods__", elock, sids, "write"
                                 )
-                _call_handled = True
                 break
 
-        # Standard stack effect handling.
-        try:
-            effect = dis.stack_effect(instr.opcode, instr.arg or 0)
-            # On Python 3.11, PRECALL reported a stack effect of -argc
-            # but we handle it as a no-op (it doesn't touch the real
-            # stack).  Compensate by adding the missing pops to CALL.
-            if _PY_VERSION[:2] == (3, 11) and op == "CALL" and argc > 0:
-                effect -= argc
+        if precomputed_effect is not None:
+            effect = precomputed_effect
+            if _PY_VERSION[:2] == (3, 11) and op == "CALL" and instr_arg > 0:
+                effect -= instr_arg
             for _ in range(max(0, -effect)):
                 shadow.pop()
             for _ in range(max(0, effect)):
                 shadow.push(None)
-        except (ValueError, TypeError):
+        else:
             shadow.clear()
 
-        # CALL replaces the callable/args with the return value. Plain
-        # stack_effect accounting leaves the bottom-most operand in place,
-        # which can be the callable itself and pollute subsequent
-        # attribute/subscript tracking.
         if shadow.stack:
             shadow.stack[-1] = None
         else:
             shadow.push(None)
 
-        # Fixup: when a container constructor (enumerate, zip, map, etc.) wraps
-        # a mutable iterable, replace the None result on TOS with the source
-        # container.  This way GET_ITER picks it up and FOR_ITER can report
-        # per-element reads on the underlying container during iteration.
         if _constructor_source is not None and shadow.stack:
             shadow.stack[-1] = _constructor_source
 
     else:
-        # Fallback: use dis.stack_effect for unknown opcodes.
-        # This handles PUSH_NULL, RESUME, and any version-specific
-        # opcodes we don't explicitly handle.
-        try:
-            effect = dis.stack_effect(instr.opcode, instr.arg or 0)
-            for _ in range(max(0, -effect)):
+        if precomputed_effect is not None:
+            for _ in range(max(0, -precomputed_effect)):
                 shadow.pop()
-            for _ in range(max(0, effect)):
+            for _ in range(max(0, precomputed_effect)):
                 shadow.push(None)
-        except (ValueError, TypeError):
+        else:
             shadow.clear()
 
 
@@ -1599,7 +1751,7 @@ def _resolve_tool_id(tool_kind: ToolKind) -> int:
 # from that same long-lived thread remains.
 
 _TOOL_OWNERS: dict[int, tuple[int, str]] = {}
-_TOOL_OWNERS_LOCK = threading.Lock()
+_TOOL_OWNERS_LOCK = real_lock()
 
 
 def _owner_thread_alive(owner_ident: int) -> bool:
@@ -1614,24 +1766,13 @@ def setup_opcode_monitoring(
     handle_py_return: Any,
     handle_instruction: Any,
     handle_py_unwind: Any = None,
+    handle_py_resume: Any = None,
+    handle_exception_handled: Any = None,
     tool_kind: ToolKind = "profiler",
     monitor_returns: bool = True,
+    local_instruction_events: bool = False,
 ) -> int:
-    """Set up sys.monitoring for opcode tracing. Returns the tool ID.
-
-    Handles the full tool ID lifecycle including defensive cleanup of
-    stale tool IDs from interrupted runs (e.g. pytest-timeout kills a
-    test before teardown).  Such recovery is ONLY performed when the
-    ownership registry shows the slot belongs to a frontrun run that has
-    since finished or whose owning thread has died — a live external tool
-    (or a concurrent frontrun run) is never destroyed; instead a clear
-    error is raised (finding 3).
-
-    *tool_kind* selects the sys.monitoring tool ID slot
-    (``"profiler"`` for DPOR, ``"optimizer"`` for the BytecodeShuffler).
-    When *monitor_returns* is False, PY_RETURN/PY_UNWIND are not registered
-    (used by callers that don't need shadow-stack cleanup).
-    """
+    """Set up sys.monitoring for opcode tracing. Returns the tool ID."""
     mon = sys.monitoring
     tool_id: int = _resolve_tool_id(tool_kind)
 
@@ -1641,8 +1782,6 @@ def setup_opcode_monitoring(
         except ValueError:
             prior = _TOOL_OWNERS.get(tool_id)
             if prior is None:
-                # Not a frontrun-owned slot: held by an external profiler or
-                # another tool.  Do NOT steal it.
                 held_by = mon.get_tool(tool_id)  # type: ignore[attr-defined]
                 raise RuntimeError(
                     f"sys.monitoring tool id {tool_id} ({tool_kind}) is already in use "
@@ -1652,8 +1791,6 @@ def setup_opcode_monitoring(
             prior_ident, prior_name = prior
             held_by = mon.get_tool(tool_id)  # type: ignore[attr-defined]
             if held_by != prior_name:
-                # The interpreter is authoritative: another tool reclaimed
-                # the slot while our registry entry leaked.
                 del _TOOL_OWNERS[tool_id]
                 raise RuntimeError(
                     f"sys.monitoring tool id {tool_id} ({tool_kind}) is already in use "
@@ -1661,36 +1798,39 @@ def setup_opcode_monitoring(
                     "Stop the other monitoring tool before running frontrun."
                 ) from None
             if prior_ident != threading.get_ident() and _owner_thread_alive(prior_ident):
-                # A concurrent frontrun run in another live thread owns it.
                 raise RuntimeError(
                     f"sys.monitoring tool id {tool_id} ({tool_kind}) is in use by a "
                     f"concurrent frontrun run (thread {prior_ident}); "
                     "frontrun runs that share a tool-id slot cannot overlap."
                 ) from None
-            # Genuinely stale — either the owning thread has died, or the owner
-            # is THIS very thread (a previous run on this same sequential thread
-            # leaked the slot without tearing down, e.g. a launch failure
-            # bypassed the teardown callback).  A single thread cannot overlap
-            # with itself, so a same-ident owner is always a stale slot, not a
-            # live concurrent holder.  Force-free and reclaim.
             _force_free_tool_id(tool_id)
             mon.use_tool_id(tool_id, tool_name)  # type: ignore[attr-defined]
 
         _TOOL_OWNERS[tool_id] = (threading.get_ident(), tool_name)
 
-    events = mon.events.PY_START | mon.events.INSTRUCTION  # type: ignore[attr-defined]
+    events = mon.events.PY_START  # type: ignore[attr-defined]
+    if local_instruction_events:
+        events |= mon.events.PY_RESUME  # type: ignore[attr-defined]
+    else:
+        events |= mon.events.INSTRUCTION  # type: ignore[attr-defined]
     if monitor_returns:
-        events |= mon.events.PY_RETURN  # type: ignore[attr-defined]
+        if not local_instruction_events:
+            events |= mon.events.PY_RETURN  # type: ignore[attr-defined]
         events |= mon.events.PY_UNWIND  # type: ignore[attr-defined]
+    if handle_exception_handled is not None:
+        events |= mon.events.EXCEPTION_HANDLED  # type: ignore[attr-defined]
     mon.set_events(tool_id, events)  # type: ignore[attr-defined]
     mon.register_callback(tool_id, mon.events.PY_START, handle_py_start)  # type: ignore[attr-defined]
+    if handle_py_resume is not None:
+        mon.register_callback(tool_id, mon.events.PY_RESUME, handle_py_resume)  # type: ignore[attr-defined]
     if monitor_returns:
         mon.register_callback(tool_id, mon.events.PY_RETURN, handle_py_return)  # type: ignore[attr-defined]
-        # PY_UNWIND mirrors PY_RETURN cleanup for exception-exiting frames
-        # (finding 4).  Fall back to handle_py_return when an explicit unwind
-        # handler is not provided (it performs the same shadow-stack removal).
         mon.register_callback(  # type: ignore[attr-defined]
             tool_id, mon.events.PY_UNWIND, handle_py_unwind if handle_py_unwind is not None else handle_py_return
+        )
+    if handle_exception_handled is not None:
+        mon.register_callback(  # type: ignore[attr-defined]
+            tool_id, mon.events.EXCEPTION_HANDLED, handle_exception_handled
         )
     mon.register_callback(tool_id, mon.events.INSTRUCTION, handle_instruction)  # type: ignore[attr-defined]
     return tool_id
@@ -1701,8 +1841,10 @@ def _force_free_tool_id(tool_id: int) -> None:
     mon = sys.monitoring
     mon.set_events(tool_id, 0)  # type: ignore[attr-defined]
     mon.register_callback(tool_id, mon.events.PY_START, None)  # type: ignore[attr-defined]
+    mon.register_callback(tool_id, mon.events.PY_RESUME, None)  # type: ignore[attr-defined]
     mon.register_callback(tool_id, mon.events.PY_RETURN, None)  # type: ignore[attr-defined]
     mon.register_callback(tool_id, mon.events.PY_UNWIND, None)  # type: ignore[attr-defined]
+    mon.register_callback(tool_id, mon.events.EXCEPTION_HANDLED, None)  # type: ignore[attr-defined]
     mon.register_callback(tool_id, mon.events.INSTRUCTION, None)  # type: ignore[attr-defined]
     mon.free_tool_id(tool_id)  # type: ignore[attr-defined]
 
@@ -1734,46 +1876,31 @@ def process_opcode_with_coarsening(
     thread_id: int,
     detect_io: bool,
 ) -> bool:
-    """Process an opcode with scheduling coarsening, returning whether we yielded.
-
-    Shared opcodes (LOAD_ATTR, STORE_ATTR, etc.) trigger
-    ``scheduler.report_and_wait`` which processes the shadow stack AND
-    yields to the scheduler.  Non-shared opcodes only update the shadow
-    stack via ``_process_opcode`` without yielding.
-
-    CALL opcodes get special treatment: they are non-shared by default but
-    may be upgraded to a scheduling point if the shadow stack indicates the
-    callable is a C-method that accesses shared state (e.g. ``list.append``).
-    When *detect_io* is True, ALL CALL opcodes yield because I/O events
-    arrive from C-level LD_PRELOAD interception.
-
-    Returns True if ``report_and_wait`` was called (the thread may have
-    waited), False if only shadow-stack processing occurred.
-    """
-    instrs = _get_instructions(code)
-    instr = instrs.get(offset)
-    if instr is not None and instr.opname in ("GET_ITER", "FOR_ITER"):
+    """Process an opcode with scheduling coarsening, returning whether we yielded."""
+    fast = _get_fast_instructions(code).get(offset)
+    if fast is None:
+        return False
+    opname, arg, _, is_direct_shared, _, _, is_inplace = fast
+    if is_direct_shared:
+        scheduler.report_and_wait(frame, thread_id)
+        return True
+    if opname in _CALL_OPCODES:
+        if detect_io:
+            scheduler.report_and_wait(frame, thread_id)
+            return True
         shadow = scheduler.get_shadow_stack(id(frame))
-        might_report = _get_iter_might_report_access if instr.opname == "GET_ITER" else _for_iter_might_report_access
-        if might_report(shadow):
+        if _call_might_report_access(shadow, arg, opname):
             scheduler.report_and_wait(frame, thread_id)
             return True
         _process_opcode(frame, scheduler, thread_id)
         return False
-    if not _is_shared_opcode(code, offset):
-        if instr is not None and instr.opname in _CALL_OPCODES:
-            if detect_io:
-                scheduler.report_and_wait(frame, thread_id)
-                return True
-            shadow = scheduler.get_shadow_stack(id(frame))
-            argc = instr.arg or 0
-            if _call_might_report_access(shadow, argc):
-                scheduler.report_and_wait(frame, thread_id)
-                return True
-        _process_opcode(frame, scheduler, thread_id)
-        return False
-    scheduler.report_and_wait(frame, thread_id)
-    return True
+    if opname in _CONDITIONAL_SHARED_OPCODES:
+        shadow = scheduler.get_shadow_stack(id(frame))
+        if _conditional_opcode_might_report(opname, arg, is_inplace, shadow):
+            scheduler.report_and_wait(frame, thread_id)
+            return True
+    _process_opcode(frame, scheduler, thread_id)
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1796,33 +1923,12 @@ def make_settrace_callback(
     get_thread_id: Any,
     on_opcode: Any,
     remove_shadow_stack: Any,
+    on_exception_handled: Any = None,
     detect_io: bool = False,
     is_active: Any = None,
 ) -> Any:
-    """Create a ``sys.settrace`` callback for opcode tracing.
-
-    Parameters
-    ----------
-    get_thread_id:
-        ``() -> int | None``.  Returns the current thread/task ID if we
-        are inside an active scheduler context, ``None`` otherwise.
-    on_opcode:
-        ``(code, offset, frame, thread_id) -> bool``.  Called for every
-        traced opcode.  Returns ``True`` if the thread yielded (triggers
-        ``frame.f_locals`` refresh on 3.11 to work around the
-        CPython LocalsToFast bug).
-    remove_shadow_stack:
-        ``(frame_id: int) -> None``.  Called on function return to clean
-        up the shadow stack for *frame_id*.
-    detect_io:
-        When True, dynamically generated code (``<string>`` etc.) is
-        skipped unconditionally rather than checking the caller chain.
-    is_active:
-        ``() -> bool`` or ``None``.  When provided, the trace function
-        returns ``None`` (disabling tracing) if ``is_active()`` is False.
-        Used by the sync scheduler to stop tracing when ``_finished`` or
-        ``_error`` is set.
-    """
+    """Create a ``sys.settrace`` callback for opcode tracing."""
+    pending_exc_frames: set[int] = set()
 
     def trace(frame: Any, event: str, arg: Any) -> Any:
         if is_active is not None and not is_active():
@@ -1841,27 +1947,32 @@ def make_settrace_callback(
                 return trace
             return None
 
+        if event == "exception":
+            if on_exception_handled is not None:
+                pending_exc_frames.add(id(frame))
+            return trace
+
         if event == "opcode":
             thread_id = get_thread_id()
             if thread_id is not None:
+                fid = id(frame)
+                if fid in pending_exc_frames:
+                    pending_exc_frames.discard(fid)
+                    if on_exception_handled is not None:
+                        on_exception_handled(frame.f_code, frame.f_lasti, frame, thread_id)
                 yielded = on_opcode(frame.f_code, frame.f_lasti, frame, thread_id)
                 if yielded:
-                    # CPython 3.11 bug workaround: after the trace
-                    # callback returns, CPython calls
-                    # PyFrame_LocalsToFast(frame, 1) which copies f_locals
-                    # dict values back to cell/free variable cells.  If this
-                    # thread waited in report_and_wait while another thread
-                    # modified a shared cell, the stale f_locals snapshot
-                    # would overwrite the new value.  Re-accessing
-                    # frame.f_locals triggers PyFrame_FastToLocals, refreshing
-                    # the snapshot so LocalsToFast writes back the current
-                    # value.  Not needed on 3.12+ (PEP 667 removed
-                    # LocalsToFast from the trace path).
+                    # CPython 3.11 bug workaround (PyFrame_LocalsToFast).
                     frame.f_locals  # noqa: B018
             return trace
 
         if event == "return":
-            remove_shadow_stack(id(frame))
+            fid = id(frame)
+            pending_exc_frames.discard(fid)
+            # Do not wipe shadow stack when a generator/coroutine yields (3.11).
+            fast = _get_fast_instructions(frame.f_code).get(frame.f_lasti)
+            if fast is None or fast[0] not in ("YIELD_VALUE", "RETURN_GENERATOR"):
+                remove_shadow_stack(fid)
             return trace
 
         return trace
@@ -1877,30 +1988,17 @@ def make_monitoring_callbacks(
     detect_io: bool = False,
     is_active: Any = None,
 ) -> tuple[Any, Any, Any, Any]:
-    """Create ``sys.monitoring`` callbacks for opcode tracing.
-
-    Returns ``(handle_py_start, handle_py_return, handle_py_unwind,
-    handle_instruction)`` suitable for passing to
-    :func:`setup_opcode_monitoring`.
-
-    Parameters are the same as :func:`make_settrace_callback`.
-    """
+    """Create ``sys.monitoring`` callbacks for opcode tracing."""
     mon = sys.monitoring
 
     def handle_py_start(code: Any, instruction_offset: int) -> Any:
-        # Only use mon.DISABLE for code that should *never* be traced
-        # (stdlib, site-packages, frontrun internals).  Do NOT disable
-        # for transient conditions like scheduler._finished — DISABLE
-        # permanently removes INSTRUCTION events from the code object.
         if not _should_trace_file(code.co_filename):
             return mon.DISABLE  # type: ignore[attr-defined]
-        # In I/O-detection mode, skip dynamically generated code
-        # (e.g. dataclass __init__ from exec/compile in libraries).
-        if detect_io and code.co_filename.startswith("<"):
-            return mon.DISABLE  # type: ignore[attr-defined]
+        if detect_io and _is_dynamic_code(code.co_filename):
+            frame = sys._getframe(1)
+            if not _is_cmdline_user_code(code.co_filename, frame.f_globals):
+                return mon.DISABLE  # type: ignore[attr-defined]
         if _PY_VERSION >= (3, 15) and code.co_name == "<genexpr>":
-            # The initial RESUME has a PY_START event but no INSTRUCTION
-            # event.  Restore its untraced iterator before the first FOR_ITER.
             thread_id = get_thread_id()
             if thread_id is not None:
                 frame = sys._getframe(1)
@@ -1909,6 +2007,15 @@ def make_monitoring_callbacks(
 
     def handle_py_return(code: Any, instruction_offset: int, retval: Any) -> Any:
         if not _should_trace_file(code.co_filename):
+            return mon.DISABLE  # type: ignore[attr-defined]
+        thread_id = get_thread_id()
+        if thread_id is not None:
+            frame = sys._getframe(1)
+            remove_shadow_stack(id(frame))
+        return None
+
+    def handle_py_unwind(code: Any, instruction_offset: int, exc: Any) -> Any:
+        if not _should_trace_file(code.co_filename):
             return None
         thread_id = get_thread_id()
         if thread_id is not None:
@@ -1916,28 +2023,16 @@ def make_monitoring_callbacks(
             remove_shadow_stack(id(frame))
         return None
 
-    # A frame exiting via exception fires PY_UNWIND, not PY_RETURN.  The
-    # cleanup is identical (remove the shadow stack keyed by id(frame), else a
-    # reused frame id inherits a dead operand stack — finding 4), and neither
-    # callback looks at its third argument (retval vs. exception).
-    handle_py_unwind = handle_py_return
-
     def handle_instruction(code: Any, instruction_offset: int) -> Any:
+        if not _should_trace_file(code.co_filename):
+            return mon.DISABLE  # type: ignore[attr-defined]
         if is_active is not None and not is_active():
             return None
-        if not _should_trace_file(code.co_filename):
-            return None
-        # Skip dynamically generated code (<string>, etc.) unless its
-        # caller is user code.  Libraries use exec/compile internally
-        # (dataclass __init__, SQLAlchemy methods) creating thousands of
-        # scheduling points in non-user code.  In I/O mode, skip all
-        # dynamic code unconditionally.  Exception: python -c mode,
-        # where functions defined in the -c string ARE user code.
         if _is_dynamic_code(code.co_filename):
             frame = sys._getframe(1)
             if not _is_cmdline_user_code(code.co_filename, frame.f_globals):
                 if detect_io:
-                    return None
+                    return mon.DISABLE  # type: ignore[attr-defined]
                 caller = frame.f_back
                 if caller is None or not _should_trace_file(caller.f_code.co_filename):
                     return None
@@ -2018,6 +2113,7 @@ def start_opcode_trace(
     get_thread_id: Any,
     on_opcode: Any,
     remove_shadow_stack: Any = None,
+    on_exception_handled: Any = None,
     detect_io: bool = False,
     is_active: Any = None,
     tool_name: str = "frontrun",
@@ -2027,19 +2123,10 @@ def start_opcode_trace(
     """Start opcode-level tracing using the appropriate backend.
 
     On Python 3.12+ this immediately installs ``sys.monitoring`` callbacks
-    (which fire globally for all threads).  On Python 3.11 it only
-    constructs a ``sys.settrace`` callback; per-thread activation happens
-    via :func:`install_thread_opcode_trace`.
-
-    Parameters
-    ----------
-    get_thread_id, on_opcode, remove_shadow_stack, detect_io, is_active:
-        Forwarded to :func:`make_settrace_callback` /
-        :func:`make_monitoring_callbacks`.  ``remove_shadow_stack`` defaults
-        to a no-op for callers that don't track a shadow stack.
-    tool_name, tool_kind, monitor_returns:
-        Forwarded to :func:`setup_opcode_monitoring` (sys.monitoring path
-        only).
+    using per-code-object local ``INSTRUCTION``/``PY_RETURN`` events enabled
+    on demand from ``PY_START``/``PY_RESUME``, so untraced stdlib/frontrun
+    code incurs zero per-instruction callback overhead.  On Python 3.11 it
+    constructs a ``sys.settrace`` callback installed per worker thread.
     """
 
     def _noop_remove_shadow_stack(_frame_id: int) -> None:
@@ -2048,21 +2135,78 @@ def start_opcode_trace(
     _remove_shadow_stack = remove_shadow_stack if remove_shadow_stack is not None else _noop_remove_shadow_stack
 
     if _USE_SYS_MONITORING:
-        handle_py_start, handle_py_return, handle_py_unwind, handle_instruction = make_monitoring_callbacks(
+        mon = sys.monitoring
+        tool_id_val = _resolve_tool_id(tool_kind)
+        local_events = mon.events.INSTRUCTION | (mon.events.PY_RETURN if monitor_returns else 0)  # type: ignore[attr-defined]
+        enabled_codes: set[Any] = set()
+        enabled_lock = real_lock()
+
+        _, handle_py_return, handle_py_unwind, handle_instruction = make_monitoring_callbacks(
             get_thread_id=get_thread_id,
             on_opcode=on_opcode,
             remove_shadow_stack=_remove_shadow_stack,
             detect_io=detect_io,
             is_active=is_active,
         )
+
+        def _enable_local_for_code(code: Any) -> Any:
+            if not _should_trace_file(code.co_filename):
+                return mon.DISABLE  # type: ignore[attr-defined]
+            if _is_dynamic_code(code.co_filename):
+                # Depth 2: _enable_local_for_code -> handle_py_start/resume -> user frame
+                frame = sys._getframe(2)
+                if not _is_cmdline_user_code(code.co_filename, frame.f_globals):
+                    if detect_io:
+                        return mon.DISABLE  # type: ignore[attr-defined]
+                    caller = frame.f_back
+                    if caller is None or not _should_trace_file(caller.f_code.co_filename):
+                        return None
+            if code not in enabled_codes:
+                with enabled_lock:
+                    if code not in enabled_codes:
+                        mon.set_local_events(tool_id_val, code, local_events)  # type: ignore[attr-defined]
+                        enabled_codes.add(code)
+            return None
+
+        def handle_py_start(code: Any, instruction_offset: int) -> Any:
+            res = _enable_local_for_code(code)
+            if res is mon.DISABLE:  # type: ignore[attr-defined]
+                return res
+            if _PY_VERSION >= (3, 15) and code.co_name == "<genexpr>":
+                thread_id = get_thread_id()
+                if thread_id is not None:
+                    frame = sys._getframe(1)
+                    on_opcode(code, instruction_offset, frame, thread_id)
+            return None
+
+        def handle_py_resume(code: Any, instruction_offset: int) -> Any:
+            return _enable_local_for_code(code)
+
+        handle_exception_handled: Any = None
+        if on_exception_handled is not None:
+
+            def _handle_exc(code: Any, instruction_offset: int, exc: Any) -> Any:
+                if not _should_trace_file(code.co_filename):
+                    return None
+                thread_id = get_thread_id()
+                if thread_id is not None:
+                    frame = sys._getframe(1)
+                    on_exception_handled(code, instruction_offset, frame, thread_id)
+                return None
+
+            handle_exception_handled = _handle_exc
+
         tool_id = setup_opcode_monitoring(
             tool_name=tool_name,
             handle_py_start=handle_py_start,
+            handle_py_resume=handle_py_resume,
             handle_py_return=handle_py_return,
             handle_py_unwind=handle_py_unwind,
+            handle_exception_handled=handle_exception_handled,
             handle_instruction=handle_instruction,
             tool_kind=tool_kind,
             monitor_returns=monitor_returns,
+            local_instruction_events=True,
         )
         return OpcodeTraceHandle(using_monitoring=True, tool_id=tool_id, settrace_callback=None)
 
@@ -2070,6 +2214,7 @@ def start_opcode_trace(
         get_thread_id=get_thread_id,
         on_opcode=on_opcode,
         remove_shadow_stack=_remove_shadow_stack,
+        on_exception_handled=on_exception_handled,
         detect_io=detect_io,
         is_active=is_active,
     )

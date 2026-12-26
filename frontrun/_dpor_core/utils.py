@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
-import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+
+from frontrun._virtual_clock import real_monotonic
 
 if TYPE_CHECKING:
     from frontrun._opcode_observer import StableObjectIds
@@ -29,10 +30,10 @@ def group_schedule_runs(schedule: list[int]) -> list[tuple[int, int]]:
 
 
 def make_deadline(total_timeout: float | None) -> float | None:
-    """Return ``time.monotonic() + total_timeout`` or ``None`` when no timeout."""
+    """Return ``real_monotonic() + total_timeout`` or ``None`` when no timeout."""
     if total_timeout is not None and (total_timeout <= 0 or not math.isfinite(total_timeout)):
         raise ValueError(f"total_timeout must be positive and finite or None, got {total_timeout!r}")
-    return time.monotonic() + total_timeout if total_timeout is not None else None
+    return real_monotonic() + total_timeout if total_timeout is not None else None
 
 
 def reset_execution_state(stable_ids: StableObjectIds) -> None:
