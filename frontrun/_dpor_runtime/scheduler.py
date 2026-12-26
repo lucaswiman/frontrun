@@ -739,7 +739,7 @@ class DporScheduler:
         Combines ``_process_opcode`` and the wait-for-turn logic under a
         single lock acquisition so that ``engine.report_access()`` and
         ``engine.schedule()`` can never be called concurrently.  This is
-        critical on free-threaded Python (3.13t/3.14t) where there is no
+        critical on free-threaded Python (3.14t/3.15t) where there is no
         GIL to serialise PyO3 ``&mut self`` borrows.
         """
         return self._report_and_wait(frame, thread_id)

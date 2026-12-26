@@ -28,7 +28,7 @@ extensions = [
 ]
 
 # Add any paths that contain templates here, relative to this directory
-templates_path = ["_templates"]
+templates_path: list[str] = []
 
 # List of patterns to ignore when building documentation
 exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
@@ -103,6 +103,8 @@ def _run_example(example_file: str, report_path: str, extra_args: list[str] | No
             print(result.stdout.strip())
         print(f"Generated DPOR example report: {report_path}")
     except Exception as exc:
+        if os.environ.get("FRONTRUN_STRICT_DOCS") == "1":
+            raise RuntimeError(f"Failed to generate DPOR example report {report_path} from {example_file}") from exc
         print(f"Warning: skipping {os.path.basename(example_file)} ({exc})")
 
 

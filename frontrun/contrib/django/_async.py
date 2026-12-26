@@ -42,7 +42,7 @@ async def async_django_dpor(
 
     Each task closes the shared Django connection and opens a fresh one.
 
-    By default, ``trace_packages`` is set to :data:`~frontrun.contrib.django._sync.DJANGO_TRACE_PACKAGES`
+    By default, ``trace_packages`` is set to :data:`~frontrun.contrib.django.DJANGO_TRACE_PACKAGES`
     so that code inside ``django_*`` apps and ``django.contrib.sites``
     submodules is traced.  Pass an explicit list (or ``[]``) to override.
 
@@ -55,7 +55,7 @@ async def async_django_dpor(
             task's connection.
         detect_sql: Passed through to the async DPOR engine (default True).
         trace_packages: Package name patterns (fnmatch syntax) to trace.
-            Defaults to :data:`~frontrun.contrib.django._sync.DJANGO_TRACE_PACKAGES`.
+            Defaults to :data:`~frontrun.contrib.django.DJANGO_TRACE_PACKAGES`.
             Pass ``[]`` to disable extra tracing beyond user code.
         **kwargs: Forwarded verbatim to :func:`frontrun.explore`.
     """

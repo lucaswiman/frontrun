@@ -9,6 +9,10 @@ Common Data Structures
    :undoc-members:
    :show-inheritance:
 
+.. autoexception:: frontrun.InconclusiveExploration
+
+.. autoexception:: frontrun.FrontrunInternalError
+
 
 Unified Exploration Entry Points
 ---------------------------------

@@ -178,7 +178,7 @@ _in_trace_processing: contextvars.ContextVar[bool] = contextvars.ContextVar("_in
 
 
 # ---------------------------------------------------------------------------
-# Object key helper (shared with sync dpor.py)
+# Object key helper (shared with sync _dpor_runtime)
 # ---------------------------------------------------------------------------
 
 

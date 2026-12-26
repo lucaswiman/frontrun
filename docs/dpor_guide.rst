@@ -258,6 +258,9 @@ Interpreting results
        reproduction_attempts: int = 0                    # number of replay attempts
        reproduction_successes: int = 0                   # how many replays reproduced the failure
        sql_anomaly: SqlAnomaly | None = None             # classified SQL isolation anomaly (if any)
+       races_detected: bool = False                      # whether DPOR observed any unsynchronized race
+       exhausted: bool | None = None                     # whether the search space was fully covered
+       failure_kind: str | None = None                   # structured failure category (process mode)
        inconclusive_reason: str | None = None            # cause + remedy when property_holds is None
 
 ``property_holds`` carries one of **three verdicts** (see
@@ -556,7 +559,7 @@ Python-level attribute accesses.
            invariant=invariant,
            detect_io=True,          # enables Redis key-level patching (default)
        )
-       assert not result.property_holds   # race detected!
+       assert result.property_holds is False   # race detected!
 
 **Async usage** (``detect_io=True`` covers Redis):
 

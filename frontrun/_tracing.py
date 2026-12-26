@@ -1,6 +1,6 @@
 """Shared file-filtering logic for bytecode tracing.
 
-Both ``bytecode.py`` (random exploration) and ``dpor.py`` (systematic DPOR)
+Both ``bytecode.py`` (random exploration) and ``_dpor_runtime`` (systematic DPOR)
 need to distinguish user code from library/stdlib code.  This module
 provides a single implementation so the filtering rules stay in sync.
 

@@ -30,7 +30,7 @@ def _strip_none(d: dict[str, Any], *, keep: frozenset[str] = frozenset()) -> dic
     return {k: v for k, v in d.items() if v is not None or k in keep}
 
 
-def _safe_repr(obj: Any, max_len: int = 80) -> str:  # pyright: ignore[reportUnusedFunction] — imported by dpor.py at runtime
+def _safe_repr(obj: Any, max_len: int = 80) -> str:  # pyright: ignore[reportUnusedFunction] — imported by _dpor_runtime at runtime
     """Return a truncated repr() of an object, safe for JSON embedding."""
     try:
         r = repr(obj)

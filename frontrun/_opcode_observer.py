@@ -5,7 +5,7 @@ which Python objects are being read or written by each opcode.  Reports
 detected accesses to the Rust DPOR engine for systematic interleaving
 exploration.
 
-This module is used by both ``dpor.py`` (sync threads) and
+This module is used by both ``_dpor_runtime`` (sync threads) and
 ``async_dpor.py`` (async tasks).  It is deliberately decoupled from the
 scheduler implementations — the only requirement is that the caller
 provides an object satisfying the narrow interface used by
@@ -38,7 +38,7 @@ from frontrun._tracing import should_trace_file as _should_trace_file
 _PY_VERSION = sys.version_info[:2]
 
 # sys.monitoring (PEP 669) is available since 3.12 and is required for
-# free-threaded builds (3.13t/3.14t) where sys.settrace + f_trace_opcodes
+# free-threaded builds (3.14t/3.15t) where sys.settrace + f_trace_opcodes
 # has a known crash bug (CPython #118415).
 _USE_SYS_MONITORING = _PY_VERSION >= (3, 12)
 
@@ -1713,7 +1713,7 @@ def _process_opcode(
 
 
 # ---------------------------------------------------------------------------
-# Shared sys.monitoring helpers (used by dpor.py and async_dpor.py)
+# Shared sys.monitoring helpers (used by _dpor_runtime and async_dpor.py)
 # ---------------------------------------------------------------------------
 
 
@@ -1907,7 +1907,7 @@ def process_opcode_with_coarsening(
 # Unified settrace / sys.monitoring callback factories
 # ---------------------------------------------------------------------------
 #
-# Both dpor.py (sync threads) and async_dpor.py (async tasks) need
+# Both _dpor_runtime (sync threads) and async_dpor.py (async tasks) need
 # essentially the same instrumentation wiring for sys.settrace (3.11)
 # and sys.monitoring (3.12+).  The differences are parameterised:
 #

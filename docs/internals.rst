@@ -642,8 +642,10 @@ same ``WaitForGraph`` and the DFS traverses edges regardless of kind.
         → result.counterexample = schedule trace
 
 Because ``DeadlockError`` is not a subclass of ``TimeoutError``, it is
-not swallowed by the ``except TimeoutError: pass`` guard in the main
-exploration loop.
+reported directly as a verified deadlock failure (``property_holds=False``)
+rather than taking the timeout path (where scheduler timeouts fail closed
+as inconclusive ``property_holds=None`` with ``exhausted=False``, and
+worker-originated ``TimeoutError``s surface as worker crashes).
 
 **What is NOT covered:**
 

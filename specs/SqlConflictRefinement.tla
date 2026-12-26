@@ -30,7 +30,6 @@
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
 CONSTANTS
-    Threads,       \* e.g. {1, 2}
     Tables,        \* e.g. {"accounts", "users"}
     PKValues,      \* e.g. {1, 2}  (primary key values for row-level)
     StmtTypes      \* e.g. {"SELECT", "INSERT", "UPDATE", "DELETE"}
@@ -69,8 +68,8 @@ ValidOps == { o \in SqlOps :
 (* --------------------------------------------------------------------------
    Access Kind Classification
    --------------------------------------------------------------------------
-   Maps SQL statement type to (read_tables, write_tables) exactly as
-   Algorithm 1 in SQL_CONFLICT.md does.
+   Maps SQL statement type to (read_tables, write_tables) matching
+   frontrun/_sql_parsing.py:
    - SELECT: reads target table
    - INSERT: writes target table
    - UPDATE: reads AND writes target table (WHERE clause scans rows)

@@ -1,7 +1,7 @@
 """
 Shared cooperative threading primitives for frontrun.
 
-Both bytecode.py (random exploration) and dpor.py (systematic DPOR) need
+Both bytecode.py (random exploration) and _dpor_runtime (systematic DPOR) need
 cooperative versions of threading/queue primitives that yield scheduler
 turns instead of blocking in C.  This module provides a single set of
 implementations used by both.

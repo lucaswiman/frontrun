@@ -53,7 +53,7 @@ AllOps == { ReadOp(t, k, r) : t \in Tables, k \in PKs, r \in BOOLEAN }
     \union { WriteOp(t, k, v, r) : t \in Tables, k \in PKs, v \in Values, r \in BOOLEAN }
 
 (* --------------------------------------------------------------------------
-   Conflict Predicates (matching Algorithm 1 from SQL_CONFLICT.md)
+   Conflict Predicates (matching _sql_parsing.py / _sql_predicates.py)
    -------------------------------------------------------------------------- *)
 
 \* Endpoint-level: all ops conflict (same socket)
@@ -77,15 +77,25 @@ RowConflicts(a, b) ==
 (* --------------------------------------------------------------------------
    Database Semantics
    --------------------------------------------------------------------------
-   Apply an operation to a database state (map from Cells → Values).
-   - Read: no effect on DB state (returns a value, but we model state only)
-   - Write: updates the cell
+   Apply an operation to a database state (map from Cells -> Values) AND
+   capture the observable value returned by reads:
+   - Read: leaves DB unchanged, observes current value of (table, pk)
+   - Write: updates (table, pk), returns 0 (no read result)
+
+   Modeling read return values is essential: without them, Read(t,k);Write(t,k,v)
+   and Write(t,k,v);Read(t,k) produce the same final DB state, leaving RW/WR
+   conflict rules completely unchecked!
    -------------------------------------------------------------------------- *)
 
 ApplyOp(db, op) ==
     IF op.type = "write"
     THEN [db EXCEPT ![<<op.table, op.pk>>] = op.val]
     ELSE db
+
+ReadVal(db, op) ==
+    IF op.type = "read"
+    THEN db[<<op.table, op.pk>>]
+    ELSE 0
 
 \* Apply a sequence of operations left-to-right.
 RECURSIVE ApplySeq(_, _)
@@ -99,8 +109,9 @@ ApplySeq(db, ops) ==
    --------------------------------------------------------------------------
    For each pair (opA, opB), apply them in both orders (A;B and B;A)
    to an initial DB state and check:
-     - If conflict predicate says FALSE → both orders give same result
-     - If conflict predicate says TRUE  → (no constraint; may or may not differ)
+     - If conflict predicate says FALSE -> both orders give the same final DB
+       state AND each operation observes the same read return value
+     - If conflict predicate says TRUE  -> (no constraint; may or may not differ)
    -------------------------------------------------------------------------- *)
 
 VARIABLES opA, opB, db0, checked
@@ -125,17 +136,26 @@ Next == Check
 Spec == Init /\ [][Next]_vars
 
 (* --------------------------------------------------------------------------
-   Derived: apply operations in both orders
+   Derived: apply operations in both orders (DB state + per-op read results)
    -------------------------------------------------------------------------- *)
 
-\* Database after executing A then B
-DB_AB == ApplySeq(db0, <<opA, opB>>)
+\* Execute A then B
+DB_after_A == ApplyOp(db0, opA)
+DB_AB      == ApplyOp(DB_after_A, opB)
+ResA_in_AB == ReadVal(db0, opA)
+ResB_in_AB == ReadVal(DB_after_A, opB)
 
-\* Database after executing B then A
-DB_BA == ApplySeq(db0, <<opB, opA>>)
+\* Execute B then A
+DB_after_B == ApplyOp(db0, opB)
+DB_BA      == ApplyOp(DB_after_B, opA)
+ResB_in_BA == ReadVal(db0, opB)
+ResA_in_BA == ReadVal(DB_after_B, opA)
 
-\* Do both orders produce the same final state?
-OrderIndependent == DB_AB = DB_BA
+\* Do both orders produce the same final DB state AND the same read observations?
+OrderIndependent ==
+    /\ DB_AB = DB_BA
+    /\ ResA_in_AB = ResA_in_BA
+    /\ ResB_in_AB = ResB_in_BA
 
 (* --------------------------------------------------------------------------
    INVARIANTS

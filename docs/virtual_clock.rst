@@ -123,7 +123,7 @@ to move timer firings around:
         invariant=lambda s: s.x == 100,
         clock="explored",
     )
-    assert not result.property_holds   # found: timer fired inside the RMW window
+    assert result.property_holds is False   # found: timer fired inside the RMW window
 
 Under ``clock="virtual"`` the same test passes (the delayed write always
 lands last); under ``clock="explored"`` DPOR finds the interleaving where

@@ -129,7 +129,7 @@ before workers start. Put the test in a ``.py`` file, or use
            invariant=lambda state: read(state) == 2,
            execution="process",
        )
-       assert not result.property_holds        # lost-update race found across processes
+       assert result.property_holds is False        # lost-update race found across processes
        assert result.counterexample is not None
 
 Compare with the same test written against a safe, single-statement increment
@@ -413,15 +413,16 @@ each ``worker(state)``:
        invariant=lambda url: int(redis.Redis.from_url(url).get("counter")) == 2,
        execution="process",
    )
-   assert not result.property_holds   # lost update found across processes
+   assert result.property_holds is False   # lost update found across processes
 
 
 Running the tests
 -----------------
 
 Cross-process tests spawn real processes and are marked with the pytest ``e2e``
-marker. They run as part of the default suite (``make test-3.14`` applies no
-marker filter); the marker exists so they can also be selected on their own:
+marker. The default fast suite (``make test-3.14``) excludes them via
+``-m "not integration and not e2e"``; run them via the dedicated ``e2e`` target
+or select the marker directly:
 
 .. code-block:: bash
 
