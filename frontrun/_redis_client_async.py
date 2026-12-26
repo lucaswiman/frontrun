@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from frontrun import _real_threading as _rt
 from frontrun._async_autopause import _in_scheduler_pause, _task_id_var
 from frontrun._io_detection import get_dpor_context as _get_dpor_context
 from frontrun._patching import patch_method, restore_patches, wrap_method_metadata
@@ -65,15 +66,14 @@ async def _dispatch_async(
     _in_scheduler_pause.set(depth + 1)
     try:
         with _suppress_endpoint_io(suppress_native_tid=False):
-            result = await original_method(self, *args, **kwargs)
+            return await original_method(self, *args, **kwargs)
     finally:
         _in_scheduler_pause.set(depth)
-    if dpor_ctx is not None and task_id is not None:
-        on_task_yielded = getattr(scheduler, "on_task_yielded", None)
-        if on_task_yielded is not None:
-            on_task_yielded(task_id)
-    await _real_asyncio_sleep(0)
-    return result
+        if dpor_ctx is not None and task_id is not None:
+            on_task_yielded = getattr(scheduler, "on_task_yielded", None)
+            if on_task_yielded is not None:
+                on_task_yielded(task_id)
+        await _real_asyncio_sleep(0)
 
 
 async def _intercept_execute_command_async(
@@ -114,6 +114,7 @@ async def _intercept_pipeline_execute_async(
 # ---------------------------------------------------------------------------
 
 _redis_async_patched = False
+_redis_async_patch_lock = _rt.lock()
 _ASYNC_PATCHES: list[tuple[Any, str, Any]] = []
 _ASYNC_ORIGINAL_METHODS: dict[tuple[type, str], Any] = {}
 
@@ -161,20 +162,28 @@ def _patch_async_redis_targets() -> None:
 
 
 def patch_redis_async() -> None:
-    """Monkey-patch async Redis clients for key-level conflict detection."""
+    """Monkey-patch async Redis clients for key-level conflict detection (idempotent, thread-safe)."""
     global _redis_async_patched  # noqa: PLW0603
-    if _redis_async_patched:
-        return
-    _patch_async_redis_targets()
-    _redis_async_patched = True
+    with _redis_async_patch_lock:
+        if _redis_async_patched:
+            return
+        try:
+            _patch_async_redis_targets()
+        except BaseException:
+            restore_patches(_ASYNC_PATCHES)
+            _ASYNC_PATCHES.clear()
+            _ASYNC_ORIGINAL_METHODS.clear()
+            raise
+        _redis_async_patched = True
 
 
 def unpatch_redis_async() -> None:
-    """Restore original async Redis client methods."""
+    """Restore original async Redis client methods (idempotent, thread-safe)."""
     global _redis_async_patched  # noqa: PLW0603
-    if not _redis_async_patched:
-        return
-    restore_patches(_ASYNC_PATCHES)
-    _ASYNC_PATCHES.clear()
-    _ASYNC_ORIGINAL_METHODS.clear()
-    _redis_async_patched = False
+    with _redis_async_patch_lock:
+        if not _redis_async_patched:
+            return
+        restore_patches(_ASYNC_PATCHES)
+        _ASYNC_PATCHES.clear()
+        _ASYNC_ORIGINAL_METHODS.clear()
+        _redis_async_patched = False

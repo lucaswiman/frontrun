@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 # Maximum number of values in an IN-list before falling back to table-level.
@@ -52,6 +53,30 @@ class InListPredicate:
 Predicate = EqualityPredicate | InListPredicate
 
 
+def _parse_sqlglot_one(sql: str) -> Any | None:
+    """Parse a single SQL statement with dialect fallbacks matching ``_sql_parsing``."""
+    try:
+        import sqlglot  # type: ignore[import-untyped]
+        from sqlglot import errors as sqlglot_errors  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+
+    dialects: tuple[str | None, ...]
+    if "`" in sql:
+        dialects = ("mysql", None)
+    elif "FOR SYSTEM_TIME" in sql.upper():
+        dialects = (None, "tsql", "mysql")
+    else:
+        dialects = (None, "mysql")
+
+    for dialect in dialects:
+        try:
+            return sqlglot.parse_one(sql, read=dialect) if dialect is not None else sqlglot.parse_one(sql)
+        except sqlglot_errors.ParseError:
+            continue
+    return None
+
+
 def extract_equality_predicates(sql: str, *, ast: Any | None = None) -> list[Predicate]:
     """Extract equality and IN-list predicates from a SQL WHERE clause.
 
@@ -69,22 +94,27 @@ def extract_equality_predicates(sql: str, *, ast: Any | None = None) -> list[Pre
     if ast is not None:
         return _extract_from_ast(ast)
 
-    try:
-        import sqlglot  # type: ignore[import-untyped]
-        from sqlglot import errors as sqlglot_errors  # type: ignore[import-untyped]
-    except ImportError:
+    parsed = _parse_sqlglot_one(sql)
+    if parsed is None:
         return []
-
-    try:
-        parsed = sqlglot.parse_one(sql)
-    except sqlglot_errors.ParseError:
-        return []
-
     return _extract_from_ast(parsed)
 
 
+def _canonicalize_numeric_literal(raw: str) -> str:
+    """Canonicalize numeric SQL literals so ``1``, ``01``, and ``1.00`` match."""
+    try:
+        dec = Decimal(raw).normalize()
+        if dec == 0:
+            return "0"
+        if dec == dec.to_integral_value():
+            return str(int(dec))
+        return format(dec, "f")
+    except InvalidOperation:
+        return raw
+
+
 def _literal_value(node: Any) -> str | None:
-    """Return a literal's string value, unwrapping a leading unary minus.
+    """Return a canonical literal string value, unwrapping a leading unary minus.
 
     sqlglot parses ``-5`` as ``Neg(Literal(5))`` rather than ``Literal("-5")``.
     Treating only bare ``Literal`` nodes as values silently drops negative keys
@@ -95,9 +125,11 @@ def _literal_value(node: Any) -> str | None:
     from sqlglot import exp  # type: ignore[import-untyped]
 
     if isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal):
-        return "-" + node.this.this
+        raw = "-" + str(node.this.this)
+        return _canonicalize_numeric_literal(raw) if node.this.is_number else raw
     if isinstance(node, exp.Literal):
-        return node.this
+        raw = str(node.this)
+        return _canonicalize_numeric_literal(raw) if node.is_number else raw
     return None
 
 
@@ -134,15 +166,15 @@ def _extract_from_ast(ast: object) -> list[Predicate]:
     for conjunct in conjuncts:
         if isinstance(conjunct, exp.EQ):
             left, right = conjunct.this, conjunct.expression
-            # Normalize: column on left, literal on right
+            # Normalize: column on left, literal on right; fold column case
             if isinstance(left, exp.Column):
                 value = _literal_value(right)
                 if value is not None:
-                    predicates.append(EqualityPredicate(left.name, value))
+                    predicates.append(EqualityPredicate(left.name.lower(), value))
             elif isinstance(right, exp.Column):
                 value = _literal_value(left)
                 if value is not None:
-                    predicates.append(EqualityPredicate(right.name, value))
+                    predicates.append(EqualityPredicate(right.name.lower(), value))
         elif isinstance(conjunct, exp.In):
             col = conjunct.this
             if not isinstance(col, exp.Column):
@@ -160,9 +192,27 @@ def _extract_from_ast(ast: object) -> list[Predicate]:
                     all_literals = False
                     break
             if all_literals and values:
-                predicates.append(InListPredicate(col.name, frozenset(values)))
+                predicates.append(InListPredicate(col.name.lower(), frozenset(values)))
 
     return predicates
+
+
+def _has_complex_structure(ast: Any, exp: Any) -> bool:
+    """Return True if *ast* contains constructs unsafe for single-table row narrowing."""
+    if isinstance(ast, (exp.Union, exp.Intersect, exp.Except)):
+        return True
+    if any(
+        ast.find(node_type) is not None
+        for node_type in (exp.Subquery, exp.Join, exp.With, exp.CTE, exp.Union, exp.Intersect, exp.Except)
+    ):
+        return True
+    # More than one table reference (e.g. implicit comma-join ``FROM a, b`` or self-join)
+    table_count = 0
+    for _ in ast.find_all(exp.Table):
+        table_count += 1
+        if table_count > 1:
+            return True
+    return False
 
 
 def extract_row_level_access(sql: str, *, ast: Any | None = None) -> list[list[EqualityPredicate]] | None:
@@ -185,31 +235,30 @@ def extract_row_level_access(sql: str, *, ast: Any | None = None) -> list[list[E
         return None
 
     if ast is None:
-        try:
-            import sqlglot  # type: ignore[import-untyped]
-            from sqlglot import errors as sqlglot_errors  # type: ignore[import-untyped]
-        except ImportError:
+        ast = _parse_sqlglot_one(sql)
+        if ast is None:
             return None
-        try:
-            ast = sqlglot.parse_one(sql)
-        except sqlglot_errors.ParseError:
-            return None
+
+    # Refuse row-level narrowing for joins, subqueries, CTEs, set-ops, or multi-table queries.
+    if _has_complex_structure(ast, exp):
+        return None
 
     # 1. Handle INSERT INTO ... VALUES (...)
     if isinstance(ast, exp.Insert) and isinstance(ast.expression, exp.Values):
         # Extract columns from Schema if available
         if isinstance(ast.this, exp.Schema):
-            columns = [c.name for c in ast.this.expressions]
+            columns = [c.name.lower() for c in ast.this.expressions]
         else:
             # Table without explicit columns — cannot reliably map values to columns
             return None
 
         rows: list[list[EqualityPredicate]] = []
+        expected_colset: tuple[str, ...] | None = None
         for tuple_expr in ast.expression.expressions:
             if not isinstance(tuple_expr, exp.Tuple):
-                continue
+                return None
             if len(tuple_expr.expressions) != len(columns):
-                continue
+                return None
 
             row_preds: list[EqualityPredicate] = []
             for col, val_expr in zip(columns, tuple_expr.expressions, strict=True):
@@ -217,14 +266,34 @@ def extract_row_level_access(sql: str, *, ast: Any | None = None) -> list[list[E
                 value = _literal_value(val_expr)
                 if value is not None:
                     row_preds.append(EqualityPredicate(col, value))
-            if row_preds:
-                rows.append(row_preds)
+            if not row_preds:
+                # Any row without literal predicates makes partial narrowing unsound.
+                return None
+            row_colset = tuple(sorted(p.column for p in row_preds))
+            if expected_colset is None:
+                expected_colset = row_colset
+            elif row_colset != expected_colset:
+                # Mismatched predicate column sets across rows: fall back to table-level.
+                return None
+            rows.append(row_preds)
 
         return rows if rows else None
 
     # 2. Handle WHERE clauses (SELECT, UPDATE, DELETE)
     preds = _extract_from_ast(ast)
     if preds:
+        # An UPDATE that mutates a column referenced in its own WHERE predicate
+        # changes which row-key bucket the row occupies (e.g. status='pending' ->
+        # status='done'), so narrowing to the old WHERE key would miss conflicts
+        # with readers/writers targeting the new value. Fall back to table-level.
+        if isinstance(ast, exp.Update):
+            mutated_cols = {
+                assignment.this.name.lower()
+                for assignment in (ast.args.get("expressions") or [])
+                if isinstance(assignment, exp.EQ) and isinstance(assignment.this, exp.Column)
+            }
+            if any(p.column in mutated_cols for p in preds):
+                return None
         return expand_predicate_rows(preds)
 
     return None

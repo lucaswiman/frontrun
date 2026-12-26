@@ -25,16 +25,31 @@ def wrap_setup(setup: Callable[[], T], close_all: Callable[[], None]) -> Callabl
     return wrapped_setup
 
 
-@contextmanager
-def _fresh_connection(connections: Any, db_alias: str, lock_timeout: int | None):
-    """Open a fresh Django connection for the duration of one task."""
+def _open_fresh_connection(connections: Any, db_alias: str, lock_timeout: int | None) -> Any:
+    """Open a fresh Django connection and apply PostgreSQL lock_timeout if applicable."""
     conn = connections[db_alias]
     conn.close()
     try:
         conn.ensure_connection()
-        if lock_timeout is not None:
+        vendor = getattr(conn, "vendor", None)
+        if lock_timeout is not None and (not isinstance(vendor, str) or vendor == "postgresql"):
             with conn.cursor() as cursor:
                 cursor.execute(f"SET lock_timeout = '{int(lock_timeout)}ms'")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _close_connection(connections: Any, db_alias: str) -> None:
+    connections[db_alias].close()
+
+
+@contextmanager
+def _fresh_connection(connections: Any, db_alias: str, lock_timeout: int | None):
+    """Open a fresh Django connection for the duration of one task."""
+    conn = _open_fresh_connection(connections, db_alias, lock_timeout)
+    try:
         yield conn
     finally:
         conn.close()
@@ -63,11 +78,21 @@ def wrap_async_task(
     db_alias: str,
     lock_timeout: int | None,
 ) -> Callable[[T], Coroutine[Any, Any, None]]:
-    """Return a task wrapper that opens a fresh Django connection."""
+    """Return a task wrapper that opens a fresh Django connection safely in async mode."""
 
     async def wrapper(state: T) -> None:
-        with _fresh_connection(connections, db_alias, lock_timeout):
+        try:
+            from asgiref.sync import sync_to_async  # type: ignore[import-not-found]
+        except ImportError:
+            with _fresh_connection(connections, db_alias, lock_timeout):
+                await fn(state)
+            return
+
+        await sync_to_async(_open_fresh_connection, thread_sensitive=True)(connections, db_alias, lock_timeout)
+        try:
             await fn(state)
+        finally:
+            await sync_to_async(_close_connection, thread_sensitive=True)(connections, db_alias)
 
     return wrapper
 

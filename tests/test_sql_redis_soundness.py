@@ -14,8 +14,6 @@ from frontrun._redis_client import (
     _record_client_select,
     _replay_needs_scheduling_point,
     _report_redis_access,
-    patch_redis,
-    unpatch_redis,
 )
 from frontrun._redis_client_async import _dispatch_async
 from frontrun._redis_parsing import parse_redis_access
@@ -155,13 +153,18 @@ def test_select_union_collects_all_lock_intents() -> None:
     assert res.lock_intent is LockIntent.UPDATE
 
 
-def test_parse_sql_access_result_sets_are_immutable_and_cached() -> None:
-    """parse_sql_access should cache results safely with immutable frozenset fields."""
-    r1 = parse_sql_access("SELECT * FROM cache_check_tbl WHERE id = 1")
-    r2 = parse_sql_access("SELECT * FROM cache_check_tbl WHERE id = 1")
-    assert isinstance(r1.read_tables, frozenset)
-    assert isinstance(r1.write_tables, frozenset)
-    assert r1 is r2
+def test_parse_sql_access_result_sets_are_isolated_and_cached() -> None:
+    """parse_sql_access should cache parsing via bounded LRU while returning isolated sets."""
+    from frontrun._sql_parsing import _parse_sql_access_cached
+
+    _parse_sql_access_cached.cache_clear()
+    sql = "SELECT * FROM cache_check_tbl WHERE id = 1"
+    r1 = parse_sql_access(sql)
+    r1.read_tables.add("mutated_table")
+    r2 = parse_sql_access(sql)
+    assert isinstance(r2.read_tables, set)
+    assert r2.read_tables == {"cache_check_tbl"}
+    assert _parse_sql_access_cached.cache_info().hits >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -577,31 +580,42 @@ def test_sqlite_executescript_and_custom_cursor_factory_are_traced() -> None:
         unpatch_sql()
 
 
-def test_patch_sql_and_patch_redis_are_reference_counted() -> None:
-    """Nested patch_sql()/unpatch_sql() and patch_redis()/unpatch_redis() must reference-count."""
+def test_unpatch_sql_clears_traced_connection_classes_and_rolls_back_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """unpatch_sql must clear _TRACED_CONNECTION_CLASSES and patch_sql must roll back on partial failure."""
+    import frontrun._sql_cursor as sc
+
+    class _DummyConn:
+        def cursor(self) -> Any:
+            return None
+
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    patch_sql()
+    try:
+        sc._get_traced_connection_class(_DummyConn, "pyformat")
+        assert sc._TRACED_CONNECTION_CLASSES
+    finally:
+        unpatch_sql()
+    assert not sc._TRACED_CONNECTION_CLASSES, "_TRACED_CONNECTION_CLASSES leaked across unpatch_sql()"
+
+    # Partial failure inside patch_sql must roll back sqlite3.connect rather than leaving half-applied patches
     orig_connect = sqlite3.connect
-    patch_sql()
-    patch_sql()
-    try:
-        assert sqlite3.connect is not orig_connect
-        unpatch_sql()
-        assert sqlite3.connect is not orig_connect, "First unpatch_sql tore down nested patch_sql prematurely"
-    finally:
-        unpatch_sql()
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("boom during patching")
+
+    monkeypatch.setattr(sc.importlib, "import_module", _boom)
+    with pytest.raises(RuntimeError, match="boom during patching"):
+        patch_sql()
     assert sqlite3.connect is orig_connect
-
-    # Same refcount test for patch_redis / unpatch_redis
-    import frontrun._redis_client as rc
-
-    patch_redis()
-    patch_redis()
-    try:
-        assert rc._redis_patched is True
-        unpatch_redis()
-        assert rc._redis_patched is True, "First unpatch_redis tore down nested patch_redis prematurely"
-    finally:
-        unpatch_redis()
-    assert rc._redis_patched is False
+    assert sc._sql_patched is False
 
 
 # ---------------------------------------------------------------------------

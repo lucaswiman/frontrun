@@ -9,9 +9,16 @@ string-based handling covers only constructs sqlglot cannot parse
 from __future__ import annotations
 
 import enum
+import functools
 import re
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple
+
+_RE_LEADING_COMMENTS = re.compile(r"^(?:\s|--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)+")
+_RE_PYFORMAT_REWRITE = re.compile(r"%%|%(?:\([^)]+\))?s")
+_RE_LOCK_TABLE_ONLY = re.compile(r"^ONLY\s+", re.I)
+_RE_LOCK_TABLE_TRAILING_NOWAIT = re.compile(r"\s+NOWAIT\s*$", re.I)
+_RE_LOCK_TABLE_TRAILING_STAR = re.compile(r"\s*\*\s*$")
 
 # ---------------------------------------------------------------------------
 # Typed enums for lock intent and transaction operations
@@ -56,9 +63,47 @@ class SqlAccessResult(NamedTuple):
     ast: Any | None = None  # Pre-parsed sqlglot AST (when available from _sqlglot_parse)
     delete_tables: set[str] | None = None  # Tables targeted by DELETE (for phantom read detection)
     insert_tables: set[str] | None = None  # Explicit INSERT targets, including targets also read
+    opaque: bool = False  # True if any sub-statement was opaque (CALL, EXECUTE, unparsed Command, etc.)
+    statements: tuple[SqlAccessResult, ...] | None = None  # Ordered sub-statement results for compound SQL
 
 
-_EMPTY = SqlAccessResult(set(), set(), None, None, None, None, None)
+class _CachedSqlAccessResult(NamedTuple):
+    """Immutable internal cache entry behind :func:`parse_sql_access`."""
+
+    read_tables: frozenset[str]
+    write_tables: frozenset[str]
+    lock_intent: LockIntent | None
+    tx_op: TxControl | None
+    temporal_clauses: tuple[tuple[str, str], ...] | None
+    ast: Any | None = None
+    delete_tables: frozenset[str] | None = None
+    insert_tables: frozenset[str] | None = None
+    opaque: bool = False
+    statements: tuple[_CachedSqlAccessResult, ...] | None = None
+
+
+_EMPTY_CACHED = _CachedSqlAccessResult(frozenset(), frozenset(), None, None, None, None, None, None, False, None)
+
+
+def _materialize_sql_access(entry: _CachedSqlAccessResult) -> SqlAccessResult:
+    """Materialize a fresh ``SqlAccessResult`` with independent mutable sets."""
+    return SqlAccessResult(
+        set(entry.read_tables),
+        set(entry.write_tables),
+        entry.lock_intent,
+        entry.tx_op,
+        dict(entry.temporal_clauses) if entry.temporal_clauses is not None else None,
+        entry.ast,
+        set(entry.delete_tables) if entry.delete_tables is not None else None,
+        set(entry.insert_tables) if entry.insert_tables is not None else None,
+        entry.opaque,
+        tuple(_materialize_sql_access(s) for s in entry.statements) if entry.statements is not None else None,
+    )
+
+
+def _strip_leading_comments(sql: str) -> str:
+    """Strip leading whitespace and SQL comments (``-- ...`` and ``/* ... */``)."""
+    return _RE_LEADING_COMMENTS.sub("", sql)
 
 
 def _strip_quotes(name: str) -> str:
@@ -136,17 +181,24 @@ def _delete_write_tables(node: Any) -> set[str]:
 
     ``node.this`` is only the first target table; a ``DELETE t1, t2 FROM t1
     JOIN t2 ...`` deletes rows from every table listed before FROM, which
-    sqlglot places in ``node.args['tables']``.  We union those with
-    ``node.this`` so multi-table deletes are not demoted to reads.
+    sqlglot places in ``node.args['tables']``.  Resolve any aliases (e.g.
+    ``DELETE a, b FROM accounts AS a JOIN ledger AS b ...``) back to physical
+    table names so aliased multi-table deletes are not under-merged.
     """
     from sqlglot import exp  # type: ignore[import-untyped]
 
+    alias_to_table: dict[str, str] = {}
+    for t in node.find_all(exp.Table):
+        if t.alias:
+            alias_to_table[t.alias] = t.name
+        alias_to_table.setdefault(t.name, t.name)
+
     tables: set[str] = set()
     if isinstance(node.this, exp.Table):
-        tables.add(node.this.name)
+        tables.add(alias_to_table.get(node.this.name, node.this.name))
     for tbl in node.args.get("tables", []) or []:
         if isinstance(tbl, exp.Table):
-            tables.add(tbl.name)
+            tables.add(alias_to_table.get(tbl.name, tbl.name))
     return tables
 
 
@@ -210,7 +262,7 @@ def _query_local_cte_aliases(ast: Any, cte_aliases: set[str], write_tables: set[
     return cte_aliases - physical_names
 
 
-def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
+def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
     """Parse a SQL statement and return table access information.
 
     Handles all statement types:
@@ -234,32 +286,34 @@ def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
     # Pre-checks: constructs sqlglot cannot parse, handled via string operations.
     # Only applies to single-statement SQL (no interior semicolons).
     # ---------------------------------------------------------------------------
-    stripped = sql.strip().rstrip(";").strip()
+    stripped = _strip_leading_comments(sql).strip().rstrip(";").strip()
     if ";" not in stripped:
         upper = stripped.upper()
 
         # START TRANSACTION — sqlglot misparses as Alias
         if upper == "START TRANSACTION" or upper.startswith("START TRANSACTION "):
-            return SqlAccessResult(set(), set(), None, TxOp.BEGIN, None)
+            return _CachedSqlAccessResult(frozenset(), frozenset(), None, TxOp.BEGIN, None)
 
         # END / END TRANSACTION / END WORK — PostgreSQL aliases for COMMIT.
         # sqlglot parses bare ``END`` as a Column identifier and
         # ``END TRANSACTION`` / ``END WORK`` as an Alias, so none of them
         # reach the normal ``exp.Commit`` path.
         if upper == "END" or upper in ("END TRANSACTION", "END WORK"):
-            return SqlAccessResult(set(), set(), None, TxOp.COMMIT, None)
+            return _CachedSqlAccessResult(frozenset(), frozenset(), None, TxOp.COMMIT, None)
 
         # ABORT / ABORT TRANSACTION / ABORT WORK — PostgreSQL aliases for
         # ROLLBACK.  sqlglot parses bare ``ABORT`` as a Column identifier
         # and the multi-word variants as Alias.
         if upper == "ABORT" or upper in ("ABORT TRANSACTION", "ABORT WORK"):
-            return SqlAccessResult(set(), set(), None, TxOp.ROLLBACK, None)
+            return _CachedSqlAccessResult(frozenset(), frozenset(), None, TxOp.ROLLBACK, None)
 
         # SAVEPOINT <name> — sqlglot misparses as Alias
         if upper.startswith("SAVEPOINT "):
             parts = stripped[10:].strip().split()
             if parts:
-                return SqlAccessResult(set(), set(), None, SavepointOp("savepoint", _strip_quotes(parts[0])), None)
+                return _CachedSqlAccessResult(
+                    frozenset(), frozenset(), None, SavepointOp("savepoint", _strip_quotes(parts[0])), None
+                )
 
         # RELEASE [SAVEPOINT] <name> — sqlglot ERROR
         if upper.startswith("RELEASE "):
@@ -268,7 +322,9 @@ def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
                 rest = rest[10:].strip()
             parts = rest.split()
             if parts:
-                return SqlAccessResult(set(), set(), None, SavepointOp("release", _strip_quotes(parts[0])), None)
+                return _CachedSqlAccessResult(
+                    frozenset(), frozenset(), None, SavepointOp("release", _strip_quotes(parts[0])), None
+                )
 
         # MySQL: LOCK TABLES <tbl> [AS alias] <READ|WRITE> [, ...] — sqlglot ERROR.
         # Distinct grammar from the PostgreSQL "LOCK TABLE ... IN ... MODE" form
@@ -295,15 +351,28 @@ def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
                 else:
                     read_tables.add(tbl_name)
             if read_tables or write_tables:
-                return SqlAccessResult(read_tables, write_tables, mysql_lock_intent, None, None)
-            return SqlAccessResult(set(), set(), mysql_lock_intent, None, None)
+                return _CachedSqlAccessResult(
+                    frozenset(read_tables), frozenset(write_tables), mysql_lock_intent, None, None
+                )
+            return _CachedSqlAccessResult(frozenset(), frozenset(), mysql_lock_intent, None, None, opaque=True)
 
-        # LOCK TABLE <table>[, <table>...] [IN <mode> MODE] — sqlglot ERROR for all dialects
+        # LOCK TABLE [ONLY] <table> [*] [, ...] [IN <mode> MODE] [NOWAIT] — sqlglot ERROR
         if upper.startswith("LOCK TABLE "):
             rest = stripped[11:].strip()
             in_idx = rest.upper().find(" IN ")
-            tbl_raw = rest[:in_idx].strip() if in_idx > 0 else rest.strip()
-            tables = {_strip_quotes(t.strip()) for t in tbl_raw.split(",")}
+            tbl_raw = rest[:in_idx].strip() if in_idx > 0 else _RE_LOCK_TABLE_TRAILING_NOWAIT.sub("", rest).strip()
+            tables: set[str] = set()
+            ambiguous = False
+            for raw_item in tbl_raw.split(","):
+                cleaned = _RE_LOCK_TABLE_ONLY.sub("", raw_item.strip())
+                cleaned = _RE_LOCK_TABLE_TRAILING_STAR.sub("", cleaned).strip()
+                cleaned = _RE_LOCK_TABLE_TRAILING_NOWAIT.sub("", cleaned).strip()
+                if not cleaned or (
+                    not (cleaned[0] in ('"', "`", "[") and cleaned[-1] in ('"', "`", "]")) and " " in cleaned
+                ):
+                    ambiguous = True
+                    break
+                tables.add(_strip_quotes(cleaned))
             table_lock_intent: LockIntent = LockIntent.UPDATE
             if in_idx > 0:
                 mode_part = rest[in_idx + 4 :].upper()
@@ -311,11 +380,13 @@ def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
                 mode = mode_part[:mode_end] if mode_end > 0 else mode_part
                 if "SHARE" in mode and "EXCLUSIVE" not in mode:
                     table_lock_intent = LockIntent.SHARE
-            return SqlAccessResult(set(), tables, table_lock_intent, None, None)
+            if ambiguous or not tables:
+                return _CachedSqlAccessResult(frozenset(), frozenset(), table_lock_intent, None, None, opaque=True)
+            return _CachedSqlAccessResult(frozenset(), frozenset(tables), table_lock_intent, None, None)
 
         # DEALLOCATE [PREPARE] <name> | DEALLOCATE ALL — sqlglot misparses
         if upper.startswith("DEALLOCATE "):
-            return SqlAccessResult(set(), set(), None, None, None)
+            return _CachedSqlAccessResult(frozenset(), frozenset(), None, None, None)
 
         # PREPARE <name> AS <sql> — sqlglot treats as opaque Command
         if upper.startswith("PREPARE "):
@@ -326,49 +397,56 @@ def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
                     inner = _sqlglot_parse(inner_sql)
                     if inner is not None:
                         return inner
-            return SqlAccessResult(set(), set(), None, None, None)
+            return _CachedSqlAccessResult(frozenset(), frozenset(), None, None, None, opaque=True)
 
         # EXECUTE <name> [(params)] — opaque without a prepared stmt registry
         if upper.startswith("EXECUTE "):
-            return SqlAccessResult(set(), set(), None, None, None)
+            return _CachedSqlAccessResult(frozenset(), frozenset(), None, None, None, opaque=True)
 
     # Pre-process pyformat parameter placeholders (%s, %(name)s) which
     # sqlglot default dialect chokes on (misinterprets % as modulo).  Skip
-    # single-quoted string literals so a literal like ``'a%sb'`` is left
-    # untouched and yields the same resource ID via the parameterized and
-    # literal paths (finding 7).
+    # string literals, comments, and quoted identifiers so a literal like
+    # ``'a%sb'`` is left untouched and yields the same resource ID via the
+    # parameterized and literal paths (finding 7).
     if "%" in sql:
         from frontrun._sql_params import _split_literal_segments
 
-        def _rewrite(segment: str) -> str:
-            segment = segment.replace("%%", "\x00")
-            segment = re.sub(r"%(?:\(\w+\))?s", "?", segment)
-            return segment.replace("\x00", "%")
+        def _rewrite_match(m: re.Match[str]) -> str:
+            return "%" if m.group(0) == "%%" else "?"
 
-        sql = "".join(text if is_lit else _rewrite(text) for text, is_lit in _split_literal_segments(sql))
+        sql = "".join(
+            text if is_lit else _RE_PYFORMAT_REWRITE.sub(_rewrite_match, text)
+            for text, is_lit in _split_literal_segments(sql)
+        )
 
-    try:
-        expressions = sqlglot.parse(sql)
-    except sqlglot_errors.ParseError:
-        expressions = None
-
-    # Fallback dialects: mysql handles backtick identifiers and MySQL-specific syntax
-    # (ON DUPLICATE KEY UPDATE, etc.); tsql handles FOR SYSTEM_TIME.
-    # Also re-parse with mysql when backticks are present even if default succeeded,
-    # since the default dialect may misparse backtick-quoted identifiers.
-    sql_upper = sql.upper()
-    if not expressions or "`" in sql:
+    expressions: list[Any] | None = None
+    # Skip the default dialect parse when backticks are present (mysql handles
+    # backtick identifiers directly, avoiding a wasted parse pass).
+    if "`" in sql:
         try:
-            mysql_exprs = sqlglot.parse(sql, read="mysql")
-            if mysql_exprs:
-                expressions = mysql_exprs
+            expressions = sqlglot.parse(sql, read="mysql")
         except sqlglot_errors.ParseError:
-            pass
-    if not expressions and "FOR SYSTEM_TIME" in sql_upper:
+            expressions = None
+        if not expressions:
+            try:
+                expressions = sqlglot.parse(sql)
+            except sqlglot_errors.ParseError:
+                expressions = None
+    else:
         try:
-            expressions = sqlglot.parse(sql, read="tsql")
+            expressions = sqlglot.parse(sql)
         except sqlglot_errors.ParseError:
-            pass
+            expressions = None
+        if not expressions:
+            try:
+                expressions = sqlglot.parse(sql, read="mysql")
+            except sqlglot_errors.ParseError:
+                expressions = None
+        if not expressions and "FOR SYSTEM_TIME" in sql.upper():
+            try:
+                expressions = sqlglot.parse(sql, read="tsql")
+            except sqlglot_errors.ParseError:
+                expressions = None
     if not expressions:
         return None  # unparseable → fall back to endpoint-level
 
@@ -379,19 +457,41 @@ def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
     all_lock_intent: LockIntent | None = None
     all_tx_op: TxControl | None = None
     all_temporal: dict[str, str] | None = None
+    all_opaque = False
     first_ast: Any | None = None
+    non_null_exprs = [e for e in expressions if e is not None]
+    per_stmt_results: list[_CachedSqlAccessResult] = []
 
-    for ast in expressions:
-        if ast is None:
-            continue
+    def _extract_lock_intent_from_ast(root: Any) -> LockIntent | None:
+        """Extract merged lock intent across all ``exp.Lock`` clauses in *root*."""
+        merged: LockIntent | None = None
+        for lock_node in root.find_all(exp.Lock):
+            if lock_node.args.get("update"):
+                intent = LockIntent.UPDATE_SKIP_LOCKED if lock_node.args.get("wait") is False else LockIntent.UPDATE
+            else:
+                intent = LockIntent.SHARE
+                kind_val = lock_node.args.get("kind")
+                if kind_val:
+                    kind_upper = str(kind_val).upper()
+                    if "UPDATE" in kind_upper:
+                        intent = LockIntent.UPDATE
+                    elif "SHARE" in kind_upper:
+                        intent = LockIntent.SHARE
+            merged = _merge_lock_intent(merged, intent)
+        return merged
 
+    for ast in non_null_exprs:
         if first_ast is None:
             first_ast = ast
 
         write: set[str] = set()
         read: set[str] = set()
+        stmt_delete: set[str] = set()
+        stmt_insert: set[str] = set()
+        stmt_temporal: dict[str, str] | None = None
         lock_intent: LockIntent | None = None
         tx_op: TxControl | None = None
+        stmt_opaque = False
 
         # Transaction control
         if isinstance(ast, exp.Transaction):
@@ -405,12 +505,28 @@ def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
             else:
                 tx_op = TxOp.ROLLBACK
         elif isinstance(ast, exp.Set):
-            # SET AUTOCOMMIT = 0 → BEGIN, SET AUTOCOMMIT = 1 → COMMIT
+            # SET AUTOCOMMIT = 0/OFF/FALSE → BEGIN, 1/ON/TRUE → COMMIT
             for item in ast.find_all(exp.SetItem):
                 eq = item.this
                 if eq and isinstance(eq, exp.EQ) and isinstance(eq.this, exp.Column):
-                    if eq.this.name.upper() == "AUTOCOMMIT" and isinstance(eq.expression, exp.Literal):
-                        tx_op = TxOp.BEGIN if eq.expression.this == "0" else TxOp.COMMIT
+                    if eq.this.name.upper() == "AUTOCOMMIT":
+                        rhs = eq.expression
+                        if isinstance(rhs, exp.Literal):
+                            val_upper = str(rhs.this).upper()
+                            if val_upper in ("0", "OFF", "FALSE"):
+                                tx_op = TxOp.BEGIN
+                            elif val_upper in ("1", "ON", "TRUE"):
+                                tx_op = TxOp.COMMIT
+                        elif isinstance(rhs, exp.Boolean):
+                            tx_op = TxOp.COMMIT if rhs.this else TxOp.BEGIN
+                        elif isinstance(rhs, (exp.Var, exp.Column)):
+                            val_upper = rhs.name.upper()
+                            if val_upper in ("OFF", "FALSE", "0"):
+                                tx_op = TxOp.BEGIN
+                            elif val_upper in ("ON", "TRUE", "1"):
+                                tx_op = TxOp.COMMIT
+            if tx_op is None:
+                stmt_opaque = True
         elif isinstance(ast, exp.Copy):
             # COPY table FROM (write) / TO (read); COPY (subquery) TO → no table name
             tbl_node = ast.this
@@ -422,45 +538,22 @@ def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
                     write.add(tbl_name)
                 else:
                     read.add(tbl_name)
+            else:
+                stmt_opaque = True
+        elif isinstance(ast, exp.Command):
+            # Unparsed/opaque statement (e.g. CALL proc(), DO ..., etc.)
+            stmt_opaque = True
         else:
-            # Extract lock intent from SELECT (including inside CTEs)
-            def _extract_lock_intent_from_select(select_node: exp.Expression) -> LockIntent | None:
-                """Extract lock intent from a SELECT, checking FOR UPDATE SKIP LOCKED."""
-                lock_node = select_node.find(exp.Lock)
-                if not lock_node:
-                    return None
-                if lock_node.args.get("update"):
-                    # wait=False means SKIP LOCKED in sqlglot
-                    if lock_node.args.get("wait") is False:
-                        return LockIntent.UPDATE_SKIP_LOCKED
-                    return LockIntent.UPDATE
-                # Not update → share lock
-                intent = LockIntent.SHARE
-                kind_val = lock_node.args.get("kind")
-                if kind_val:
-                    kind_upper = str(kind_val).upper()
-                    if "UPDATE" in kind_upper:
-                        intent = LockIntent.UPDATE
-                    elif "SHARE" in kind_upper:
-                        intent = LockIntent.SHARE
-                return intent
+            # Collect lock intent across the entire statement (SELECT, UNION/set-op
+            # branches, CTEs, subqueries).
+            lock_intent = _extract_lock_intent_from_ast(ast)
 
-            if isinstance(ast, exp.Select):
-                lock_intent = _extract_lock_intent_from_select(ast)
-
-            # CTE nodes are needed three times below (lock intent, alias
-            # filtering, data-modifying classification); walk the tree once.
+            # CTE nodes are needed for alias filtering and data-modifying classification.
             ctes = list(ast.find_all(exp.CTE))
-
-            # Also extract lock intent from CTEs (e.g. WITH cte AS (SELECT ... FOR UPDATE SKIP LOCKED))
-            for cte_node in ctes:
-                cte_intent = _extract_lock_intent_from_select(cte_node.this)
-                if cte_intent is not None:
-                    lock_intent = _merge_lock_intent(lock_intent, cte_intent)
 
             # Advisory locks (PostgreSQL, MySQL)
             for call in ast.find_all(exp.Anonymous):
-                name = call.this.lower()
+                name = str(call.this).lower()
                 if name in (
                     "pg_advisory_lock",
                     "pg_advisory_xact_lock",
@@ -495,6 +588,9 @@ def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
                     clause = clause.replace("FOR TIMESTAMP ", "FOR SYSTEM_TIME ")
                     # Extract only the predicate part
                     clause = clause.replace("FOR SYSTEM_TIME ", "").strip()
+                    if stmt_temporal is None:
+                        stmt_temporal = {}
+                    stmt_temporal[t.name] = clause
                     if all_temporal is None:
                         all_temporal = {}
                     all_temporal[t.name] = clause
@@ -513,7 +609,7 @@ def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
                     target_node = tbl if isinstance(tbl, exp.Table) else None
                     if target_node is not None:
                         write.add(target_node.name)
-                        all_insert.add(target_node.name)
+                        stmt_insert.add(target_node.name)
                     # Source tables: read every table except the INSERT target
                     # node itself.  Identity comparison (not name) preserves
                     # self-table INSERT...SELECT (read AND write of the same
@@ -531,7 +627,7 @@ def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
                         write.add(name)
                         read.add(name)
                     if isinstance(node, exp.Delete):
-                        all_delete.update(targets)
+                        stmt_delete.update(targets)
                     for t in node.find_all(exp.Table):
                         if t.name not in write:
                             read.add(t.name)
@@ -543,9 +639,9 @@ def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
                         for when in node.find_all(exp.When):
                             action = when.args.get("then")
                             if isinstance(action, exp.Insert):
-                                all_insert.add(target.name)
+                                stmt_insert.add(target.name)
                             elif isinstance(action, exp.Var) and action.name.upper() == "DELETE":
-                                all_delete.add(target.name)
+                                stmt_delete.add(target.name)
                     for t in node.find_all(exp.Table):
                         if t.name not in write:
                             read.add(t.name)
@@ -585,35 +681,61 @@ def _sqlglot_parse(sql: str) -> SqlAccessResult | None:
             query_local = _query_local_cte_aliases(ast, cte_aliases, write)
             read -= query_local
 
+            if not read and not write and tx_op is None:
+                stmt_opaque = True
+
         all_read.update(read)
         all_write.update(write)
+        all_delete.update(stmt_delete)
+        all_insert.update(stmt_insert)
         all_lock_intent = _merge_lock_intent(all_lock_intent, lock_intent)
         if tx_op:
             all_tx_op = tx_op  # Take the last tx_op
+        if stmt_opaque:
+            all_opaque = True
+
+        if len(non_null_exprs) > 1:
+            per_stmt_results.append(
+                _CachedSqlAccessResult(
+                    frozenset(read),
+                    frozenset(write),
+                    lock_intent,
+                    tx_op,
+                    tuple(sorted(stmt_temporal.items())) if stmt_temporal else None,
+                    ast,
+                    frozenset(stmt_delete) if stmt_delete else None,
+                    frozenset(stmt_insert) if stmt_insert else None,
+                    stmt_opaque,
+                    None,
+                )
+            )
 
     # For single-statement SQL, attach AST so callers can avoid re-parsing
-    result_ast = first_ast if len([e for e in expressions if e is not None]) == 1 else None
-    return SqlAccessResult(
-        all_read,
-        all_write,
+    result_ast = first_ast if len(non_null_exprs) == 1 else None
+    return _CachedSqlAccessResult(
+        frozenset(all_read),
+        frozenset(all_write),
         all_lock_intent,
         all_tx_op,
-        all_temporal,
+        tuple(sorted(all_temporal.items())) if all_temporal else None,
         result_ast,
-        all_delete if all_delete else None,
-        all_insert if all_insert else None,
+        frozenset(all_delete) if all_delete else None,
+        frozenset(all_insert) if all_insert else None,
+        all_opaque,
+        tuple(per_stmt_results) if len(per_stmt_results) > 1 else None,
     )
 
 
-def parse_sql_access(sql: str) -> SqlAccessResult:
-    """Extract table access info from a SQL statement.
-
-    Returns empty sets if parsing fails entirely
-    (endpoint-level I/O detection remains as fallback).
-    """
+@functools.lru_cache(maxsize=1024)
+def _parse_sql_access_cached(sql: str) -> _CachedSqlAccessResult:
     result = _sqlglot_parse(sql)
-    if result is not None:
-        return result
+    return result if result is not None else _EMPTY_CACHED
 
-    # Parse failure: return empty sets → endpoint-level fallback
-    return _EMPTY
+
+def parse_sql_access(sql: str) -> SqlAccessResult:
+    """Extract table access info from a SQL statement (bounded LRU-cached).
+
+    Returns fresh mutable sets materialized from the immutable cache so callers
+    can rely on ``isinstance(r, set)`` without mutating cached entries.
+    """
+    return _materialize_sql_access(_parse_sql_access_cached(sql))

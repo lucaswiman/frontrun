@@ -6,7 +6,7 @@ __all__ = ["_PreloadBridge"]
 
 from frontrun._opcode_observer import _make_object_key
 from frontrun._real_threading import lock as real_lock
-from frontrun._redis_client import is_redis_tid_suppressed
+from frontrun._redis_client import is_redis_endpoint_suppressed, is_redis_tid_suppressed
 from frontrun._sql_endpoint_suppression import (
     _clear_active_sql_io_context,
     _clear_all_active_sql_io_contexts,
@@ -93,7 +93,7 @@ class _PreloadBridge:
         if event.kind == "close":
             return
         is_socket = event.resource_id.startswith("socket:")
-        if is_sql_endpoint_suppressed(event.resource_id):
+        if is_sql_endpoint_suppressed(event.resource_id) or is_redis_endpoint_suppressed(event.resource_id):
             return
         if event.kind == "sql_write" and is_sql_write_suppressed(event.resource_id):
             return

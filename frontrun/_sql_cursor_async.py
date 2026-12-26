@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from frontrun import _real_threading as _rt
 from frontrun._io_detection import external_operation_scope, tx_store
 from frontrun._io_detection import get_dpor_context as _get_dpor_context
 from frontrun._patching import patch_method, restore_patches, wrap_method_metadata
@@ -39,8 +41,11 @@ from frontrun._sql_cursor import (
     _report_sql_access,
     _suppress_endpoint_io,
     _unregister_connection_db_scope,
+    get_lock_timeout,
     suppress_sql_write,
 )
+
+_RE_RETURNING = re.compile(r"\bRETURNING\b", re.I)
 from frontrun._sql_db_scope import _get_connection_db_scope, _normalize_db_identity, _register_connection_db_scope
 from frontrun._sql_sqlite_write_lock import (
     is_sqlite_write_lock,
@@ -125,7 +130,7 @@ async def _dpor_schedule_and_suppress_async(
             with _suppress_endpoint_io(suppress_native_tid=False):
                 return await execute()
         return await execute()
-    except Exception:
+    except BaseException:
         # SQLite write locks are settled by the caller: the failed statement
         # may leave its transaction, and so SQLite's lock, in place.
         if release_locks_on_error:
@@ -312,7 +317,10 @@ async def _intercept_execute_async(
         if is_executemany:
             _record_uncaptured_insert(self, insert_match.group(1))
         else:
-            _capture_insert_id(self, insert_match.group(1))
+            # aiosqlite.Connection.execute() returns a Cursor carrying lastrowid
+            # (Connection itself has no lastrowid attribute).
+            insert_source = result if hasattr(result, "lastrowid") else self
+            _capture_insert_id(insert_source, insert_match.group(1))
     return result
 
 
@@ -326,21 +334,10 @@ async def _intercept_asyncpg_execute(
     is_executemany: bool = False,
     **kwargs: Any,
 ) -> Any:
-    """Intercept asyncpg connection methods (execute, fetch, fetchrow, fetchval).
-
-    asyncpg uses ``$1``-style positional parameters passed as ``*args``, not
-    a single parameters collection.  We report at table level (no parameter
-    resolution for asyncpg's binary protocol parameters).
-
-    Args:
-        db_obj: The connection to attribute the access to.  Defaults to
-            *self*; ``PreparedStatement`` wrappers pass the statement's
-            underlying ``Connection`` so transaction ownership and db-scope
-            resolution see the same object as ``Connection``-level reports.
-        is_executemany: Forwarded to ``_report_sql_access``.
-    """
+    """Intercept asyncpg connection methods (execute, fetch, fetchrow, fetchval)."""
     report_target = self if db_obj is None else db_obj
     update_match = _RE_UPDATE_TABLE.match(operation) if isinstance(operation, str) else None
+    has_returning = bool(isinstance(operation, str) and _RE_RETURNING.search(operation))
     statement_row_locks: list[str] = []
     result, reported = await _report_and_execute_sql_async(
         operation,
@@ -351,13 +348,13 @@ async def _intercept_asyncpg_execute(
         call_orig=lambda: original_method(self, operation, *args, **kwargs),
         statement_row_locks=statement_row_locks,
     )
+    # fetch()/fetchrow() on an UPDATE *without* RETURNING always return []/None
+    # even when rows matched and acquired locks; only release on 0-row RETURNING.
     zero_rows = (
         (method_name == "execute" and result == "UPDATE 0")
-        or (method_name == "fetch" and result == [])
-        or (method_name == "fetchrow" and result is None)
+        or (has_returning and method_name == "fetch" and result == [])
+        or (has_returning and method_name == "fetchrow" and result is None)
     )
-    # fetchval() returns None both for no row and for a matched row whose first
-    # RETURNING value is SQL NULL, so retaining the lock is the only sound choice.
     if update_match is not None and reported and statement_row_locks and zero_rows:
         _release_dpor_row_locks(statement_row_locks)
     return result
@@ -368,6 +365,7 @@ async def _intercept_asyncpg_execute(
 # ---------------------------------------------------------------------------
 
 _sql_async_patched = False
+_sql_async_patch_lock = _rt.lock()
 _ASYNC_PATCHES: list[tuple[Any, str, Any]] = []
 _ASYNC_ORIGINAL_METHODS: dict[tuple[type, str], Any] = {}
 
@@ -453,7 +451,7 @@ def _patch_aiosqlite() -> None:
             wrapper = cursor_context(_patched) if target_cls is aiosqlite.Connection else _patched
             return wrap_method_metadata(wrapper, orig, name=method_name)
 
-        methods = ("execute", "executemany")
+        methods: tuple[str, ...] = ("execute", "executemany", "executescript")
         if target_cls is aiosqlite.Connection:
             methods += ("execute_insert", "execute_fetchall")
         _patch_async_methods(target_cls, methods, _make_patched)
@@ -486,6 +484,8 @@ def _patch_psycopg_async() -> None:
         # here (rather than swallowing it into **kwargs and losing row-level
         # resolution) — F7.
         async def _patched(self: Any, query: Any, params: Any = None, **kwargs: Any) -> Any:
+            _detect_autobegin(self)
+            insert_match = _RE_INSERT_TABLE.match(query) if isinstance(query, str) else None
             update_match = _RE_UPDATE_TABLE.match(query) if isinstance(query, str) else None
             statement_row_locks: list[str] = []
             result, reported = await _report_and_execute_sql_async(
@@ -499,6 +499,11 @@ def _patch_psycopg_async() -> None:
             )
             if update_match is not None and reported and statement_row_locks and getattr(self, "rowcount", -1) == 0:
                 _release_dpor_row_locks(statement_row_locks)
+            if insert_match is not None and reported:
+                if method_name == "executemany":
+                    _record_uncaptured_insert(self, insert_match.group(1))
+                else:
+                    _capture_insert_id(self, insert_match.group(1))
             return result
 
         return wrap_method_metadata(_patched, orig, name=method_name)
@@ -524,7 +529,9 @@ def _patch_aiomysql() -> None:
 
     def _make_patched(orig: Any, method_name: str) -> Any:
         async def _patched(self: Any, query: Any, args: Any = None, *extra: Any, **kwargs: Any) -> Any:
-            result, _reported = await _report_and_execute_sql_async(
+            _detect_autobegin(self)
+            insert_match = _RE_INSERT_TABLE.match(query) if isinstance(query, str) else None
+            result, reported = await _report_and_execute_sql_async(
                 query,
                 args,
                 db_obj=self,
@@ -532,6 +539,11 @@ def _patch_aiomysql() -> None:
                 paramstyle="pyformat",
                 call_orig=lambda: orig(self, query, args, *extra, **kwargs),
             )
+            if insert_match is not None and reported:
+                if method_name == "executemany":
+                    _record_uncaptured_insert(self, insert_match.group(1))
+                else:
+                    _capture_insert_id(self, insert_match.group(1))
             return result
 
         return wrap_method_metadata(_patched, orig, name=method_name)
@@ -561,7 +573,28 @@ def _patch_asyncpg() -> None:
         return
 
     conn_cls = asyncpg.Connection
+    orig_conn_execute = conn_cls.execute
     _patch_async_connection_methods(conn_cls)
+
+    if hasattr(asyncpg, "connect"):
+
+        def _make_patched_connect(orig: Any) -> Any:
+            async def _patched_connect(*args: Any, **kwargs: Any) -> Any:
+                conn = await orig(*args, **kwargs)
+                lock_timeout_ms = get_lock_timeout()
+                if lock_timeout_ms is not None:
+                    await orig_conn_execute(conn, f"SET lock_timeout = '{int(lock_timeout_ms)}ms'")
+                return conn
+
+            return wrap_method_metadata(_patched_connect, orig, name="connect")
+
+        patch_method(
+            asyncpg,
+            "connect",
+            originals=_ASYNC_ORIGINAL_METHODS,
+            patches=_ASYNC_PATCHES,
+            make_wrapper=_make_patched_connect,
+        )
 
     # asyncpg methods all take (query, *args) — no separate params arg.
     # execute returns command tag, fetch/fetchrow/fetchval return results.
@@ -810,26 +843,32 @@ def _patch_sqlalchemy_async_adapters() -> None:
 
 
 def patch_sql_async() -> None:
-    """Monkey-patch async DBAPI cursor.execute() for known drivers."""
+    """Monkey-patch async DBAPI cursor.execute() for known drivers (idempotent, thread-safe)."""
     global _sql_async_patched  # noqa: PLW0603
-    if _sql_async_patched:
-        return
-
-    _patch_aiosqlite()
-    _patch_psycopg_async()
-    _patch_aiomysql()
-    _patch_asyncpg()
-    _patch_sqlalchemy_async_adapters()
-
-    _sql_async_patched = True
+    with _sql_async_patch_lock:
+        if _sql_async_patched:
+            return
+        try:
+            _patch_aiosqlite()
+            _patch_psycopg_async()
+            _patch_aiomysql()
+            _patch_asyncpg()
+            _patch_sqlalchemy_async_adapters()
+        except BaseException:
+            restore_patches(_ASYNC_PATCHES)
+            _ASYNC_PATCHES.clear()
+            _ASYNC_ORIGINAL_METHODS.clear()
+            raise
+        _sql_async_patched = True
 
 
 def unpatch_sql_async() -> None:
-    """Restore original async DBAPI cursor methods."""
+    """Restore original async DBAPI cursor methods (idempotent, thread-safe)."""
     global _sql_async_patched  # noqa: PLW0603
-    if not _sql_async_patched:
-        return
-    restore_patches(_ASYNC_PATCHES)
-    _ASYNC_PATCHES.clear()
-    _ASYNC_ORIGINAL_METHODS.clear()
-    _sql_async_patched = False
+    with _sql_async_patch_lock:
+        if not _sql_async_patched:
+            return
+        restore_patches(_ASYNC_PATCHES)
+        _ASYNC_PATCHES.clear()
+        _ASYNC_ORIGINAL_METHODS.clear()
+        _sql_async_patched = False

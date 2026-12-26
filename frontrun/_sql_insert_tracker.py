@@ -16,6 +16,7 @@ from typing import Any
 
 from frontrun import _real_threading as _rt
 from frontrun._cooperative import get_context
+from frontrun._io_detection import get_dpor_thread_id
 from frontrun._sql_db_scope import _normalize_table_identity
 
 
@@ -47,7 +48,10 @@ _state = _TrackerState()
 
 
 def _get_thread_id() -> int | None:
-    """Return the scheduler thread ID, or None if outside scheduler context."""
+    """Return the scheduler thread/task ID, or None if outside scheduler context."""
+    tid = get_dpor_thread_id()
+    if tid is not None:
+        return tid
     ctx = get_context()
     if ctx is not None:
         return ctx[1]

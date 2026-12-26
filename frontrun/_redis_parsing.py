@@ -77,6 +77,11 @@ def _decode_arg(arg: object) -> object:
 # ---------------------------------------------------------------------------
 
 
+def _arg_str(arg: object) -> str:
+    """Decode and stringify a single Redis argument lazily."""
+    return str(_decode_arg(arg))
+
+
 def _extract_keys_from_spec(
     cmd_args: tuple[object, ...],
     begin: tuple[str | int, ...],
@@ -106,10 +111,9 @@ def _extract_keys_from_spec(
             search_start = max(startfrom - 1, 0)
         else:
             search_start = max(n_args + startfrom, 0)
-        args_upper = [str(a).upper() for a in cmd_args]
         found = -1
         for j in range(search_start, n_args):
-            if args_upper[j] == keyword:
+            if _arg_str(cmd_args[j]).upper() == keyword:
                 found = j
                 break
         if found < 0:
@@ -128,11 +132,11 @@ def _extract_keys_from_spec(
 
         if lastkey == 0:
             # Single key at start.
-            return [str(cmd_args[start])]
+            return [_arg_str(cmd_args[start])]
         elif lastkey > 0:
             # Fixed number of additional keys.
             end = min(start + lastkey, n_args - 1)
-            return [str(cmd_args[i]) for i in range(start, end + 1, keystep)]
+            return [_arg_str(cmd_args[i]) for i in range(start, end + 1, keystep)]
         else:
             # lastkey < 0: keys extend to the end (adjusted by lastkey).
             # lastkey=-1 → up to and including the last arg
@@ -146,7 +150,7 @@ def _extract_keys_from_spec(
                 count = count // limit
             if count <= 0:
                 return []
-            return [str(cmd_args[start + i * keystep]) for i in range(count) if start + i * keystep < n_args]
+            return [_arg_str(cmd_args[start + i * keystep]) for i in range(count) if start + i * keystep < n_args]
 
     elif find[0] == "kn":
         keynumidx = int(find[1])
@@ -157,7 +161,7 @@ def _extract_keys_from_spec(
         if numkeys_pos >= n_args:
             return []
         try:
-            numkeys = int(str(cmd_args[numkeys_pos]))
+            numkeys = int(_arg_str(cmd_args[numkeys_pos]))
         except (ValueError, TypeError):
             return []
 
@@ -167,7 +171,7 @@ def _extract_keys_from_spec(
             pos = first_pos + i * keystep
             if pos >= n_args:
                 break
-            keys.append(str(cmd_args[pos]))
+            keys.append(_arg_str(cmd_args[pos]))
         return keys
 
     return []
@@ -176,7 +180,7 @@ def _extract_keys_from_spec(
 def _lookup_key_specs(cmd_name_upper: str, cmd_args: tuple[object, ...]) -> list[_KeySpec] | None:
     """Look up key specs, trying subcommand dispatch first."""
     if cmd_args:
-        sub = cmd_name_upper + " " + str(cmd_args[0]).upper()
+        sub = cmd_name_upper + " " + _arg_str(cmd_args[0]).upper()
         specs = _COMMAND_KEY_SPECS.get(sub)
         if specs is not None:
             return specs
@@ -189,27 +193,46 @@ def _lookup_key_specs(cmd_name_upper: str, cmd_args: tuple[object, ...]) -> list
 
 
 def _parse_sort(cmd_args: tuple[object, ...]) -> RedisAccessResult:
-    """Handle SORT which has an optional STORE dest that can't be expressed
-    via static key_specs (Redis marks it as ``unknown``)."""
+    """Handle SORT / SORT_RO including STORE dest and dynamic BY/GET key dereferences.
+
+    ``BY <pattern>`` (other than ``nosort``) and ``GET <pattern>`` (other than
+    ``#``) read arbitrary external keys determined by the elements stored in the
+    sorted key at runtime.  Those dynamic key reads cannot be statically named,
+    so we mark ``keyspace="write"`` (conservative database-wide conflict).
+    """
     if not cmd_args:
         return RedisAccessResult(read_keys=[], write_keys=[], is_transaction_control=False)
 
-    first_key = str(cmd_args[0])
-    # Walk args, skipping values after BY, GET, LIMIT to avoid treating
-    # user-supplied patterns (e.g. "store") as the STORE keyword.
+    first_key = _arg_str(cmd_args[0])
+    write_keys: list[str] = []
+    reads_external_keys = False
+
     i = 1
     while i < len(cmd_args):
-        token = str(cmd_args[i]).upper()
-        if token in ("BY", "GET"):
+        token = _arg_str(cmd_args[i]).upper()
+        if token == "BY" and i + 1 < len(cmd_args):
+            pattern = _arg_str(cmd_args[i + 1])
+            if pattern.lower() != "nosort":
+                reads_external_keys = True
+            i += 2
+        elif token == "GET" and i + 1 < len(cmd_args):
+            pattern = _arg_str(cmd_args[i + 1])
+            if pattern != "#":
+                reads_external_keys = True
             i += 2
         elif token == "LIMIT":
             i += 3
         elif token == "STORE" and i + 1 < len(cmd_args):
-            dest = str(cmd_args[i + 1])
-            return RedisAccessResult(read_keys=[first_key], write_keys=[dest], is_transaction_control=False)
+            write_keys.append(_arg_str(cmd_args[i + 1]))
+            i += 2
         else:
             i += 1
-    return RedisAccessResult(read_keys=[first_key], write_keys=[], is_transaction_control=False)
+    return RedisAccessResult(
+        read_keys=[first_key],
+        write_keys=write_keys,
+        is_transaction_control=False,
+        keyspace="write" if reads_external_keys else None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -244,6 +267,8 @@ def _keyspace_kind(upper: str, result: RedisAccessResult) -> str | None:
         # dependency (including against FLUSH*), even though the command itself
         # remains one indivisible I/O envelope.
         return None
+    if result.keyspace == "write":
+        return "write"
     if upper in _KEYSPACE_WRITE_CMDS or upper in _KEYSPACE_ENUMERATION_CMDS:
         return "write"
     # Pub/sub channels are not keyspace operations.  Identify them by command
@@ -268,7 +293,6 @@ def parse_redis_access(cmd_name: str, cmd_args: tuple[object, ...]) -> RedisAcce
         database-wide keyspace intent-lock kind (see ``_keyspace_kind``).
     """
     upper = cmd_name.upper()
-    cmd_args = tuple(_decode_arg(a) for a in cmd_args)
     result = _parse_redis_access_keys(upper, cmd_args)
     # Use the *normalized* command for keyspace classification (compound names
     # like "XGROUP CREATE" are split inside the helper, but our keyspace sets
@@ -294,7 +318,7 @@ def _parse_redis_access_keys(upper: str, cmd_args: tuple[object, ...]) -> RedisA
 
     # WATCH — reads keys for conflict detection, flagged as transaction control.
     if upper == "WATCH":
-        keys = [str(a) for a in cmd_args]
+        keys = [_arg_str(a) for a in cmd_args]
         return RedisAccessResult(read_keys=keys, write_keys=[], is_transaction_control=True)
 
     # EVAL/EVALSHA/FCALL execute as one atomic Redis command, but opposite
@@ -307,10 +331,10 @@ def _parse_redis_access_keys(upper: str, cmd_args: tuple[object, ...]) -> RedisA
         keys: list[str] = []
         if len(cmd_args) >= 2:
             try:
-                numkeys = max(0, int(str(cmd_args[1])))
+                numkeys = max(0, int(_arg_str(cmd_args[1])))
             except (TypeError, ValueError):
                 numkeys = 0
-            keys = [str(key) for key in cmd_args[2 : 2 + numkeys]]
+            keys = [_arg_str(key) for key in cmd_args[2 : 2 + numkeys]]
         if upper.endswith("_RO"):
             return RedisAccessResult(read_keys=keys, write_keys=[], is_transaction_control=True)
         return RedisAccessResult(read_keys=[], write_keys=keys, is_transaction_control=True)
@@ -318,10 +342,12 @@ def _parse_redis_access_keys(upper: str, cmd_args: tuple[object, ...]) -> RedisA
     # Pub/Sub — channels, not keys.  Prefix with "channel:" to distinguish.
     # Includes sharded pub/sub (SPUBLISH, SSUBSCRIBE, SUNSUBSCRIBE).
     if upper in ("PUBLISH", "SPUBLISH") and cmd_args:
-        return RedisAccessResult(read_keys=[], write_keys=[f"channel:{cmd_args[0]}"], is_transaction_control=False)
+        return RedisAccessResult(
+            read_keys=[], write_keys=[f"channel:{_arg_str(cmd_args[0])}"], is_transaction_control=False
+        )
     if upper in ("SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE"):
         return RedisAccessResult(
-            read_keys=[f"channel:{a}" for a in cmd_args], write_keys=[], is_transaction_control=False
+            read_keys=[f"channel:{_arg_str(a)}" for a in cmd_args], write_keys=[], is_transaction_control=False
         )
     if upper in ("UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE"):
         return RedisAccessResult(read_keys=[], write_keys=[], is_transaction_control=False)
@@ -344,7 +370,7 @@ def _parse_redis_access_keys(upper: str, cmd_args: tuple[object, ...]) -> RedisA
             return RedisAccessResult(read_keys=[], write_keys=[], is_transaction_control=False)
         # Truly unknown command with args → conservative fallback: treat first arg as write key.
         if cmd_args:
-            return RedisAccessResult(read_keys=[], write_keys=[str(cmd_args[0])], is_transaction_control=False)
+            return RedisAccessResult(read_keys=[], write_keys=[_arg_str(cmd_args[0])], is_transaction_control=False)
         return RedisAccessResult(read_keys=[], write_keys=[], is_transaction_control=False)
 
     read_keys: list[str] = []

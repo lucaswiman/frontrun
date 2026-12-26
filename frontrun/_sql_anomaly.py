@@ -46,6 +46,10 @@ def _extract_sql_events(events: list[TraceEvent]) -> list[tuple[int, str, str, s
         access = ev.access_type
         if access is None:
             continue
+        if access == "weak_read":
+            access = "read"
+        elif access == "weak_write":
+            access = "write"
         remainder = attr[4:]  # everything after "sql:"
         table = remainder.split(":")[0]
         # ``sql:__database__`` is the coarse, conservative conflict-modeling
@@ -219,27 +223,57 @@ def _check_non_repeatable_read(ops: list[tuple[int, str, str, str]]) -> SqlAnoma
                     return _nrr(focus_tid, tid, _resource_to_table(resource))
 
     # 2. Cross-granularity check: same table, different resource IDs.  Only fires
-    #    when the writing thread also reads the table (i.e. an UPDATE).  Write-only
-    #    threads (INSERT/DELETE) are phantom reads, handled by _check_phantom_read.
+    #    when the writing thread also reads the table (i.e. an UPDATE) AND did not
+    #    write the table's ``:seq`` membership marker (DELETE also reads+writes the
+    #    table, so a ``:seq`` write identifies a phantom rather than an NRR).
     for focus_tid, writer_tid, table, writer_accesses in _iter_table_read_conflicts(ops):
-        if "read" in writer_accesses:
+        writer_wrote_seq = any(
+            t == writer_tid and tb == table and r.endswith(":seq") and acc == "write" for t, r, tb, acc in ops
+        )
+        if "read" in writer_accesses and not writer_wrote_seq:
             return _nrr(focus_tid, writer_tid, table)
     return None
 
 
 def _check_phantom_read(ops: list[tuple[int, str, str, str]]) -> SqlAnomaly | None:
-    """Detect phantom reads: a thread reads a table (table-level, no row predicate),
-    then another thread inserts/deletes rows in that table, then the first thread
-    reads the same table again.
+    """Detect phantom reads: a thread reads a table (or its ``:seq`` membership
+    marker), another thread inserts or deletes rows in that table, and the first
+    thread reads the table again.
 
-    Phantom reads are distinguished from non-repeatable reads by the nature of
-    the change: phantoms involve new or removed rows (INSERT/DELETE between two
-    reads), while non-repeatable reads involve changed values (UPDATE between
-    two reads of the same row).
-
-    Heuristic: if the writing thread does NOT read this table, the write is
-    likely an INSERT/DELETE (no prior read needed) and we classify as phantom.
+    Phantom reads are distinguished from non-repeatable reads by:
+    - an intervening ``<table>:seq`` write (emitted by both INSERT and DELETE), or
+    - a write-only thread on that table (INSERT without prior read).
     """
+    # 1. Exact ``:seq`` membership read-write-read check (covers both INSERT and DELETE).
+    for focus_tid in sorted({tid for tid, _, _, _ in ops}):
+        seq_read_positions: dict[str, list[int]] = {}
+        for i, (tid, resource, table, access) in enumerate(ops):
+            if tid == focus_tid and access == "read" and resource.endswith(":seq"):
+                seq_read_positions.setdefault(table, []).append(i)
+        for table, positions in seq_read_positions.items():
+            if len(positions) < 2:
+                continue
+            first_read, last_read = positions[0], positions[-1]
+            for i, (tid, resource, tbl, access) in enumerate(ops):
+                if (
+                    tid != focus_tid
+                    and tbl == table
+                    and resource.endswith(":seq")
+                    and access == "write"
+                    and first_read < i < last_read
+                ):
+                    return SqlAnomaly(
+                        kind="phantom_read",
+                        summary=(
+                            f"Phantom read: thread {focus_tid} read table '{table}' twice "
+                            f"but thread {tid} inserted/deleted rows in between, "
+                            f"changing the set of rows returned."
+                        ),
+                        tables=frozenset([table]),
+                        threads=frozenset([focus_tid, tid]),
+                    )
+
+    # 2. Fallback heuristic for traces without ``:seq`` markers: write-only thread.
     for focus_tid, writer_tid, table, writer_accesses in _iter_table_read_conflicts(ops):
         if "read" not in writer_accesses:
             return SqlAnomaly(
@@ -259,8 +293,12 @@ def _check_lost_update(ops: list[tuple[int, str, str, str]]) -> SqlAnomaly | Non
     # Lost update: two threads both read AND write the same resource, and their
     # operations interleave (each thread's read precedes the other thread's write).
     # Serialized executions (T0 fully completes before T1 starts) are not lost updates.
+    # Skip ``:seq`` membership markers — SELECT + INSERT/DELETE by two threads
+    # on different rows is not a lost update on the same row.
     resource_thread_ops: dict[str, dict[int, list[tuple[int, str]]]] = {}
     for idx, (tid, resource, _table, access) in enumerate(ops):
+        if resource.endswith(":seq"):
+            continue
         resource_thread_ops.setdefault(resource, {}).setdefault(tid, []).append((idx, access))
 
     for resource, thread_map in resource_thread_ops.items():

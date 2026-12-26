@@ -23,6 +23,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from frontrun import _real_threading as _rt
 from frontrun._deadlock import SchedulerAbort
 from frontrun._io_detection import _io_tls, external_operation_scope, get_io_reporter, tx_store
 from frontrun._io_detection import get_dpor_context as _get_dpor_context
@@ -36,6 +37,7 @@ from frontrun._sql_db_scope import (
     _get_primary_colset,
     _normalize_db_identity,
     _normalize_table_identity,
+    _parse_dsn_identity,
     _register_connection_db_scope,
     _stable_db_scope,
     _table_primary_colset,
@@ -58,12 +60,18 @@ from frontrun._sql_endpoint_suppression import (
     unsuppress_tid_permanently,
 )
 from frontrun._sql_insert_tracker import record_insert, resolve_alias
+from frontrun._sql_params import resolve_parameters
 from frontrun._sql_parsing import (
     LockIntent,
+    SqlAccessResult,
     TxOp,
     parse_sql_access,
 )
 from frontrun._sql_patch_registry import CONNECT_FACTORY_TARGETS, PYTHON_CONNECTION_TARGETS, PYTHON_CURSOR_TARGETS
+from frontrun._sql_predicates import (
+    EqualityPredicate,
+    extract_row_level_access,
+)
 from frontrun._sql_row_locks import _acquire_pending_row_locks, _release_dpor_row_locks
 from frontrun._sql_sqlite_write_lock import (
     is_sqlite_write_lock,
@@ -83,28 +91,6 @@ from frontrun._sql_transactions import (
     handle_connection_rollback,
     reset_connection_state,
 )
-
-# Try to import row-level predicate helpers.  These are always present in the
-# same package, but guard with try/except for robustness.
-try:
-    from frontrun._sql_params import resolve_parameters
-    from frontrun._sql_predicates import (
-        EqualityPredicate,  # pyright: ignore[reportAssignmentType]
-        extract_row_level_access,
-    )
-except ImportError:
-
-    def resolve_parameters(sql: str, parameters: Any, paramstyle: str) -> str:  # type: ignore[misc]
-        return sql
-
-    def extract_row_level_access(sql: str, *, ast: Any | None = None) -> list[list[Any]] | None:  # type: ignore[misc]
-        return None
-
-    class EqualityPredicate:  # type: ignore[no-redef]
-        def __init__(self, column: str, value: str):
-            self.column = column
-            self.value = value
-
 
 # Re-exports for backward compatibility.  These helpers were originally
 # defined in this module; they now live in _sql_endpoint_suppression and
@@ -273,10 +259,10 @@ def _dpor_schedule_and_suppress_sync(
             with _suppress_endpoint_io():
                 return execute()
         return execute()
-    except Exception:
-        # Release row locks on execution failure to prevent framework-induced
-        # deadlocks.  Without this, if a SQL statement raises (e.g.,
-        # OperationalError from SQLite lock contention), any row locks
+    except BaseException:
+        # Release row locks on execution failure or cancellation to prevent
+        # framework-induced deadlocks.  Without this, if a SQL statement raises
+        # (e.g., OperationalError from SQLite lock contention), any row locks
         # acquired by _acquire_pending_row_locks remain held until thread
         # exit, blocking other DPOR threads indefinitely.  SQLite write locks
         # are settled by the caller: the failed statement may leave its
@@ -340,6 +326,231 @@ def _sql_database_resource_id(*, db_scope: str | None = None) -> str:
     return _sql_resource_id("__database__", [], db_scope=db_scope)
 
 
+def _report_single_sql_access(
+    access: SqlAccessResult,
+    operation: str,
+    parameters: Any,
+    *,
+    reporter: Any,
+    dpor_ctx: Any,
+    db_obj: Any,
+    is_executemany: bool,
+    paramstyle: str,
+    defer_tx_lock_release: bool,
+    deferred_tx_end: list[Any] | None,
+    allow_row_level: bool = True,
+    is_compound: bool = False,
+) -> bool:
+    """Report a single parsed ``SqlAccessResult`` statement."""
+    reported = False
+    db_scope = _get_connection_db_scope(db_obj)
+
+    # PostgreSQL lock_timeout is scoped to this connection (or its current
+    # transaction with SET LOCAL). frontrun injects it to bound physical
+    # row-lock waits; treating it as an opaque shared database write creates
+    # false dependencies against every real statement. The regex is
+    # prefix-anchored, so require a single-statement AST as well: parser-
+    # opaque compound SQL such as ``SET ...; CALL ...`` must retain its
+    # conservative database-wide write just like parsed trailing DML.
+    if (
+        not is_compound
+        and _RE_SESSION_LOCAL_LOCK_TIMEOUT.match(operation)
+        and access.ast is not None
+        and access.tx_op is None
+        and not access.read_tables
+        and not access.write_tables
+    ):
+        return True
+
+    if access.tx_op is None:
+        has_parsed_access = bool(access.read_tables or access.write_tables)
+        is_opaque = access.opaque or not has_parsed_access
+        _report_or_buffer(
+            reporter,
+            _sql_database_resource_id(db_scope=db_scope),
+            "write" if is_opaque else "read",
+            track_row_lock=False,
+        )
+        reported = True
+        if not has_parsed_access:
+            return True
+
+    # 1. Handle Transaction Control Operations
+    if access.tx_op is not None:
+        reported = True  # Suppress endpoint I/O for TX control too
+        if defer_tx_lock_release:
+            if access.tx_op in (TxOp.COMMIT, TxOp.ROLLBACK):
+                _prepare_tx_end(reporter, access.tx_op)
+        else:
+            _handle_tx_op(reporter, access.tx_op)
+        if deferred_tx_end is not None and defer_tx_lock_release:
+            deferred_tx_end.append(access.tx_op)
+
+    # 2. Handle Data Access Operations
+    if access.read_tables or access.write_tables:
+        reported = True
+        all_tables = access.read_tables | access.write_tables
+
+        # Row-level predicate extraction (WHERE equality, IN-lists, and INSERT VALUES)
+        # Reuses the pre-parsed AST from parse_sql_access when available (avoids
+        # a second sqlglot.parse_one call — Refactor 3).
+        pred_rows: list[list[Any]] = [[]]  # default: one report, no predicates (table-level)
+        has_row_level = False
+        if allow_row_level and len(all_tables) == 1 and not is_executemany:
+            if parameters is not None:
+                resolved = resolve_parameters(operation, parameters, paramstyle)
+                rows = extract_row_level_access(resolved)
+            else:
+                rows = extract_row_level_access(operation, ast=access.ast)
+            if rows is not None:
+                pred_rows = rows
+                has_row_level = True
+
+        # SELECT ... FOR UPDATE acquires blocking row locks; SKIP LOCKED skips
+        # contended rows instead of blocking, so it still reports conflict
+        # accesses (force_immediate=True) without queuing a blocking DPOR row lock.
+        is_skip_locked = access.lock_intent is LockIntent.UPDATE_SKIP_LOCKED
+        lock_update = access.lock_intent in (LockIntent.UPDATE, LockIntent.UPDATE_SKIP_LOCKED)
+        track_locks = not is_skip_locked
+
+        # Track which tables already reported their bridge resource in this op.
+        reported_bridges: set[str] = set()
+
+        def report_or_buffer(
+            table: str,
+            kind: str,
+            rows: list[list[Any]],
+            *,
+            bridge_as_read: bool | None = None,
+            track_row_lock: bool = True,
+        ) -> None:
+            temporal = access.temporal_clauses.get(table) if access.temporal_clauses else None
+            has_row_level_predicates = bool(rows and rows[0])
+
+            if bridge_as_read is None:
+                bridge_as_read = kind == "read"
+
+            if dpor_ctx is not None and table not in reported_bridges and has_row_level_predicates:
+                colset = tuple(sorted(p.column for p in rows[0]))
+                primary = _get_primary_colset(table, colset, db_scope=db_scope)
+
+                if colset == primary:
+                    if bridge_as_read:
+                        _report_or_buffer(
+                            reporter,
+                            _sql_resource_id(table, [], db_scope=db_scope),
+                            "read",
+                            force_immediate=lock_update,
+                            track_row_lock=False,
+                        )
+                        reported_bridges.add(table)
+                else:
+                    _report_or_buffer(
+                        reporter,
+                        _sql_resource_id(table, [], db_scope=db_scope),
+                        "write",
+                        force_immediate=lock_update,
+                        track_row_lock=False,
+                    )
+                    reported_bridges.add(table)
+
+            for row_preds in rows:
+                # Only translate a single-column predicate to a captured INSERT
+                # alias; collapsing composite predicates (e.g. id=1 AND tenant_id=10
+                # vs id=1 AND tenant_id=20) onto one alias loses distinctness.
+                alias = None
+                if len(row_preds) == 1 and isinstance(row_preds[0], EqualityPredicate):
+                    alias = resolve_alias(table, row_preds[0].value, db_scope=db_scope)
+                res_id = alias if alias is not None else _sql_resource_id(table, row_preds, temporal, db_scope=db_scope)
+                _report_or_buffer(
+                    reporter,
+                    res_id,
+                    kind,
+                    force_immediate=lock_update,
+                    track_row_lock=track_row_lock,
+                )
+
+        # Report explicit reads
+        for table in access.read_tables:
+            if is_skip_locked:
+                kind = "write"
+            elif lock_update and dpor_ctx is not None:
+                kind = "weak_read"
+            elif lock_update:
+                kind = "write"
+            else:
+                kind = "read"
+            report_or_buffer(table, kind, pred_rows, bridge_as_read=True, track_row_lock=track_locks)
+
+        # Report implicit reads from Foreign Key dependencies (child writes validate parent)
+        schema = get_schema()
+        for table in access.write_tables:
+            fks = schema.get_fks(table)
+            for fk in fks:
+                ref_pred_rows: list[list[Any]] = [[]]  # default table-level
+                if has_row_level and fk.ref_column is not None:
+                    mapped_rows = []
+                    for row in pred_rows:
+                        fk_val = None
+                        for pred in row:
+                            if isinstance(pred, EqualityPredicate) and pred.column == fk.column:
+                                fk_val = pred.value
+                                break
+                        if fk_val is not None:
+                            mapped_rows.append([EqualityPredicate(fk.ref_column, fk_val)])
+                        else:
+                            mapped_rows = [[]]
+                            break
+                    ref_pred_rows = mapped_rows
+                report_or_buffer(fk.ref_table, "read", ref_pred_rows, track_row_lock=False)
+
+        # Report implicit conflicts on child tables referencing a modified/deleted parent
+        # (ON DELETE/UPDATE CASCADE / RESTRICT / SET NULL).
+        delete_tables = access.delete_tables or frozenset()
+        parent_mutated_tables = delete_tables | (access.write_tables & access.read_tables)
+        for table in parent_mutated_tables:
+            for ref_fk in schema.get_referencing_fks(table):
+                child_pred_rows: list[list[Any]] = [[]]
+                if has_row_level and ref_fk.ref_column is not None:
+                    mapped_child_rows = []
+                    for row in pred_rows:
+                        parent_val = None
+                        for pred in row:
+                            if isinstance(pred, EqualityPredicate) and pred.column == ref_fk.ref_column:
+                                parent_val = pred.value
+                                break
+                        if parent_val is not None:
+                            mapped_child_rows.append([EqualityPredicate(ref_fk.column, parent_val)])
+                        else:
+                            mapped_child_rows = [[]]
+                            break
+                    child_pred_rows = mapped_child_rows
+                report_or_buffer(ref_fk.table, "write", child_pred_rows, track_row_lock=False)
+
+        # Report writes
+        for table in access.write_tables:
+            report_or_buffer(table, "write", pred_rows, track_row_lock=track_locks)
+
+        # Membership reads (SELECT/UPDATE) conflict with INSERT/DELETE writes
+        # even when row resources differ.
+        insert_tables = access.insert_tables or frozenset()
+        for tables, kind in (
+            (access.read_tables - access.write_tables, "read"),
+            (access.write_tables - access.read_tables, "write"),
+            (delete_tables, "write"),
+            ((access.write_tables & access.read_tables) - delete_tables, "read"),
+        ):
+            for table in tables:
+                _report_or_buffer(
+                    reporter,
+                    _sql_sequence_resource_id(table, db_scope=db_scope),
+                    "write" if table in insert_tables else kind,
+                    track_row_lock=track_locks,
+                )
+
+    return reported
+
+
 def _report_sql_access(
     operation: Any,
     parameters: Any = None,
@@ -359,9 +570,10 @@ def _report_sql_access(
     ``_intercept_execute_async``.
     """
     reporter = get_io_reporter()
-    reported = False
+    if reporter is None:
+        return False
 
-    if reporter is not None and not isinstance(operation, str):
+    if not isinstance(operation, str):
         store = tx_store()
         connection = _connection_for_db_object(db_obj)
         owner = getattr(store, "_tx_connection", None)
@@ -378,240 +590,74 @@ def _report_sql_access(
         )
         return True
 
-    if reporter is not None and isinstance(operation, str):
-        access = parse_sql_access(operation)
-        dpor_ctx = _get_dpor_context()
-        store = tx_store()
-        connection = _connection_for_db_object(db_obj)
-        owner = getattr(store, "_tx_connection", None)
-        if getattr(store, "_in_transaction", False) and owner is not None and connection is not owner:
-            if access.tx_op in (TxOp.COMMIT, TxOp.ROLLBACK) and not (access.read_tables or access.write_tables):
-                # Ending an unrelated connection must not finalize the active
-                # connection's modeled transaction.
-                return True
-            if access.tx_op is not None or access.read_tables or access.write_tables:
-                raise RuntimeError(
-                    "frontrun does not support overlapping SQL transactions on multiple connections in one worker; "
-                    "use one connection per worker or end the active transaction first"
-                )
-
-        # PostgreSQL lock_timeout is scoped to this connection (or its current
-        # transaction with SET LOCAL). frontrun injects it to bound physical
-        # row-lock waits; treating it as an opaque shared database write creates
-        # false dependencies against every real statement. The regex is
-        # prefix-anchored, so require a single-statement AST as well: parser-
-        # opaque compound SQL such as ``SET ...; CALL ...`` must retain its
-        # conservative database-wide write just like parsed trailing DML.
+    access = parse_sql_access(operation)
+    dpor_ctx = _get_dpor_context()
+    store = tx_store()
+    connection = _connection_for_db_object(db_obj)
+    owner = getattr(store, "_tx_connection", None)
+    is_lock_timeout_set = (
+        _RE_SESSION_LOCAL_LOCK_TIMEOUT.match(operation) is not None
+        and access.ast is not None
+        and access.tx_op is None
+        and not access.read_tables
+        and not access.write_tables
+    )
+    if getattr(store, "_in_transaction", False) and owner is not None and connection is not owner:
         if (
-            _RE_SESSION_LOCAL_LOCK_TIMEOUT.match(operation)
-            and access.ast is not None
-            and access.tx_op is None
-            and not access.read_tables
-            and not access.write_tables
+            access.tx_op in (TxOp.COMMIT, TxOp.ROLLBACK)
+            and not (access.read_tables or access.write_tables)
+            and not access.opaque
+            and access.statements is None
         ):
+            # Ending an unrelated connection must not finalize the active
+            # connection's modeled transaction.
             return True
-
-        if access.tx_op is None:
-            has_parsed_access = bool(access.read_tables or access.write_tables)
-            _report_or_buffer(
-                reporter,
-                _sql_database_resource_id(db_scope=_get_connection_db_scope(db_obj)),
-                "read" if has_parsed_access else "write",
-                track_row_lock=False,
+        if not is_lock_timeout_set:
+            raise RuntimeError(
+                "frontrun does not support overlapping SQL transactions on multiple connections in one worker; "
+                "use one connection per worker or end the active transaction first"
             )
-            reported = True
-            if not has_parsed_access:
-                return True
 
-        # 1. Handle Transaction Control Operations
-        if access.tx_op is not None:
-            reported = True  # Suppress endpoint I/O for TX control too
-            if defer_tx_lock_release:
-                if access.tx_op in (TxOp.COMMIT, TxOp.ROLLBACK):
-                    _prepare_tx_end(reporter, access.tx_op)
-            else:
-                _handle_tx_op(reporter, access.tx_op)
-            if deferred_tx_end is not None and defer_tx_lock_release:
-                deferred_tx_end.append(access.tx_op)
-
-        # 2. Handle Data Access Operations
-        if access.read_tables or access.write_tables:
-            reported = True
-            all_tables = access.read_tables | access.write_tables
-            db_scope = _get_connection_db_scope(db_obj)
-
-            # Row-level predicate extraction (WHERE equality, IN-lists, and INSERT VALUES)
-            # Reuses the pre-parsed AST from parse_sql_access when available (avoids
-            # a second sqlglot.parse_one call — Refactor 3).
-            pred_rows: list[list[Any]] = [[]]  # default: one report, no predicates (table-level)
-            has_row_level = False
-            if len(all_tables) == 1 and not is_executemany:
-                if parameters is not None:
-                    resolved = resolve_parameters(operation, parameters, paramstyle)
-                    rows = extract_row_level_access(resolved)
-                else:
-                    rows = extract_row_level_access(operation, ast=access.ast)
-                if rows is not None:
-                    pred_rows = rows
-                    has_row_level = True
-
-            lock_update = access.lock_intent in (LockIntent.UPDATE, LockIntent.UPDATE_SKIP_LOCKED)
-
-            # Track which tables already reported their bridge resource in this op.
-            reported_bridges: set[str] = set()
-
-            def report_or_buffer(
-                table: str, kind: str, rows: list[list[Any]], *, bridge_as_read: bool | None = None
-            ) -> None:
-                temporal = access.temporal_clauses.get(table) if access.temporal_clauses else None
-                has_row_level_predicates = bool(rows and rows[0])
-
-                # Whether this access participates in the primary-colset bridge
-                # as a READ.  Normally this tracks ``kind == "read"`` (pure
-                # INSERT writes stay fully row-granular and emit no bridge).
-                # SELECT ... FOR UPDATE may elevate the row-level kind to
-                # "write" for non-DPOR conflict creation, but the underlying
-                # access is a read: it must still emit the primary READ bridge
-                # so it conflicts with non-primary-colset accesses to the same
-                # physical row, exactly like a plain UPDATE's read phase.
-                if bridge_as_read is None:
-                    bridge_as_read = kind == "read"
-
-                # Conservative Column-Set Partitioning (Defect #1):
-                # When using row-level predicates, we must ensure that accesses using
-                # DIFFERENT sets of columns (e.g. SELECT by username vs UPDATE by id)
-                # properly conflict. We do this by reporting a "bridge" resource (sql:<table>)
-                # for every row-level access.
-                #
-                # To preserve row-level benefits for the most common column set (usually the PK),
-                # we designate the first column set seen for each table as "primary".
-                # - Primary colset accesses report a READ on the bridge resource.
-                # - Non-primary colset accesses report a WRITE on the bridge resource.
-                # - Table-level accesses report their actual kind (READ/WRITE) on the bridge.
-                #
-                # Result:
-                # - Primary vs Primary: both READ bridge -> NO conflict on bridge. Row-level works!
-                # - Primary vs Non-primary: READ vs WRITE bridge -> CONFLICT. Correct.
-                # - Non-primary vs Non-primary: WRITE vs WRITE bridge -> CONFLICT (table-level).
-                if dpor_ctx is not None and table not in reported_bridges and has_row_level_predicates:
-                    colset = tuple(sorted(p.column for p in rows[0]))
-                    primary = _get_primary_colset(table, colset, db_scope=db_scope)
-
-                    if colset == primary:
-                        # Primary row-level reads use a shared READ bridge so
-                        # they still conflict conservatively with non-primary
-                        # accesses, while primary row-level writes stay fully
-                        # row-granular.
-                        if bridge_as_read:
-                            _report_or_buffer(
-                                reporter,
-                                _sql_resource_id(table, [], db_scope=db_scope),
-                                "read",
-                                force_immediate=lock_update,
-                                track_row_lock=False,
-                            )
-                            reported_bridges.add(table)
-                    else:
-                        # Non-primary colset conflicts conservatively at table scope.
-                        _report_or_buffer(
-                            reporter,
-                            _sql_resource_id(table, [], db_scope=db_scope),
-                            "write",
-                            force_immediate=lock_update,
-                            track_row_lock=False,
-                        )
-                        reported_bridges.add(table)
-
-                for row_preds in rows:
-                    # Check if any predicate value matches a captured INSERT ID
-                    alias = None
-                    for pred in row_preds:
-                        if isinstance(pred, EqualityPredicate):
-                            alias = resolve_alias(table, pred.value, db_scope=db_scope)
-                            if alias is not None:
-                                break
-                    res_id = (
-                        alias if alias is not None else _sql_resource_id(table, row_preds, temporal, db_scope=db_scope)
-                    )
-                    _report_or_buffer(
-                        reporter,
-                        res_id,
-                        kind,
-                        force_immediate=lock_update,
-                    )
-
-            # Report explicit reads
-            for table in access.read_tables:
-                # SELECT FOR UPDATE reads row data and acquires an exclusive row
-                # lock. Under DPOR, the row lock itself models lock ordering; the
-                # row read is weak so it still conflicts with plain writers without
-                # duplicating the dependency between two lock-protected writers.
-                # SHARE locks are treated as reads (they don't block other shares).
-                if lock_update and dpor_ctx is not None:
-                    kind = "weak_read"
-                elif lock_update:
-                    kind = "write"
-                else:
-                    kind = "read"
-                # FOR UPDATE remains a read for bridge purposes — emit the primary
-                # READ bridge so it conflicts with non-primary-colset accesses to
-                # the same physical row.
-                report_or_buffer(table, kind, pred_rows, bridge_as_read=True)
-
-            # Report implicit reads from Foreign Key dependencies
-            schema = get_schema()
-            for table in access.write_tables:
-                fks = schema.get_fks(table)
-                for fk in fks:
-                    # Determine predicates for the referenced table
-                    ref_pred_rows: list[list[Any]] = [[]]  # default table-level
-
-                    # If we have row-level predicates for the write table
-                    if has_row_level:
-                        mapped_rows = []
-                        for row in pred_rows:
-                            # Check if row has the FK column
-                            fk_val = None
-                            for pred in row:
-                                if isinstance(pred, EqualityPredicate) and pred.column == fk.column:
-                                    fk_val = pred.value
-                                    break
-
-                            if fk_val is not None:
-                                mapped_rows.append([EqualityPredicate(fk.ref_column, fk_val)])
-                            else:
-                                # If any row is missing the FK value, we must fall back to table-level
-                                mapped_rows = [[]]
-                                break
-                        ref_pred_rows = mapped_rows
-
-                    report_or_buffer(fk.ref_table, "read", ref_pred_rows)
-
-            # Report writes
-            for table in access.write_tables:
-                report_or_buffer(table, "write", pred_rows)
-
-            # Membership reads (SELECT/UPDATE) conflict with INSERT/DELETE
-            # writes even when row resources differ. Explicit INSERT targets
-            # are necessary: INSERT...SELECT, CTEs, and MERGE can also read
-            # their target. Keep write-only statements conservative (e.g. DDL).
-            # Preserve the established category order for ordinary statements.
-            insert_tables = access.insert_tables or set()
-            delete_tables = access.delete_tables or set()
-            for tables, kind in (
-                (access.read_tables - access.write_tables, "read"),
-                (access.write_tables - access.read_tables, "write"),
-                (delete_tables, "write"),
-                ((access.write_tables & access.read_tables) - delete_tables, "read"),
+    # Compound SQL containing transaction control statements: execute
+    # sub-statements in source order so e.g. ``UPDATE ...; ROLLBACK`` discards
+    # the buffered write and ``UPDATE ...; COMMIT`` flushes it. Compound batches
+    # without transaction control stay merged so membership-access and opaque
+    # database reporting emit a single consolidated set of resources.
+    if access.statements and any(stmt.tx_op is not None for stmt in access.statements):
+        reported = False
+        last_idx = len(access.statements) - 1
+        for idx, stmt in enumerate(access.statements):
+            stmt_defer = defer_tx_lock_release and idx == last_idx and stmt.tx_op in (TxOp.COMMIT, TxOp.ROLLBACK)
+            if _report_single_sql_access(
+                stmt,
+                operation,
+                None,
+                reporter=reporter,
+                dpor_ctx=dpor_ctx,
+                db_obj=db_obj,
+                is_executemany=is_executemany,
+                paramstyle=paramstyle,
+                defer_tx_lock_release=stmt_defer,
+                deferred_tx_end=deferred_tx_end if stmt_defer else None,
+                allow_row_level=parameters is None,
+                is_compound=True,
             ):
-                for table in tables:
-                    _report_or_buffer(
-                        reporter,
-                        _sql_sequence_resource_id(table, db_scope=db_scope),
-                        "write" if table in insert_tables else kind,
-                    )
+                reported = True
+        return reported
 
-    return reported
+    return _report_single_sql_access(
+        access,
+        operation,
+        parameters,
+        reporter=reporter,
+        dpor_ctx=dpor_ctx,
+        db_obj=db_obj,
+        is_executemany=is_executemany,
+        paramstyle=paramstyle,
+        defer_tx_lock_release=defer_tx_lock_release,
+        deferred_tx_end=deferred_tx_end,
+        is_compound=bool(access.statements),
+    )
 
 
 def _run_connection_tx_method(method: Callable[[], Any], operation: str, connection: Any = None) -> Any:
@@ -781,6 +827,7 @@ def _intercept_execute(
     *,
     is_executemany: bool = False,
     paramstyle: str = "format",
+    extra_kwargs: dict[str, Any] | None = None,
 ) -> Any:
     with external_operation_scope():
         return _intercept_execute_scoped(
@@ -790,6 +837,7 @@ def _intercept_execute(
             parameters,
             is_executemany=is_executemany,
             paramstyle=paramstyle,
+            extra_kwargs=extra_kwargs,
         )
 
 
@@ -801,6 +849,7 @@ def _intercept_execute_scoped(
     *,
     is_executemany: bool = False,
     paramstyle: str = "format",
+    extra_kwargs: dict[str, Any] | None = None,
 ) -> Any:
     """Intercept a single execute/executemany call.
 
@@ -856,8 +905,11 @@ def _intercept_execute_scoped(
 
     def execute() -> Any:
         try:
+            call_kwargs = extra_kwargs or {}
             if parameters is not None:
-                result = original_method(self, operation, parameters)
+                result = original_method(self, operation, parameters, **call_kwargs)
+            elif call_kwargs:
+                result = original_method(self, operation, **call_kwargs)
             else:
                 result = original_method(self, operation)
             if deferred_tx_op is not None:
@@ -918,6 +970,30 @@ def _intercept_execute_scoped(
 # DB-API drivers spell the bind-parameter keyword differently:
 # psycopg2 → ``vars``, pymysql → ``args``, sqlite3 / generic → ``parameters``.
 _PARAM_KWARG_NAMES = ("parameters", "vars", "args", "params")
+_OP_KWARG_NAMES = ("operation", "query", "sql")
+_MISSING = object()
+
+
+def _extract_op_and_params(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
+    """Extract ``(operation, parameters, extra_kwargs)`` from positional + keyword args."""
+    extra = dict(kwargs)
+    operation: Any = _MISSING
+    parameters: Any = None
+    if len(args) >= 1:
+        operation = args[0]
+    if len(args) >= 2:
+        parameters = args[1]
+    if operation is _MISSING:
+        for name in _OP_KWARG_NAMES:
+            if name in extra:
+                operation = extra.pop(name)
+                break
+    if parameters is None:
+        for name in _PARAM_KWARG_NAMES:
+            if name in extra:
+                parameters = extra.pop(name)
+                break
+    return operation, parameters, extra
 
 
 def _recover_param_kwarg(parameters: Any, kwargs: dict[str, Any]) -> Any:
@@ -936,38 +1012,55 @@ def _recover_param_kwarg(parameters: Any, kwargs: dict[str, Any]) -> Any:
 
 
 def _make_traced_cursor_class(base_cursor_cls: type, paramstyle: str = "format") -> type:
-    """Return a subclass of *base_cursor_cls* that intercepts execute calls.
-
-    The original methods are looked up from ``_ORIGINAL_METHODS`` at call time
-    rather than captured at class creation.  This allows tests to swap out the
-    stored original (e.g. to install a spy) and have the traced cursor pick up
-    the new value transparently.
-
-    *paramstyle* is the PEP 249 paramstyle for the driver (e.g. ``"qmark"``
-    for sqlite3, ``"pyformat"`` for psycopg2, ``"format"`` for pymysql).
-    It is stored as a class attribute so that ``_intercept_execute`` can
-    resolve parameters before extracting row-level predicates.
-    """
+    """Return a subclass of *base_cursor_cls* that intercepts execute calls."""
 
     _execute_key = (base_cursor_cls, "execute")
     _executemany_key = (base_cursor_cls, "executemany")
+    _executescript_key = (base_cursor_cls, "executescript")
     _paramstyle = paramstyle
 
     class TracedCursor(base_cursor_cls):  # type: ignore[valid-type]
         _cursor_paramstyle: str = _paramstyle
 
-        def execute(self, operation: Any, parameters: Any = None, /, **kwargs: Any) -> Any:  # type: ignore[override]
+        def execute(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
             original = _ORIGINAL_METHODS.get(_execute_key, base_cursor_cls.execute)
-            parameters = _recover_param_kwarg(parameters, kwargs)
+            operation, parameters, extra = _extract_op_and_params(args, kwargs)
+            if operation is _MISSING:
+                return original(self, *args, **kwargs)
             return _intercept_execute(
-                original, self, operation, parameters, is_executemany=False, paramstyle=self._cursor_paramstyle
+                original,
+                self,
+                operation,
+                parameters,
+                is_executemany=False,
+                paramstyle=self._cursor_paramstyle,
+                extra_kwargs=extra or None,
             )
 
-        def executemany(self, operation: Any, parameters: Any = None, /, **kwargs: Any) -> Any:  # type: ignore[override]
+        def executemany(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
             original = _ORIGINAL_METHODS.get(_executemany_key, base_cursor_cls.executemany)
-            parameters = _recover_param_kwarg(parameters, kwargs)
+            operation, parameters, extra = _extract_op_and_params(args, kwargs)
+            if operation is _MISSING:
+                return original(self, *args, **kwargs)
             return _intercept_execute(
-                original, self, operation, parameters, is_executemany=True, paramstyle=self._cursor_paramstyle
+                original,
+                self,
+                operation,
+                parameters,
+                is_executemany=True,
+                paramstyle=self._cursor_paramstyle,
+                extra_kwargs=extra or None,
+            )
+
+        def executescript(self, sql_script: Any, /) -> Any:  # type: ignore[override]
+            original = _ORIGINAL_METHODS.get(_executescript_key, base_cursor_cls.executescript)
+            return _intercept_execute(
+                original,
+                self,
+                sql_script,
+                None,
+                is_executemany=False,
+                paramstyle=self._cursor_paramstyle,
             )
 
     TracedCursor.__name__ = f"Traced{base_cursor_cls.__name__}"
@@ -975,10 +1068,7 @@ def _make_traced_cursor_class(base_cursor_cls: type, paramstyle: str = "format")
     return TracedCursor
 
 
-# Shared cache of traced cursor subclasses, keyed by (base factory, paramstyle).
-# Used both by the patched connect() (connection-level cursor_factory) and by
-# the wrapped conn.cursor() (per-cursor cursor_factory) so an explicit factory
-# is wrapped exactly once and the user's row format is preserved (finding 5).
+_TRACED_CLASS_LOCK = _rt.lock()
 _TRACED_CURSOR_CLASSES: dict[tuple[type, str], type] = {}
 
 
@@ -991,12 +1081,13 @@ def _get_traced_cursor_class(base_cursor_cls: type, paramstyle: str) -> type:
     if getattr(base_cursor_cls, "_frontrun_traced_cursor", False):
         return base_cursor_cls
     key = (base_cursor_cls, paramstyle)
-    cached = _TRACED_CURSOR_CLASSES.get(key)
-    if cached is None:
-        cached = _make_traced_cursor_class(base_cursor_cls, paramstyle=paramstyle)
-        cached._frontrun_traced_cursor = True  # type: ignore[attr-defined]
-        _TRACED_CURSOR_CLASSES[key] = cached
-    return cached
+    with _TRACED_CLASS_LOCK:
+        cached = _TRACED_CURSOR_CLASSES.get(key)
+        if cached is None:
+            cached = _make_traced_cursor_class(base_cursor_cls, paramstyle=paramstyle)
+            cached._frontrun_traced_cursor = True  # type: ignore[attr-defined]
+            _TRACED_CURSOR_CLASSES[key] = cached
+        return cached
 
 
 _TRACED_CONNECTION_CLASSES: dict[tuple[type, str], type] = {}
@@ -1007,34 +1098,35 @@ def _get_traced_connection_class(base_connection_cls: type, paramstyle: str) -> 
     if getattr(base_connection_cls, "_frontrun_traced_connection", False):
         return base_connection_cls
     key = (base_connection_cls, paramstyle)
-    cached = _TRACED_CONNECTION_CLASSES.get(key)
-    if cached is not None:
-        return cached
+    with _TRACED_CLASS_LOCK:
+        cached = _TRACED_CONNECTION_CLASSES.get(key)
+        if cached is not None:
+            return cached
 
-    class TracedConnection(base_connection_cls):  # type: ignore[valid-type]
-        def cursor(self, *args: Any, **kwargs: Any) -> Any:
-            factory = kwargs.get("cursor_factory")
-            if factory is not None:
-                kwargs["cursor_factory"] = _get_traced_cursor_class(factory, paramstyle)
-            return super().cursor(*args, **kwargs)
+        class TracedConnection(base_connection_cls):  # type: ignore[valid-type]
+            def cursor(self, *args: Any, **kwargs: Any) -> Any:
+                factory = kwargs.get("cursor_factory")
+                if factory is not None:
+                    kwargs["cursor_factory"] = _get_traced_cursor_class(factory, paramstyle)
+                return super().cursor(*args, **kwargs)
 
-        def commit(self) -> None:
-            _run_connection_tx_method(super().commit, "COMMIT", self)
+            def commit(self) -> None:
+                _run_connection_tx_method(super().commit, "COMMIT", self)
 
-        def rollback(self) -> None:
-            _run_connection_tx_method(super().rollback, "ROLLBACK", self)
+            def rollback(self) -> None:
+                _run_connection_tx_method(super().rollback, "ROLLBACK", self)
 
-        def close(self) -> None:
-            _run_connection_close(super().close, self)
+            def close(self) -> None:
+                _run_connection_close(super().close, self)
 
-    TracedConnection.__name__ = f"Traced{base_connection_cls.__name__}"
-    TracedConnection.__qualname__ = f"Traced{base_connection_cls.__qualname__}"
-    TracedConnection._frontrun_traced_connection = True  # type: ignore[attr-defined]
-    TracedConnection.commit._frontrun_tx_wrapped = True  # type: ignore[attr-defined]
-    TracedConnection.rollback._frontrun_tx_wrapped = True  # type: ignore[attr-defined]
-    TracedConnection.close._frontrun_tx_wrapped = True  # type: ignore[attr-defined]
-    _TRACED_CONNECTION_CLASSES[key] = TracedConnection
-    return TracedConnection
+        TracedConnection.__name__ = f"Traced{base_connection_cls.__name__}"
+        TracedConnection.__qualname__ = f"Traced{base_connection_cls.__qualname__}"
+        TracedConnection._frontrun_traced_connection = True  # type: ignore[attr-defined]
+        TracedConnection.commit._frontrun_tx_wrapped = True  # type: ignore[attr-defined]
+        TracedConnection.rollback._frontrun_tx_wrapped = True  # type: ignore[attr-defined]
+        TracedConnection.close._frontrun_tx_wrapped = True  # type: ignore[attr-defined]
+        _TRACED_CONNECTION_CLASSES[key] = TracedConnection
+        return TracedConnection
 
 
 def _wrap_connection_cursor(conn: Any, paramstyle: str) -> None:
@@ -1076,7 +1168,9 @@ def _make_traced_sqlite3_connection_class(base_cls: type = sqlite3.Connection) -
     _traced_cursor_cls = _make_traced_cursor_class(sqlite3.Cursor, paramstyle="qmark")
 
     class TracedConnection(base_cls):  # type: ignore[valid-type]
-        def cursor(self, factory: type = _traced_cursor_cls) -> sqlite3.Cursor:  # type: ignore[override]
+        def cursor(self, factory: Any = _traced_cursor_cls) -> sqlite3.Cursor:  # type: ignore[override]
+            if factory is not _traced_cursor_cls and isinstance(factory, type):
+                factory = _get_traced_cursor_class(factory, "qmark")
             return super().cursor(factory)
 
         def execute(self, sql: Any, parameters: Any = (), /) -> sqlite3.Cursor:  # type: ignore[override]
@@ -1087,6 +1181,11 @@ def _make_traced_sqlite3_connection_class(base_cls: type = sqlite3.Connection) -
         def executemany(self, sql: Any, parameters: Any = (), /) -> sqlite3.Cursor:  # type: ignore[override]
             cur = self.cursor()
             cur.executemany(sql, parameters)
+            return cur
+
+        def executescript(self, sql_script: Any, /) -> sqlite3.Cursor:  # type: ignore[override]
+            cur = self.cursor()
+            cur.executescript(sql_script)
             return cur
 
         def commit(self) -> None:  # type: ignore[override]
@@ -1127,12 +1226,13 @@ def _get_traced_sqlite3_connection_class(base_cls: type) -> type:
     """
     if getattr(base_cls, "_frontrun_traced_sqlite3_conn", False):
         return base_cls
-    cached = _TRACED_SQLITE3_CONN_CLASSES.get(base_cls)
-    if cached is None:
-        cached = _make_traced_sqlite3_connection_class(base_cls)
-        cached._frontrun_traced_sqlite3_conn = True  # type: ignore[attr-defined]
-        _TRACED_SQLITE3_CONN_CLASSES[base_cls] = cached
-    return cached
+    with _TRACED_CLASS_LOCK:
+        cached = _TRACED_SQLITE3_CONN_CLASSES.get(base_cls)
+        if cached is None:
+            cached = _make_traced_sqlite3_connection_class(base_cls)
+            cached._frontrun_traced_sqlite3_conn = True  # type: ignore[attr-defined]
+            _TRACED_SQLITE3_CONN_CLASSES[base_cls] = cached
+        return cached
 
 
 # ---------------------------------------------------------------------------
@@ -1140,6 +1240,7 @@ def _get_traced_sqlite3_connection_class(base_cls: type) -> type:
 # ---------------------------------------------------------------------------
 
 _sql_patched = False
+_sql_patch_lock = _rt.lock()
 
 # Stores (module, attribute_name, original_value) for each patched site
 _PATCHES: list[tuple[Any, str, Any]] = []
@@ -1192,6 +1293,7 @@ def _patch_sqlite3() -> None:
     # Expose for tests via _ORIGINAL_METHODS — key by (cursor_class, method_name)
     _ORIGINAL_METHODS[(sqlite3.Cursor, "execute")] = sqlite3.Cursor.execute
     _ORIGINAL_METHODS[(sqlite3.Cursor, "executemany")] = sqlite3.Cursor.executemany
+    _ORIGINAL_METHODS[(sqlite3.Cursor, "executescript")] = sqlite3.Cursor.executescript
 
 
 # ---------------------------------------------------------------------------
@@ -1258,137 +1360,153 @@ def _patch_python_connection_methods(cls: type) -> None:
 
 
 def patch_sql() -> None:
-    """Monkey-patch DBAPI cursor.execute() for known drivers."""
+    """Monkey-patch DBAPI cursor.execute() for known drivers (idempotent, thread-safe)."""
     global _sql_patched  # noqa: PLW0603
-    if _sql_patched:
-        return
+    with _sql_patch_lock:
+        if _sql_patched:
+            return
 
-    _warm_sql_parsers()
-
-    # sqlite3 requires factory-injection approach
-    _patch_sqlite3()
-
-    # Pure-Python drivers can be patched directly
-    for target in PYTHON_CURSOR_TARGETS:
         try:
-            mod = importlib.import_module(target.module_path)
-            cls = getattr(mod, target.class_name)
-            driver_mod = importlib.import_module(target.paramstyle_module)
-            paramstyle = getattr(driver_mod, "paramstyle", "format")
-            _patch_class_methods(cls, paramstyle)
-        except (ImportError, AttributeError):
-            pass  # driver not installed — skip silently
+            _warm_sql_parsers()
 
-    for target in PYTHON_CONNECTION_TARGETS:
-        try:
-            module = importlib.import_module(target.module_path)
-            _patch_python_connection_methods(getattr(module, target.class_name))
-        except (ImportError, AttributeError):
-            pass
+            # sqlite3 requires factory-injection approach
+            _patch_sqlite3()
 
-    def _make_patched_connect(
-        orig: Any,
-        default_cursor_cls: type,
-        paramstyle: str,
-        driver: str,
-        default_connection_cls: type | None = None,
-    ) -> Any:
-        def patched_connect(*args: Any, **kwargs: Any) -> Any:
-            # Wrap whatever cursor_factory the caller already set (e.g. Django's Cursor),
-            # rather than using setdefault, which is a no-op when the caller set it first.
-            user_factory = kwargs.get("cursor_factory", default_cursor_cls)
-            kwargs["cursor_factory"] = _get_traced_cursor_class(user_factory, paramstyle)
-            if driver == "psycopg2" and default_connection_cls is not None:
-                user_connection_factory = kwargs.get("connection_factory", default_connection_cls)
-                kwargs["connection_factory"] = _get_traced_connection_class(user_connection_factory, paramstyle)
-            from frontrun._cooperative import suppress_sync_reporting as _ssr
-            from frontrun._cooperative import unsuppress_sync_reporting as _usr
-
-            # Suppress LD_PRELOAD events BEFORE the actual connect call.
-            # The background pipe reader may process events from connect()
-            # before we return; suppressing the tid first ensures those
-            # events are dropped in the listener() callback.  After the
-            # connection is established we register the *endpoint* for
-            # permanent suppression and remove the thread-level suppression.
-            suppress_tid_permanently()
-            _ssr()
-            try:
+            # Pure-Python drivers can be patched directly
+            for target in PYTHON_CURSOR_TARGETS:
                 try:
-                    conn = orig(*args, **kwargs)
-                    # Establish endpoint identity before releasing the
-                    # connect-time TID suppression so delayed DB events remain
-                    # filtered without hiding unrelated future sockets.
-                    suppress_sql_endpoint(conn)
-                finally:
-                    unsuppress_tid_permanently()
-            finally:
-                _usr()
-            _wrap_connection_tx_methods(conn)
-            _wrap_connection_cursor(conn, paramstyle)
-            identity = _normalize_db_identity("connection", conn)
-            if identity is None and args and isinstance(args[0], str):
-                identity = f"{driver}-dsn:{args[0]}"
-            if identity is None:
-                relevant = {
-                    "host": kwargs.get("host"),
-                    "port": kwargs.get("port"),
-                    "dbname": kwargs.get("dbname") or kwargs.get("database") or kwargs.get("db"),
-                }
-                identity = _normalize_db_identity("mapping", driver, relevant)
-            if identity is not None:
-                _register_connection_db_scope(conn, identity)
-            # Inject SET lock_timeout if configured (defect #6 workaround).
-            # Use the *original* cursor class to avoid triggering DPOR
-            # scheduling points during connection setup.
-            if _lock_timeout_ms is not None and driver in ("psycopg2", "psycopg"):
-                _ssr()
+                    mod = importlib.import_module(target.module_path)
+                    cls = getattr(mod, target.class_name)
+                    driver_mod = importlib.import_module(target.paramstyle_module)
+                    paramstyle = getattr(driver_mod, "paramstyle", "format")
+                    _patch_class_methods(cls, paramstyle)
+                except (ImportError, AttributeError):
+                    pass  # driver not installed — skip silently
+
+            for target in PYTHON_CONNECTION_TARGETS:
                 try:
-                    _was_autocommit = conn.autocommit
-                    conn.autocommit = True
-                    _lt_cur = default_cursor_cls(conn)
+                    module = importlib.import_module(target.module_path)
+                    _patch_python_connection_methods(getattr(module, target.class_name))
+                except (ImportError, AttributeError):
+                    pass
+
+            def _make_patched_connect(
+                orig: Any,
+                default_cursor_cls: type,
+                paramstyle: str,
+                driver: str,
+                default_connection_cls: type | None = None,
+            ) -> Any:
+                def patched_connect(*args: Any, **kwargs: Any) -> Any:
+                    # Handle explicit None (e.g. psycopg2.connect(cursor_factory=None))
+                    user_factory = kwargs.get("cursor_factory") or default_cursor_cls
+                    kwargs["cursor_factory"] = _get_traced_cursor_class(user_factory, paramstyle)
+                    if driver == "psycopg2" and default_connection_cls is not None:
+                        user_connection_factory = kwargs.get("connection_factory") or default_connection_cls
+                        kwargs["connection_factory"] = _get_traced_connection_class(user_connection_factory, paramstyle)
+                    from frontrun._cooperative import suppress_sync_reporting as _ssr
+                    from frontrun._cooperative import unsuppress_sync_reporting as _usr
+
+                    suppress_tid_permanently()
+                    _ssr()
                     try:
-                        _lock_timeout_sql = f"SET lock_timeout = '{int(_lock_timeout_ms)}ms'"
-                        suppress_sql_write("BEGIN")
-                        suppress_sql_write(_lock_timeout_sql)
-                        _lt_cur.execute(_lock_timeout_sql)
+                        try:
+                            conn = orig(*args, **kwargs)
+                            suppress_sql_endpoint(conn)
+                        finally:
+                            unsuppress_tid_permanently()
                     finally:
-                        _lt_cur.close()
-                    conn.autocommit = _was_autocommit
-                finally:
-                    _usr()
-            return conn
+                        _usr()
+                    _wrap_connection_tx_methods(conn)
+                    _wrap_connection_cursor(conn, paramstyle)
+                    identity = _normalize_db_identity("connection", conn)
+                    if identity is None and args and isinstance(args[0], str):
+                        identity = _parse_dsn_identity(args[0], default_driver=driver)
+                    if identity is None:
+                        relevant = {
+                            "host": kwargs.get("host"),
+                            "port": kwargs.get("port"),
+                            "dbname": kwargs.get("dbname") or kwargs.get("database") or kwargs.get("db"),
+                        }
+                        identity = _normalize_db_identity("mapping", driver, relevant)
+                    if identity is not None:
+                        _register_connection_db_scope(conn, identity)
+                    if _lock_timeout_ms is not None and driver in ("psycopg2", "psycopg"):
+                        _ssr()
+                        try:
+                            _was_autocommit = conn.autocommit
+                            conn.autocommit = True
+                            _lt_cur = default_cursor_cls(conn)
+                            try:
+                                _lock_timeout_sql = f"SET lock_timeout = '{int(_lock_timeout_ms)}ms'"
+                                suppress_sql_write("BEGIN")
+                                suppress_sql_write(_lock_timeout_sql)
+                                _lt_cur.execute(_lock_timeout_sql)
+                            finally:
+                                _lt_cur.close()
+                            conn.autocommit = _was_autocommit
+                        finally:
+                            _usr()
+                    return conn
 
-        return patched_connect
+                return patched_connect
 
-    # psycopg2: patch via cursor_factory injection into connect()
-    for target in CONNECT_FACTORY_TARGETS:
-        try:
-            driver_mod = importlib.import_module(target.module_name)
-            cursor_mod = importlib.import_module(target.cursor_module_name)
-            orig_cursor_cls = getattr(cursor_mod, target.cursor_attr_name)
-            orig_connection_cls = getattr(cursor_mod, "connection", None)
-            orig_connect = driver_mod.connect
-            # B010 suppressed: driver_mod is resolved at runtime, so a direct
-            # attribute assignment is unverifiable to the type checker
-            # (reportAttributeAccessIssue on ModuleType).
-            setattr(  # noqa: B010
-                driver_mod,
-                "connect",
-                _make_patched_connect(
-                    orig_connect,
-                    orig_cursor_cls,
-                    paramstyle=target.paramstyle,
-                    driver=target.driver,
-                    default_connection_cls=orig_connection_cls if isinstance(orig_connection_cls, type) else None,
-                ),
-            )
-            _PATCHES.append((driver_mod, "connect", orig_connect))
-            _ORIGINAL_METHODS[(orig_cursor_cls, "execute")] = orig_cursor_cls.execute
-            _ORIGINAL_METHODS[(orig_cursor_cls, "executemany")] = orig_cursor_cls.executemany
-        except (ImportError, AttributeError):
-            pass
+            # psycopg2 / psycopg: patch via cursor_factory injection into connect()
+            for target in CONNECT_FACTORY_TARGETS:
+                try:
+                    driver_mod = importlib.import_module(target.module_name)
+                    cursor_mod = importlib.import_module(target.cursor_module_name)
+                    orig_cursor_cls = getattr(cursor_mod, target.cursor_attr_name)
+                    orig_connection_cls = getattr(cursor_mod, "connection", None)
+                    orig_connect = driver_mod.connect
+                    setattr(  # noqa: B010
+                        driver_mod,
+                        "connect",
+                        _make_patched_connect(
+                            orig_connect,
+                            orig_cursor_cls,
+                            paramstyle=target.paramstyle,
+                            driver=target.driver,
+                            default_connection_cls=orig_connection_cls
+                            if isinstance(orig_connection_cls, type)
+                            else None,
+                        ),
+                    )
+                    _PATCHES.append((driver_mod, "connect", orig_connect))
+                    _ORIGINAL_METHODS[(orig_cursor_cls, "execute")] = orig_cursor_cls.execute
+                    _ORIGINAL_METHODS[(orig_cursor_cls, "executemany")] = orig_cursor_cls.executemany
+                    # Also patch psycopg.Connection.connect classmethod when present
+                    if target.driver == "psycopg":
+                        conn_cls = getattr(driver_mod, "Connection", None)
+                        if conn_cls is not None and hasattr(conn_cls, "connect"):
+                            orig_cls_connect = conn_cls.__dict__.get("connect")
+                            if orig_cls_connect is not None:
+                                orig_bound = conn_cls.connect
+                                wrapped_cls_connect = _make_patched_connect(
+                                    orig_bound,
+                                    orig_cursor_cls,
+                                    paramstyle=target.paramstyle,
+                                    driver=target.driver,
+                                )
 
-    _sql_patched = True
+                                def _cls_connect(_cls: Any, *a: Any, _fn: Any = wrapped_cls_connect, **kw: Any) -> Any:
+                                    return _fn(*a, **kw)
+
+                                conn_cls.connect = classmethod(_cls_connect)
+                                _PATCHES.append((conn_cls, "connect", orig_cls_connect))
+                except (ImportError, AttributeError):
+                    pass
+        except BaseException:
+            restore_patches(_PATCHES)
+            _PATCHES.clear()
+            _ORIGINAL_METHODS.clear()
+            with _TRACED_CLASS_LOCK:
+                _TRACED_CURSOR_CLASSES.clear()
+                _TRACED_CONNECTION_CLASSES.clear()
+                _TRACED_SQLITE3_CONN_CLASSES.clear()
+            raise
+
+        _sql_patched = True
 
 
 def clear_sql_metadata() -> None:
@@ -1402,13 +1520,16 @@ def clear_sql_metadata() -> None:
 
 
 def unpatch_sql() -> None:
-    """Restore original DBAPI cursor methods and connect functions."""
+    """Restore original DBAPI cursor methods and connect functions (idempotent, thread-safe)."""
     global _sql_patched  # noqa: PLW0603
-    if not _sql_patched:
-        return
-    restore_patches(_PATCHES)
-    _PATCHES.clear()
-    _ORIGINAL_METHODS.clear()
-    _TRACED_CURSOR_CLASSES.clear()
-    _TRACED_SQLITE3_CONN_CLASSES.clear()
-    _sql_patched = False
+    with _sql_patch_lock:
+        if not _sql_patched:
+            return
+        restore_patches(_PATCHES)
+        _PATCHES.clear()
+        _ORIGINAL_METHODS.clear()
+        with _TRACED_CLASS_LOCK:
+            _TRACED_CURSOR_CLASSES.clear()
+            _TRACED_CONNECTION_CLASSES.clear()
+            _TRACED_SQLITE3_CONN_CLASSES.clear()
+        _sql_patched = False
