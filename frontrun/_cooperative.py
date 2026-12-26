@@ -1393,19 +1393,33 @@ class CooperativeCondition:
         self._object_id = id(self)
         # Fallback real condition for non-managed threads (no scheduler)
         self._real_cond = real_condition(real_lock())
+        # Thread IDs that exited wait() without re-acquiring self._lock (e.g.
+        # SchedulerAbort unwind) so their paired release() / __exit__() becomes
+        # a no-op instead of raising RuntimeError or releasing another thread's lock.
+        self._unreacquired_tids: set[int] = set()
+        self._unreacquired_lock = real_lock()
 
     def acquire(self, *args: Any, **kwargs: Any) -> bool:
+        if self._unreacquired_tids:
+            with self._unreacquired_lock:
+                self._unreacquired_tids.discard(threading.get_ident())
         return self._lock.acquire(*args, **kwargs)  # type: ignore[arg-type]
 
     def release(self) -> None:
+        if self._unreacquired_tids:
+            tid = threading.get_ident()
+            with self._unreacquired_lock:
+                if tid in self._unreacquired_tids:
+                    self._unreacquired_tids.discard(tid)
+                    return
         self._lock.release()
 
     def __enter__(self) -> "CooperativeCondition":
-        self._lock.acquire()
+        self.acquire()
         return self
 
     def __exit__(self, *args: Any) -> None:
-        self._lock.release()
+        self.release()
 
     def _ticket_served(self, ticket: int) -> bool:
         """Whether *ticket* has been served (woken) by a notify call.
@@ -1548,6 +1562,7 @@ class CooperativeCondition:
         # leave count >= 1 and guarantee a stall (finding 9c).
         saved = self._release_save()
         served = False
+        reacquired = False
         try:
             if ctx is None:
                 # Not in a managed thread — fall back to real condition
@@ -1618,28 +1633,36 @@ class CooperativeCondition:
             served = True
             return True
         finally:
-            if ctx is not None and ctx[0]._error is not None:
-                self._managed_tickets.pop(ctx[1], None)
-            elif self._acquire_restore(saved):
-                self._waiters -= 1
-                if ctx is None:
-                    self._real_cond_tickets.discard(my_ticket)
-                else:
+            try:
+                if ctx is not None and ctx[0]._error is not None:
                     self._managed_tickets.pop(ctx[1], None)
-                # Reconcile the ticket: if we are leaving WITHOUT having observed a
-                # wakeup, either the ticket is still un-served (cancel it so it does
-                # not absorb a future notify), or it was served between our timeout
-                # decision and re-acquiring the lock (the notification is wasted —
-                # pass it on to another live waiter).
-                if not served:
-                    if my_ticket >= self._served:
-                        self._cancel_ticket(my_ticket)
+                elif self._acquire_restore(saved):
+                    reacquired = True
+                    self._waiters -= 1
+                    if ctx is None:
+                        self._real_cond_tickets.discard(my_ticket)
                     else:
-                        # Already served but we are abandoning the wakeup; hand it
-                        # to the next live waiter so no notification is lost.
-                        self.notify()
-            elif ctx is not None:
-                self._managed_tickets.pop(ctx[1], None)
+                        self._managed_tickets.pop(ctx[1], None)
+                    # Reconcile the ticket: if we are leaving WITHOUT having observed a
+                    # wakeup, either the ticket is still un-served (cancel it so it does
+                    # not absorb a future notify), or it was served between our timeout
+                    # decision and re-acquiring the lock (the notification is wasted —
+                    # pass it on to another live waiter).
+                    if not served:
+                        if my_ticket >= self._served:
+                            self._cancel_ticket(my_ticket)
+                        else:
+                            # Already served but we are abandoning the wakeup; hand it
+                            # to the next live waiter so no notification is lost.
+                            self.notify()
+                elif ctx is not None:
+                    self._managed_tickets.pop(ctx[1], None)
+            finally:
+                if not reacquired:
+                    if ctx is not None:
+                        self._managed_tickets.pop(ctx[1], None)
+                    with self._unreacquired_lock:
+                        self._unreacquired_tids.add(threading.get_ident())
 
     def wait_for(self, predicate: Callable[[], bool], timeout: float | None = None) -> bool:
         result = predicate()

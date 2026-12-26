@@ -2138,7 +2138,6 @@ def start_opcode_trace(
         mon = sys.monitoring
         tool_id_val = _resolve_tool_id(tool_kind)
         local_events = mon.events.INSTRUCTION | (mon.events.PY_RETURN if monitor_returns else 0)  # type: ignore[attr-defined]
-        enabled_codes: set[Any] = set()
         enabled_lock = real_lock()
 
         _, handle_py_return, handle_py_unwind, handle_instruction = make_monitoring_callbacks(
@@ -2161,11 +2160,17 @@ def start_opcode_trace(
                     caller = frame.f_back
                     if caller is None or not _should_trace_file(caller.f_code.co_filename):
                         return None
-            if code not in enabled_codes:
-                with enabled_lock:
-                    if code not in enabled_codes:
-                        mon.set_local_events(tool_id_val, code, local_events)  # type: ignore[attr-defined]
-                        enabled_codes.add(code)
+            # Query per-code local events directly rather than tracking seen codes in a
+            # Python set: PyCodeObject.__eq__ compares by bytecode value, so two distinct
+            # exec()/eval()/compile() code objects with identical source compare equal and
+            # a set would skip enabling local events on the second code object.
+            try:
+                if (mon.get_local_events(tool_id_val, code) & local_events) != local_events:  # type: ignore[attr-defined]
+                    with enabled_lock:
+                        if (mon.get_local_events(tool_id_val, code) & local_events) != local_events:  # type: ignore[attr-defined]
+                            mon.set_local_events(tool_id_val, code, local_events)  # type: ignore[attr-defined]
+            except ValueError:
+                return None
             return None
 
         def handle_py_start(code: Any, instruction_offset: int) -> Any:

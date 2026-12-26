@@ -58,6 +58,13 @@ _FRONTRUN_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
 _CPYTHON_ABI_RE = re.compile(r"\.cpython-\d+[^.]*")
 
 
+def _dir_prefix_matches(filename: str, skip_dir: str) -> bool:
+    """Return True if *filename* is *skip_dir* or a path inside *skip_dir*."""
+    if not filename.startswith(skip_dir):
+        return False
+    return skip_dir.endswith(os.sep) or len(filename) == len(skip_dir) or filename[len(skip_dir)] == os.sep
+
+
 def _filename_to_module(filename: str) -> str | None:
     """Convert a filename to a dotted module name, or None if not determinable.
 
@@ -65,26 +72,30 @@ def _filename_to_module(filename: str) -> str | None:
     path separators to dots.  Returns ``None`` for non-``.py`` files or
     files outside site-packages.
     """
-    # _SKIP_DIRS is pre-sorted longest-first with trailing os.sep so a
-    # site-packages child beats its parent stdlib directory deterministically.
+    # Always select the longest matching skip_dir (even if _SKIP_DIRS is
+    # monkeypatched in unsorted order) so a site-packages child beats its
+    # parent stdlib directory deterministically.
+    best_dir: str | None = None
     for skip_dir in _SKIP_DIRS:
-        if filename.startswith(skip_dir):
-            rel = filename[len(skip_dir) :]
-            if rel.startswith(os.sep):
-                rel = rel[1:]
-            if rel.endswith(os.sep + "__init__.py"):
-                rel = rel[: -(len(os.sep) + len("__init__.py"))]
-            elif rel.endswith(".py"):
-                rel = rel[:-3]
-            else:
-                # C extension: strip ABI tag + final extension
-                # e.g. "_sqlite3.cpython-314-x86_64-linux-gnu.so" -> "_sqlite3"
-                rel = _CPYTHON_ABI_RE.sub("", rel)
-                dot = rel.rfind(".")
-                if dot != -1:
-                    rel = rel[:dot]
-            return rel.replace(os.sep, ".")
-    return None
+        if _dir_prefix_matches(filename, skip_dir) and (best_dir is None or len(skip_dir) > len(best_dir)):
+            best_dir = skip_dir
+    if best_dir is None:
+        return None
+    rel = filename[len(best_dir) :]
+    if rel.startswith(os.sep):
+        rel = rel[1:]
+    if rel.endswith(os.sep + "__init__.py"):
+        rel = rel[: -(len(os.sep) + len("__init__.py"))]
+    elif rel.endswith(".py"):
+        rel = rel[:-3]
+    else:
+        # C extension: strip ABI tag + final extension
+        # e.g. "_sqlite3.cpython-314-x86_64-linux-gnu.so" -> "_sqlite3"
+        rel = _CPYTHON_ABI_RE.sub("", rel)
+        dot = rel.rfind(".")
+        if dot != -1:
+            rel = rel[:dot]
+    return rel.replace(os.sep, ".")
 
 
 class TraceFilter:
@@ -135,11 +146,7 @@ class TraceFilter:
             return False
 
         # Check against skip dirs (stdlib / site-packages)
-        in_skip_dir = False
-        for skip_dir in _SKIP_DIRS:
-            if filename.startswith(skip_dir):
-                in_skip_dir = True
-                break
+        in_skip_dir = any(_dir_prefix_matches(filename, skip_dir) for skip_dir in _SKIP_DIRS)
 
         if not in_skip_dir:
             return True  # user code — always trace

@@ -25,6 +25,7 @@ from frontrun._opcode_observer import (
     _make_object_key,
     _process_opcode,
     _report_access,
+    _subscript_key_name,
     clear_instr_cache,
     process_opcode_with_coarsening,
 )
@@ -671,10 +672,11 @@ def test_common_constant_subscripts_match_dynamic_key_identity(literal: str, key
     shared = {key: 0}
     engine = _EngineRecorder()
     scheduler = _SchedulerStub(engine)
-    expected_key = _make_object_key(scheduler._stable_ids.get(shared), key if isinstance(key, str) else repr(key))
+    expected_key = _make_object_key(scheduler._stable_ids.get(shared), _subscript_key_name(key, shared))
     literal_access = namespace["literal_access"]
     assert any(instr.opname == "LOAD_COMMON_CONSTANT" for instr in dis.get_instructions(literal_access))
 
+    recorded: list[list[tuple[int, str, str]]] = []
     for fn in (literal_access, namespace["dynamic_access"]):
         frame = SimpleNamespace(
             f_code=fn.__code__,
@@ -692,6 +694,8 @@ def test_common_constant_subscripts_match_dynamic_key_identity(literal: str, key
 
         assert (expected_key, access_kind, "access") in engine.events
         assert scheduler._shadow.stack == []
+        recorded.append(list(engine.events))
+    assert recorded[0] == recorded[1]
 
 
 @pytest.mark.skipif(_PY < (3, 15), reason="Virtual iterator stack slots added in 3.15")
@@ -725,7 +729,7 @@ def test_virtual_iterator_pair_preserves_outer_stack_and_reports_reads() -> None
     frame.f_lasti = instructions["FOR_ITER"].offset
     yielded = process_opcode_with_coarsening(target.__code__, frame.f_lasti, frame, scheduler, 1, detect_io=False)
     assert yielded is True
-    element_key = _make_object_key(scheduler._stable_ids.get(items), "0")
+    element_key = _make_object_key(scheduler._stable_ids.get(items), _subscript_key_name(0))
     assert (element_key, "read", "first") in engine.events
     assert scheduler._shadow.peek(2) == ["__iter_source__", items, 1]
 
@@ -832,7 +836,7 @@ def test_wide_generator_cell_prologue_reports_source_reads() -> None:
 
     assert readers[0]() == values[0]
     source_key = _make_object_key(scheduler._stable_ids.get(values), "__cmethods__")
-    element_key = _make_object_key(scheduler._stable_ids.get(values), "0")
+    element_key = _make_object_key(scheduler._stable_ids.get(values), _subscript_key_name(0))
     assert (source_key, "read", "access") in engine.events
     assert (element_key, "read", "first") in engine.events
 
