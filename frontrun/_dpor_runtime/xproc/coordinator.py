@@ -26,6 +26,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any
 
+from frontrun._certificate import FrontrunInternalError
 from frontrun._dpor_core import LivenessProbe, RowLockRegistry, WorkerSet, WorkerTarget
 
 from . import protocol as proto
@@ -66,6 +67,16 @@ def _connection_failure(exc: Exception, iterations: int) -> CrossProcessResult:
         failure=f"worker connection failed: {detail}",
         failure_kind="worker_error",
     )
+
+
+def cleanup_socket_path(socket_path: str, own_dir: str | None) -> None:
+    """Remove a coordination socket file and its owned temporary directory."""
+    try:
+        os.unlink(socket_path)
+    except OSError:
+        pass
+    if own_dir is not None:
+        shutil.rmtree(own_dir, ignore_errors=True)
 
 
 def bind_coordination_listener(
@@ -439,8 +450,13 @@ class CrossProcessCoordinator:
                 chosen = outcome.schedule[i]
                 stack.extend([*outcome.schedule[:i], alt] for alt in outcome.branch_points[i] if alt != chosen)
 
+        if iterations > 0 and not all(workers_ran):
+            raise FrontrunInternalError(
+                f"CrossProcessCoordinator claimed {iterations} completed iteration(s) without observing DONE from "
+                f"every worker (workers_executed={workers_ran!r})"
+            )
         return CrossProcessResult(
-            ok=True,
+            ok=True if iterations > 0 else None,
             iterations=iterations,
             exhausted=exhausted,
             workers_executed=workers_ran,
@@ -454,6 +470,7 @@ class CrossProcessCoordinator:
         registry = RowLockRegistry()
         conns: dict[int, _Conn] = {}
         accesses: list[tuple[int, str, str]] = []
+        reaped = False
         try:
             try:
                 for _ in range(self.num_workers):
@@ -463,10 +480,17 @@ class CrossProcessCoordinator:
                     conns[wid] = conn
                     self._advance(conn, accesses, registry)
             except (TimeoutError, OSError) as exc:
-                # Reap dead children so the WorkerSet can read their exit/stderr,
-                # then surface the real cause instead of a bare connect timeout
-                # (mirrors the DPOR coordinator's _run_spawned).
+                # Close already-accepted sockets before joining so connected
+                # peers see EOF and unwind immediately instead of waiting for
+                # deadlock_timeout; mark reaped so finally does not double-join.
+                for c in conns.values():
+                    try:
+                        c.sock.close()
+                    except OSError:
+                        pass
+                conns.clear()
                 worker_set.join(handles, self.deadlock_timeout)
+                reaped = True
                 raise _launch_error(worker_set, handles, exc) from exc
             schedule, branch_points, stop = self._drive(conns, prefix, accesses, registry)
             errors = {wid: c.error for wid, c in conns.items() if c.error is not None}
@@ -504,7 +528,8 @@ class CrossProcessCoordinator:
                     c.sock.close()
                 except OSError:
                     pass
-            worker_set.join(handles, self.deadlock_timeout)
+            if not reaped:
+                worker_set.join(handles, self.deadlock_timeout)
 
     def _drive(
         self,
@@ -658,9 +683,4 @@ class CrossProcessCoordinator:
         registry.pop_all(conn.worker_id, None)
 
     def _cleanup_socket(self) -> None:
-        try:
-            os.unlink(self.socket_path)
-        except OSError:
-            pass
-        if self._own_dir is not None:
-            shutil.rmtree(self._own_dir, ignore_errors=True)
+        cleanup_socket_path(self.socket_path, self._own_dir)

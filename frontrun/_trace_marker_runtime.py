@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import functools
 import linecache
 from collections.abc import Callable
 from typing import Any
 
 from frontrun._opcode_observer import install_thread_line_trace, uninstall_thread_line_trace
+from frontrun._tracing import should_trace_file
 
 
-@functools.lru_cache(maxsize=4096)
 def _is_non_executable_line(filename: str, lineno: int) -> bool:
     """Whether *lineno* in *filename* is a comment-only or blank line.
 
@@ -67,6 +66,14 @@ def build_trace_function(
 
     def trace_function(frame: Any, event: str, arg: Any) -> Any:
         try:
+            if event == "call":
+                if not should_trace_file(frame.f_code.co_filename):
+                    return None
+                return trace_function
+            if event == "return":
+                if include_previous_line:
+                    _last_executed.pop(id(frame), None)
+                return None
             if event != "line":
                 return trace_function
 

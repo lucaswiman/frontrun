@@ -50,6 +50,11 @@ MAX_FRAME_BYTES = 64 * 1024 * 1024
 def send_msg(sock: socket.socket, msg: dict[str, Any]) -> None:
     """Serialise *msg* as a length-prefixed JSON frame and send it whole."""
     payload = json.dumps(msg, separators=(",", ":")).encode("utf-8")
+    if len(payload) > MAX_FRAME_BYTES:
+        raise OSError(
+            f"cross-process frame length {len(payload)} exceeds {MAX_FRAME_BYTES} bytes; "
+            "refusing to send oversized frame"
+        )
     sock.sendall(_LEN.pack(len(payload)) + payload)
 
 
@@ -67,7 +72,12 @@ def recv_msg(sock: socket.socket) -> dict[str, Any] | None:
     body = _recv_exactly(sock, length)
     if body is None:
         return None
-    decoded: dict[str, Any] = json.loads(body.decode("utf-8"))
+    try:
+        decoded: Any = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise OSError(f"corrupt cross-process frame payload: {exc}") from exc
+    if not isinstance(decoded, dict):
+        raise OSError(f"expected JSON object frame, got {type(decoded).__name__}")
     return decoded
 
 

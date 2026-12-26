@@ -38,6 +38,34 @@ body {
 // Parse embedded data
 const DATA = JSON.parse(document.getElementById('dpor-data').textContent);
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Parse a lock reference from a deadlock cycle description.
+// Handles both "lock <decimal>" and legacy "lock 0x<hex>".
+function parseLockRef(lockStr) {
+  if (lockStr.startsWith('lock 0x')) return parseInt(lockStr.slice(7), 16);
+  if (lockStr.startsWith('lock '))   return parseInt(lockStr.slice(5), 10);
+  return NaN;
+}
+
+// Global lock-id -> short label map (L0, L1, ...) computed once across all executions.
+const LOCK_ID_TO_LABEL = (() => {
+  const map = new Map();
+  for (const ex of DATA.executions) {
+    for (const le of (ex.lock_events || [])) {
+      if (!map.has(le.lock_id)) map.set(le.lock_id, 'L' + map.size);
+    }
+  }
+  return map;
+})();
+
 // ---- <dpor-nav> ----
 class DporNav extends HTMLElement {
   connectedCallback() {
@@ -233,9 +261,7 @@ class DporTimeline extends HTMLElement {
       let end = i + 1;
       while (end < trace.length && trace[end] === tid) end++;
       const len = end - i;
-      // Find any switch points in this segment
-      const segSwitches = switches.filter(sp => sp.schedule_index >= i && sp.schedule_index < end);
-      segments.push({ startIdx: i, endIdx: end, threadId: tid, length: len, switches: segSwitches });
+      segments.push({ startIdx: i, endIdx: end, threadId: tid, length: len });
       i = end;
     }
 
@@ -316,8 +342,8 @@ class DporTimeline extends HTMLElement {
     let collapseMarks = '';
 
     const switchSet = new Map();
-    for (const sp of switches) {
-      switchSet.set(sp.schedule_index, sp);
+    for (let si = 0; si < switches.length; si++) {
+      switchSet.set(switches[si].schedule_index, [switches[si], si]);
     }
 
     // Track current segment start for building path segments
@@ -371,15 +397,15 @@ class DporTimeline extends HTMLElement {
       }
 
       // Switch point circles (preemptions) — at the departure point
-      const sp = switchSet.get(row.realIdx);
-      if (sp) {
+      const spEntry = switchSet.get(row.realIdx);
+      if (spEntry) {
+        const [sp, spIdx] = spEntry;
         const color = (!exec.invariant_held || exec.was_deadlock) ? 'var(--red)' : 'var(--blue)';
         // Place circle at the departure end of the transition (top of gap)
         const spY = row.isTransitionEnd
           ? headerHeight + row.transitionStartY * stepHeight
           : y;
         const spX = row.isTransitionEnd ? threadX(expandedRows[r-1].threadId) : x;
-        const spIdx = switches.indexOf(sp);
         switchCircles += `<circle cx="${spX}" cy="${spY}" r="5" fill="${color}" class="switch-point" data-sp-index="${spIdx}" style="cursor:pointer"/>`;
         switchCircles += `<text x="${spX + 8}" y="${spY - 6}" fill="var(--text-dim)" font-size="9" text-anchor="start" style="pointer-events:none">${sp.schedule_index}</text>`;
       }
@@ -413,22 +439,7 @@ class DporTimeline extends HTMLElement {
     // Build main path SVG from segments
     const mainPathD = mainPathSegments.map(s => `M ${s.startX} ${s.startY} L ${s.endX} ${s.endY}`).join(' ');
 
-    // Build a global lock-id → short label map (L0, L1, …) across all executions
-    const lockIdToLabel = (() => {
-      const map = new Map();
-      for (const ex of DATA.executions)
-        for (const le of (ex.lock_events || []))
-          if (!map.has(le.lock_id)) map.set(le.lock_id, 'L' + map.size);
-      return map;
-    })();
-
-    // Parse a lock reference from the cycle description.
-    // Handles both new format "lock <decimal>" and legacy "lock 0x<hex>".
-    function parseLockRef(lockStr) {
-      if (lockStr.startsWith('lock 0x')) return parseInt(lockStr.slice(7), 16);
-      if (lockStr.startsWith('lock '))   return parseInt(lockStr.slice(5));
-      return NaN;
-    }
+    const lockIdToLabel = LOCK_ID_TO_LABEL;
 
     // Synthesize the missing lock_wait event for the deadlock-triggering thread.
     // That thread's wait fires SchedulerAbort before _sync_reporter records it,
@@ -516,11 +527,11 @@ class DporTimeline extends HTMLElement {
       const tooltip = isAcquire ? `Lock ${lockLabel}` : isWait ? `Wait on lock ${lockLabel}` : `Release lock ${lockLabel}`;
       const tickX1 = tx - 30;
       const tickX2 = tx + 5;
-      lockMarks += `<g class="lock-event" data-le-index="${leIdx}" data-tooltip="${tooltip}" style="cursor:pointer">`;
+      lockMarks += `<g class="lock-event" data-le-index="${leIdx}" data-tooltip="${escapeHtml(tooltip)}" style="cursor:pointer">`;
       lockMarks += `<rect x="${tickX1 - 48}" y="${ty - 7}" width="83" height="14" fill="transparent"/>`;
       lockMarks += `<line x1="${tickX1}" y1="${ty}" x2="${tickX2}" y2="${ty}" stroke="${color}" stroke-width="1"/>`;
       lockMarks += `<circle cx="${tickX1}" cy="${ty}" r="2.5" fill="${color}"/>`;
-      lockMarks += `<text x="${tickX1 - 3}" y="${ty + 3}" fill="${color}" font-size="9" text-anchor="end" style="pointer-events:none">${label}</text>`;
+      lockMarks += `<text x="${tickX1 - 3}" y="${ty + 3}" fill="${color}" font-size="9" text-anchor="end" style="pointer-events:none">${escapeHtml(label)}</text>`;
       lockMarks += `</g>`;
     }
 
@@ -541,11 +552,11 @@ class DporTimeline extends HTMLElement {
         const tooltip = `Wait on lock ${lockLabel} (deadlock)`;
         const tickX1 = tx - 30;
         const tickX2 = tx + 5;
-        lockMarks += `<g class="deadlock-marker" data-tooltip="${tooltip}" style="cursor:pointer">`;
+        lockMarks += `<g class="deadlock-marker" data-tooltip="${escapeHtml(tooltip)}" style="cursor:pointer">`;
         lockMarks += `<rect x="${tickX1 - 48}" y="${ty - 7}" width="83" height="14" fill="transparent"/>`;
         lockMarks += `<line x1="${tickX1}" y1="${ty}" x2="${tickX2}" y2="${ty}" stroke="${color}" stroke-width="1"/>`;
         lockMarks += `<circle cx="${tickX1}" cy="${ty}" r="2.5" fill="${color}"/>`;
-        lockMarks += `<text x="${tickX1 - 3}" y="${ty + 3}" fill="${color}" font-size="9" text-anchor="end" style="pointer-events:none">${label}</text>`;
+        lockMarks += `<text x="${tickX1 - 3}" y="${ty + 3}" fill="${color}" font-size="9" text-anchor="end" style="pointer-events:none">${escapeHtml(label)}</text>`;
         lockMarks += `</g>`;
       }
     }
@@ -566,7 +577,7 @@ class DporTimeline extends HTMLElement {
     let headers = '';
     for (let t = 0; t < numThreads; t++) {
       const x = threadX(t);
-      headers += `<text x="${x}" y="16" text-anchor="middle" fill="var(--text)" font-size="12" font-weight="bold">${DATA.thread_names[t]}</text>`;
+      headers += `<text x="${x}" y="16" text-anchor="middle" fill="var(--text)" font-size="12" font-weight="bold">${escapeHtml(DATA.thread_names[t])}</text>`;
       // Column line
       headers += `<line x1="${x}" y1="${headerHeight}" x2="${x}" y2="${svgHeight - 10}" stroke="var(--border)" stroke-width="1" stroke-dasharray="4,4"/>`;
     }
@@ -580,10 +591,7 @@ class DporTimeline extends HTMLElement {
       racesListHtml = `
         <div class="races-list">
           <span class="races-title">Races found during this execution (click to inspect):</span>
-          ${exec.race_info.map((r, ri) => {
-            const esc = (s) => { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; };
-            return `<div class="race-item" data-race-index="${ri}">Thread ${r.thread_id}: step ${r.current_step} vs ${r.prev_step}${r.object ? ' on ' + esc(r.object) : ''}</div>`;
-          }).join('')}
+          ${exec.race_info.map((r, ri) => `<div class="race-item" data-race-index="${ri}">Thread ${r.thread_id}: step ${r.current_step} vs ${r.prev_step}${r.object ? ' on ' + escapeHtml(r.object) : ''}</div>`).join('')}
         </div>
       `;
     }
@@ -726,7 +734,7 @@ customElements.define('dpor-timeline', DporTimeline);
 // ---- <dpor-modal> ----
 class DporModal extends HTMLElement {
   connectedCallback() {
-    this.attachShadow({ mode: 'open' });
+    if (!this.shadowRoot) this.attachShadow({ mode: 'open' });
     this._visible = false;
     this._mode = 'switch'; // 'switch', 'race', or 'lock'
     this._execIdx = 0;
@@ -734,7 +742,20 @@ class DporModal extends HTMLElement {
     this._raceIdx = 0;
     this._leIdx = 0;
     this._lockStateAtEvent = [];
+    this._keydownHandler = (e) => {
+      if (this._visible && e.key === 'Escape') {
+        this.hide();
+      }
+    };
+    document.addEventListener('keydown', this._keydownHandler);
     this.render();
+  }
+
+  disconnectedCallback() {
+    if (this._keydownHandler) {
+      document.removeEventListener('keydown', this._keydownHandler);
+      this._keydownHandler = null;
+    }
   }
 
   show(execIdx, spIdx) {
@@ -886,11 +907,11 @@ class DporModal extends HTMLElement {
     return `
       <div class="info-grid" style="margin-bottom:8px">
         <span class="info-label">Step:</span><span>${stepIdx}</span>
-        <span class="info-label">Thread:</span><span style="color:var(--blue)">${DATA.thread_names[step.thread_id] || 'Thread ' + step.thread_id}</span>
-        <span class="info-label">Opcode:</span><span>${step.opcode}</span>
-        ${accessStr ? `<span class="info-label">Access:</span><span>${accessStr}</span>` : ''}
+        <span class="info-label">Thread:</span><span style="color:var(--blue)">${this._escapeHtml(DATA.thread_names[step.thread_id] || 'Thread ' + step.thread_id)}</span>
+        <span class="info-label">Opcode:</span><span>${this._escapeHtml(step.opcode)}</span>
+        ${accessStr ? `<span class="info-label">Access:</span><span>${this._escapeHtml(accessStr)}</span>` : ''}
         ${step.value_repr ? `<span class="info-label">Value:</span><span style="color:var(--green)">${this._escapeHtml(step.value_repr)}</span>` : ''}
-        <span class="info-label">Location:</span><span>${this._shortFilename(step.filename)}:${step.lineno} in ${step.function_name}</span>
+        <span class="info-label">Location:</span><span>${this._escapeHtml(this._shortFilename(step.filename))}:${step.lineno} in ${this._escapeHtml(step.function_name)}</span>
       </div>
       ${this._renderSourceContext(step.filename, step.lineno)}
     `;
@@ -912,13 +933,11 @@ class DporModal extends HTMLElement {
       this._renderSwitch();
     }
 
-    // Common event handlers
-    this.shadowRoot.getElementById('overlay').addEventListener('click', () => this.hide());
-    this.shadowRoot.getElementById('close-btn').addEventListener('click', () => this.hide());
-    const handler = (e) => {
-      if (e.key === 'Escape') { this.hide(); document.removeEventListener('keydown', handler); }
-    };
-    document.addEventListener('keydown', handler);
+    // Common event handlers (keydown is managed once in connectedCallback/disconnectedCallback)
+    const overlay = this.shadowRoot.getElementById('overlay');
+    if (overlay) overlay.addEventListener('click', () => this.hide());
+    const closeBtn = this.shadowRoot.getElementById('close-btn');
+    if (closeBtn) closeBtn.addEventListener('click', () => this.hide());
   }
 
   _renderSwitch() {
@@ -971,11 +990,11 @@ class DporModal extends HTMLElement {
           <div class="section-title">Switch Details</div>
           <div class="info-grid">
             <span class="info-label">Schedule index:</span><span>${sp.schedule_index}</span>
-            <span class="info-label">From:</span><span style="color:var(--blue)">${DATA.thread_names[sp.from_thread] || 'start'}</span>
-            <span class="info-label">To:</span><span style="color:var(--blue)">${DATA.thread_names[sp.to_thread]}</span>
-            <span class="info-label">Opcode:</span><span>${sp.opcode}</span>
-            ${sp.access_type ? `<span class="info-label">Access:</span><span>${sp.access_type}${sp.obj_type_name ? ' ' + sp.obj_type_name : ''}${sp.attr_name ? '.' + sp.attr_name : ''}</span>` : ''}
-            <span class="info-label">Location:</span><span>${this._shortFilename(sp.filename)}:${sp.lineno} in ${sp.function_name}</span>
+            <span class="info-label">From:</span><span style="color:var(--blue)">${this._escapeHtml(DATA.thread_names[sp.from_thread] || 'start')}</span>
+            <span class="info-label">To:</span><span style="color:var(--blue)">${this._escapeHtml(DATA.thread_names[sp.to_thread])}</span>
+            <span class="info-label">Opcode:</span><span>${this._escapeHtml(sp.opcode)}</span>
+            ${sp.access_type ? `<span class="info-label">Access:</span><span>${this._escapeHtml(`${sp.access_type}${sp.obj_type_name ? ' ' + sp.obj_type_name : ''}${sp.attr_name ? '.' + sp.attr_name : ''}`)}</span>` : ''}
+            <span class="info-label">Location:</span><span>${this._escapeHtml(this._shortFilename(sp.filename))}:${sp.lineno} in ${this._escapeHtml(sp.function_name)}</span>
           </div>
         </div>
 
@@ -1018,13 +1037,7 @@ class DporModal extends HTMLElement {
   _renderDeadlock() {
     const exec = DATA.executions[this._execIdx];
 
-    const lockIdToLabel = (() => {
-      const map = new Map();
-      for (const ex of DATA.executions)
-        for (const le of (ex.lock_events || []))
-          if (!map.has(le.lock_id)) map.set(le.lock_id, 'L' + map.size);
-      return map;
-    })();
+    const lockIdToLabel = LOCK_ID_TO_LABEL;
 
     // Reconstruct final lock state from lock_events (already truncated at deadlock point)
     const heldBy = new Map();    // lock_id → thread_id
@@ -1087,12 +1100,11 @@ class DporModal extends HTMLElement {
     // Cycle description — append the starting node to visually close the cycle
     let cycleHtml = '';
     if (cycleNodes.length > 0) {
-      const esc = (s) => { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; };
       const displayNodes = [...cycleNodes, cycleNodes[0]]; // close the loop
       const parts = displayNodes.map(p =>
         p.startsWith('thread ')
-          ? `<span style="color:var(--blue)">${esc(p)}</span>`
-          : `<span style="color:var(--yellow)">${esc(p)}</span>`
+          ? `<span style="color:var(--blue)">${escapeHtml(p)}</span>`
+          : `<span style="color:var(--yellow)">${escapeHtml(p)}</span>`
       );
       cycleHtml = `<div class="section">
         <div class="section-title">Wait-for cycle</div>
@@ -1133,13 +1145,7 @@ class DporModal extends HTMLElement {
     const le = events[this._leIdx];
     if (!le) { this.hide(); return; }
 
-    const lockIdToLabel = (() => {
-      const map = new Map();
-      for (const ex of DATA.executions)
-        for (const lev of (ex.lock_events || []))
-          if (!map.has(lev.lock_id)) map.set(lev.lock_id, 'L' + map.size);
-      return map;
-    })();
+    const lockIdToLabel = LOCK_ID_TO_LABEL;
 
     // State BEFORE this event (captured during timeline render; fallback: recompute)
     let stateSnap = this._lockStateAtEvent[this._leIdx];
@@ -1294,9 +1300,7 @@ class DporModal extends HTMLElement {
   }
 
   _escapeHtml(s) {
-    const div = document.createElement('div');
-    div.textContent = s;
-    return div.innerHTML;
+    return escapeHtml(s);
   }
 
   _shortFilename(path) {
@@ -1412,14 +1416,21 @@ class DporReport extends HTMLElement {
   }
 
   render() {
-    this.shadowRoot.innerHTML = `
-      <style>
-        :host { display: block; min-height: 100vh; }
-      </style>
-      <dpor-nav current="${this._currentExec}"></dpor-nav>
-      <dpor-timeline execution="${this._currentExec}"></dpor-timeline>
-      <dpor-modal></dpor-modal>
-    `;
+    let nav = this.shadowRoot.querySelector('dpor-nav');
+    let timeline = this.shadowRoot.querySelector('dpor-timeline');
+    if (!nav || !timeline) {
+      this.shadowRoot.innerHTML = `
+        <style>
+          :host { display: block; min-height: 100vh; }
+        </style>
+        <dpor-nav current="${this._currentExec}"></dpor-nav>
+        <dpor-timeline execution="${this._currentExec}"></dpor-timeline>
+        <dpor-modal></dpor-modal>
+      `;
+      return;
+    }
+    nav.setAttribute('current', String(this._currentExec));
+    timeline.setAttribute('execution', String(this._currentExec));
   }
 }
 customElements.define('dpor-report', DporReport);

@@ -47,6 +47,10 @@ def _find_preload_library() -> Path | None:
         p = Path(env_path)
         if p.exists():
             return p
+        print(
+            f"frontrun: warning: {FRONTRUN_PRELOAD_LIB_ENV}={env_path!r} does not exist; falling back to default search",
+            file=sys.stderr,
+        )
 
     system = platform.system()
     if system == "Darwin":
@@ -82,36 +86,32 @@ def _build_env(preload_lib: Path | None) -> dict[str, str]:
 
     # Add the directory of the current Python executable (venv's bin) to PATH
     # so that commands like 'pytest' resolve to the same venv
-    venv_bin = Path(sys.executable).parent
+    venv_bin = str(Path(sys.executable).parent)
     existing_path = env.get("PATH", "")
     if existing_path:
-        env["PATH"] = f"{venv_bin}:{existing_path}"
+        path_parts = existing_path.split(os.pathsep)
+        if venv_bin not in path_parts:
+            env["PATH"] = f"{venv_bin}{os.pathsep}{existing_path}"
     else:
-        env["PATH"] = str(venv_bin)
+        env["PATH"] = venv_bin
 
     if preload_lib is not None:
         lib_str = str(preload_lib)
         env[FRONTRUN_PRELOAD_LIB_ENV] = lib_str
 
         system = platform.system()
-        if system == "Darwin":
-            existing = env.get("DYLD_INSERT_LIBRARIES", "")
-            if existing:
-                env["DYLD_INSERT_LIBRARIES"] = f"{lib_str}:{existing}"
-            else:
-                env["DYLD_INSERT_LIBRARIES"] = lib_str
+        preload_var = "DYLD_INSERT_LIBRARIES" if system == "Darwin" else "LD_PRELOAD"
+        existing = env.get(preload_var, "")
+        if existing:
+            entries = [e for e in existing.split(":") if e and e != lib_str]
+            env[preload_var] = ":".join([lib_str, *entries])
         else:
-            # Linux and other ELF-based systems
-            existing = env.get("LD_PRELOAD", "")
-            if existing:
-                env["LD_PRELOAD"] = f"{lib_str}:{existing}"
-            else:
-                env["LD_PRELOAD"] = lib_str
+            env[preload_var] = lib_str
 
     return env
 
 
-def _warn_macos_sip(command: str) -> None:
+def _warn_macos_sip(command: str, *, path: str | None = None) -> None:
     """Warn if the target command may be SIP-protected on macOS.
 
     macOS System Integrity Protection strips ``DYLD_INSERT_LIBRARIES``
@@ -121,7 +121,7 @@ def _warn_macos_sip(command: str) -> None:
     """
     import shutil
 
-    resolved = shutil.which(command) or command
+    resolved = shutil.which(command, path=path) or command
     sip_prefixes = ("/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/bin/", "/sbin/")
     if any(resolved.startswith(p) for p in sip_prefixes):
         print(
@@ -153,24 +153,28 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     preload_lib = _find_preload_library()
+    env = _build_env(preload_lib)
     if preload_lib is not None:
         print(f"frontrun: using preload library {preload_lib}", file=sys.stderr)
         if platform.system() == "Darwin":
-            _warn_macos_sip(argv[0])
+            _warn_macos_sip(argv[0], path=env.get("PATH"))
     else:
         print(
             "frontrun: preload library not found; running with monkey-patching only",
             file=sys.stderr,
         )
 
-    env = _build_env(preload_lib)
-
     try:
         result = subprocess.run(argv, env=env)
+        if result.returncode < 0:
+            return 128 + (-result.returncode)
         return result.returncode
     except FileNotFoundError:
         print(f"frontrun: command not found: {argv[0]}", file=sys.stderr)
         return 127
+    except PermissionError:
+        print(f"frontrun: permission denied: {argv[0]}", file=sys.stderr)
+        return 126
     except KeyboardInterrupt:
         return 130
 

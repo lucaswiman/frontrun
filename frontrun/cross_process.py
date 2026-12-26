@@ -83,6 +83,7 @@ def _to_interleaving_result(result: CrossProcessResult) -> Any:
             property_holds=None,
             num_explored=result.iterations,
             unique_interleavings=result.iterations,
+            explanation=reason,
             exhausted=False,
             inconclusive_reason=reason,
         )

@@ -399,7 +399,11 @@ class MpLauncher(_ProcessLifecycle):
         # serialises concurrent launches so one launch's restore cannot clobber
         # another's scrub (os.environ is process-global).
         with _env_scrub_lock:
-            scrubbed = {k: os.environ.pop(k) for k in ("LD_PRELOAD", "FRONTRUN_IO_FD") if k in os.environ}
+            scrubbed = {
+                k: os.environ.pop(k)
+                for k in ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "FRONTRUN_IO_FD", "FRONTRUN_IO_LOG")
+                if k in os.environ
+            }
             try:
                 started: list[Any] = []
                 try:
@@ -524,5 +528,7 @@ class SubprocessLauncher(_ProcessLifecycle):
         # wrapper). Scrub it so a worker spawned under `frontrun pytest` cannot
         # block writing preload events nobody is draining.
         env.pop("LD_PRELOAD", None)
+        env.pop("DYLD_INSERT_LIBRARIES", None)
         env.pop("FRONTRUN_IO_FD", None)
+        env.pop("FRONTRUN_IO_LOG", None)
         return env

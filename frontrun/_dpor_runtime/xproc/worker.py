@@ -90,7 +90,24 @@ def _serve_persistent(
     """
     with _connected_proxy(socket_path, worker_id) as (proxy, sock):
         if on_connect is not None:
-            on_connect(proxy)
+            try:
+                on_connect(proxy)
+            except Exception as exc:  # noqa: BLE001 - report bootstrap error instead of silent disconnect
+                message = f"{type(exc).__name__}: {exc}"
+                _safe(
+                    lambda: proto.send_msg(
+                        sock,
+                        {"t": proto.ERROR, "w": worker_id, "msg": message, "fatal": True},
+                    )
+                )
+                # Keep the read side open briefly so the coordinator's ITER_START
+                # send does not EPIPE before its relay reads our ERROR frame.
+                try:
+                    sock.settimeout(1.0)
+                    proto.recv_msg(sock)
+                except OSError:
+                    pass
+                return
         while True:
             try:
                 msg = proto.recv_msg(sock)

@@ -13,11 +13,13 @@ import io
 import linecache
 import re
 import threading
+import time
 import tokenize
 from collections.abc import Callable
 from typing import Any
 
-from frontrun._cooperative import real_condition, real_lock
+from frontrun._real_threading import condition as real_condition
+from frontrun._real_threading import lock as real_lock
 from frontrun._threaded_runner import join_threads_with_deadline
 from frontrun.common import Schedule
 
@@ -61,7 +63,9 @@ def finalize_marker_executor_run(
     """
     alive = join_threads_with_deadline(threads, timeout)
     if alive:
-        raise TimeoutError(timeout_message(alive))
+        msg = timeout_message(alive)
+        coordinator.report_error(TimeoutError(msg))
+        raise TimeoutError(msg)
 
     if task_errors:
         raise next(iter(task_errors.values()))
@@ -161,6 +165,42 @@ class MarkerRegistry:
         return self._markers.get((filename, lineno))
 
 
+class _ConditionLock:
+    """Owner-tracked execution mutex sharing a coordinator's condition lock.
+
+    Using a single underlying mutex for both schedule coordination and
+    between-marker execution serialization eliminates lock-ordering inversions
+    between ``condition`` and ``_execution_lock`` (so stall timeouts and
+    ``report_error`` can never deadlock), while still letting
+    ``wait_for_turn`` atomically claim execution ownership when advancing
+    ``current_step``.
+    """
+
+    def __init__(self, condition: Any) -> None:
+        self._condition = condition
+        self._owner: int | None = None
+
+    def acquire(self) -> bool:
+        tid = threading.get_ident()
+        with self._condition:
+            while self._owner is not None and self._owner != tid:
+                self._condition.wait()
+            self._owner = tid
+            return True
+
+    def release(self) -> None:
+        tid = threading.get_ident()
+        with self._condition:
+            if self._owner != tid:
+                raise RuntimeError("cannot release un-acquired lock")
+            self._owner = None
+            self._condition.notify_all()
+
+    def locked(self) -> bool:
+        with self._condition:
+            return self._owner is not None
+
+
 class ThreadCoordinator:
     """Coordinates thread execution according to a schedule.
 
@@ -179,16 +219,45 @@ class ThreadCoordinator:
         self.error: Exception | None = None
         # Execution serialization lock: ensures only one thread runs between
         # markers, replicating GIL-like serialization needed on free-threaded
-        # Python where threads truly run in parallel.
-        self._execution_lock = real_lock()
+        # Python where threads truly run in parallel. Shares ``self.condition``
+        # to eliminate lock-order inversions with ``wait_for_turn`` / ``report_error``.
+        self._execution_lock = _ConditionLock(self.condition)
+
+    def _acquire_execution_lock_locked(self, tid: int) -> bool:
+        """Wait for ``_execution_lock`` while holding ``self.condition``.
+
+        Releases ``self.condition`` while waiting so ``report_error`` and
+        sibling threads are never blocked. Returns True if acquired, False if
+        an error was latched (or timed out).
+        """
+        deadline = time.monotonic() + self.deadlock_timeout
+        while self._execution_lock._owner is not None and self._execution_lock._owner != tid:
+            if self.error is not None:
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if self.error is None:
+                    self.error = TimeoutError(
+                        f"Schedule stall: execution lock held for >{self.deadlock_timeout}s at step "
+                        f"{self.current_step}/{len(self.schedule.steps)}"
+                    )
+                self.condition.notify_all()
+                return False
+            self.condition.wait(timeout=remaining)
+        if self.error is not None:
+            return False
+        self._execution_lock._owner = tid
+        return True
 
     def wait_for_turn(self, execution_name: str, marker_name: str, *, _reacquire_execution_lock: bool = False):
         """Block until it's this execution unit's turn to execute this marker.
 
         When *_reacquire_execution_lock* is ``True`` (used by the trace
-        executors), ``_execution_lock`` is acquired while the condition lock
-        is still held, before returning.  This prevents other threads from
-        racing ahead between being notified and the caller resuming execution.
+        executors), ``_execution_lock`` is claimed atomically under the
+        condition monitor before notifying peers so other threads cannot race
+        ahead before the caller resumes execution. Waiting for the execution
+        lock releases the condition via ``condition.wait()``, preventing
+        AB-BA deadlocks with ``report_error()`` and stall timeouts.
         The caller must have already released ``_execution_lock`` before
         calling this method.
 
@@ -196,20 +265,23 @@ class ThreadCoordinator:
             execution_name: The name of the calling execution unit
             marker_name: The marker that was hit
         """
+        tid = threading.get_ident()
         with self.condition:
             while True:
                 # Check if we're done or had an error
-                if self.completed or self.error:
+                if self.error is not None:
+                    return
+                if self.completed:
                     if _reacquire_execution_lock:
-                        self._execution_lock.acquire()
+                        self._acquire_execution_lock_locked(tid)
                     return
 
                 # Check if we've exceeded the schedule
                 if self.current_step >= len(self.schedule.steps):
                     self.completed = True
-                    if _reacquire_execution_lock:
-                        self._execution_lock.acquire()
                     self.condition.notify_all()
+                    if _reacquire_execution_lock:
+                        self._acquire_execution_lock_locked(tid)
                     return
 
                 # Get the current expected step
@@ -217,10 +289,21 @@ class ThreadCoordinator:
 
                 # Is it our turn?
                 if expected_step.execution_name == execution_name and expected_step.marker_name == marker_name:
-                    # It's our turn! Advance, optionally acquire execution lock, notify.
-                    self.current_step += 1
                     if _reacquire_execution_lock:
-                        self._execution_lock.acquire()
+                        if not self._acquire_execution_lock_locked(tid):
+                            return
+                        # Re-check in case another thread completed/errored while
+                        # we waited for _execution_lock to become free.
+                        if self.error is not None:
+                            self._execution_lock._owner = None
+                            self.condition.notify_all()
+                            return
+                        if self.completed or self.current_step >= len(self.schedule.steps):
+                            self.completed = True
+                            self.condition.notify_all()
+                            return
+                    # It's our turn! Advance and notify peers.
+                    self.current_step += 1
                     self.condition.notify_all()
                     return
 
@@ -236,22 +319,22 @@ class ThreadCoordinator:
                     if self.completed or self.error or self.current_step >= len(self.schedule.steps):
                         continue
                     expected = self.schedule.steps[self.current_step]
-                    self.error = TimeoutError(
-                        f"Schedule stall: waiting for Step({expected.execution_name!r}, "
-                        f"{expected.marker_name!r}) at step {self.current_step}/"
-                        f"{len(self.schedule.steps)}, but no thread has reached it"
-                    )
-                    if _reacquire_execution_lock:
-                        self._execution_lock.acquire()
+                    if self.error is None:
+                        self.error = TimeoutError(
+                            f"Schedule stall: waiting for Step({expected.execution_name!r}, "
+                            f"{expected.marker_name!r}) at step {self.current_step}/"
+                            f"{len(self.schedule.steps)}, but no thread has reached it"
+                        )
                     self.condition.notify_all()
                     return
 
     def report_error(self, error: Exception):
-        """Report an error and wake up all waiting threads.
+        """Report an error and wake up all waiting threads (first-wins).
 
         Args:
             error: The exception that occurred
         """
         with self.condition:
-            self.error = error
+            if self.error is None:
+                self.error = error
             self.condition.notify_all()

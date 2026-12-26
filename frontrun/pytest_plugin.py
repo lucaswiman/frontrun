@@ -28,6 +28,7 @@ Usage::
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -108,16 +109,17 @@ def pytest_configure(config: pytest.Config) -> None:
     # Record that we patched, so pytest_unconfigure can unpatch even if
     # the environment changes during the test session (e.g. a test clears
     # FRONTRUN_ACTIVE).
-    config._frontrun_patched = True  # type: ignore[attr-defined]
+    setattr(config, _PATCHED_ATTR, True)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
-    # Clear report path
-    import frontrun._report
+    # Clear report path only if _report was already loaded
+    if "frontrun._report" in sys.modules:
+        import frontrun._report
 
-    frontrun._report._global_report_path = None
+        frontrun._report._global_report_path = None
 
-    if not getattr(config, "_frontrun_patched", False):
+    if not getattr(config, _PATCHED_ATTR, False):
         return
 
     from frontrun._cooperative import unpatch_locks

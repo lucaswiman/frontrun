@@ -57,7 +57,6 @@ from typing import TYPE_CHECKING, Any
 from frontrun._certificate import FrontrunInternalError, InconclusiveExploration
 from frontrun.common import NondeterministicSQLError
 from frontrun.explore import explore
-from frontrun.trace_markers import TraceExecutor
 
 if TYPE_CHECKING:
     from frontrun._virtual_clock import VIRTUAL_EPOCH as VIRTUAL_EPOCH
@@ -67,6 +66,7 @@ if TYPE_CHECKING:
     from frontrun.cross_process import CrossProcessResult as CrossProcessResult
     from frontrun.cross_process import Subprocess as Subprocess
     from frontrun.cross_process import explore_processes as explore_processes
+    from frontrun.trace_markers import TraceExecutor as TraceExecutor
 
 try:
     __version__: str = _metadata_version("frontrun")
@@ -75,6 +75,7 @@ except Exception:
 
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "TraceExecutor": ("frontrun.trace_markers", "TraceExecutor"),
     "explore_random": ("frontrun.bytecode", "explore_random"),
     "explore_async_random": ("frontrun.async_shuffler", "explore_async_random"),
     "explore_processes": ("frontrun.cross_process", "explore_processes"),

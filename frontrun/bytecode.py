@@ -571,9 +571,9 @@ class BytecodeShuffler:
         def _on_opcode(code: Any, offset: int, frame: Any, tid: int) -> bool:
             if scheduler._clock_diagnostics:
                 warn_if_captured_time_reference(frame)
+            scheduler.wait_for_turn(tid)
             if recorder is not None:
                 recorder.record_from_opcode(tid, frame)
-            scheduler.wait_for_turn(tid)
             # Signal "yielded" so make_settrace_callback applies the CPython
             # 3.11 LocalsToFast workaround (re-reads frame.f_locals to
             # refresh the snapshot).  wait_for_turn can block this thread while

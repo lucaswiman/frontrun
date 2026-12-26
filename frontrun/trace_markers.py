@@ -26,6 +26,7 @@ Example usage:
     ```
 """
 
+import inspect
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -252,12 +253,33 @@ class TraceExecutor:
         if any_async(tasks.values()):
             if self._mode == "sync":
                 raise TypeError("TraceExecutor is already running in sync mode")
+            for name, fn in tasks.items():
+                if not callable(fn):
+                    raise TypeError(
+                        f"TraceExecutor.run(): value for {name!r} must be callable, got {type(fn).__name__!r}."
+                    )
+            wrapped_async: dict[str, Callable[..., Any]] = {}
+            for name, fn in tasks.items():
+                if _is_async_callable(fn):
+                    wrapped_async[name] = fn
+                else:
+
+                    async def _require_coro(_fn: Callable[..., Any] = fn, _name: str = name) -> Any:
+                        res = _fn()
+                        if not inspect.isawaitable(res):
+                            raise TypeError(
+                                f"TraceExecutor.run(): task {_name!r} returned {type(res).__name__}, not an awaitable; "
+                                "cannot mix sync and async callables in the same TraceExecutor.run() call"
+                            )
+                        return await res
+
+                    wrapped_async[name] = _require_coro
             self._mode = "async"
             if self._async is None:
                 from frontrun.async_trace_markers import AsyncTraceExecutor
 
                 self._async = AsyncTraceExecutor(self.schedule, deadlock_timeout=self.deadlock_timeout)
-            self._async.run(tasks, timeout=_DEFAULT_ASYNC_TIMEOUT if timeout is None else timeout)
+            self._async.run(wrapped_async, timeout=_DEFAULT_ASYNC_TIMEOUT if timeout is None else timeout)
             return
 
         # All values are sync callables → use the sync dict form.
@@ -284,10 +306,14 @@ class TraceExecutor:
 
     @property
     def coordinator(self) -> ThreadCoordinator:
+        if self._mode == "async" and self._async is not None:
+            return self._async.coordinator
         return self._sync.coordinator
 
     @property
     def marker_registry(self) -> MarkerRegistry:
+        if self._mode == "async" and self._async is not None:
+            return self._async.marker_registry
         return self._sync.marker_registry
 
     @property
