@@ -8,6 +8,9 @@ on:
       - 'frontrun/**'
       - 'crates/**'
       - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build_backend.py'
       - 'Makefile'
       - 'pyproject.toml'
       - '.github/workflows/**'
@@ -16,6 +19,9 @@ on:
       - 'frontrun/**'
       - 'crates/**'
       - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build_backend.py'
       - 'Makefile'
       - 'pyproject.toml'
       - '.github/workflows/**'
@@ -35,7 +41,7 @@ jobs:
           cache-suffix: lint
 
       - name: Set up Python
-        run: uv python install 3.12
+        run: uv python install 3.14
 
       - name: Run linting and type checks
         run: make check
@@ -139,3 +145,4 @@ jobs:
         run: make test-integration-3.14
         env:
           DATABASE_URL: postgresql://postgres@localhost:5432/frontrun_test
+          FRONTRUN_XPROC_REDIS_URL: redis://127.0.0.1:16399/0

@@ -153,4 +153,4 @@ reportUnknownVariableType = false
 reportUnknownMemberType = false
 reportUnknownArgumentType = false
 venvPath = "."
-venv = ".venv-3.11"
+venv = ".venv-3.14"

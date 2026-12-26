@@ -1,5 +1,6 @@
-# Virtual environment
+# Virtual environments
 .venv/
+.venv-*/
 .env
 
 # Build artifacts
@@ -51,8 +52,9 @@ docs/_build/
 # Generated docs assets (produced at build time, not checked in)
 docs/_static/dpor_*.html
 
-# Ad-hoc DPOR exploration reports
+# Ad-hoc DPOR exploration reports and benchmark outputs
 dpor_report.html
+benchmarks/*_results.json
 
 # External repos (cloned for case study tests)
 docs/case_studies/external_repos/

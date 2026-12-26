@@ -4,14 +4,41 @@ This module is imported only by Django integration tests and has no Django
 imports at module load time; it must not be imported from global conftest.
 """
 
+from __future__ import annotations
+
+import os
+from typing import Any
+from urllib.parse import unquote, urlparse
+
 import pytest
+
+
+def _django_db_config(db_name: str) -> dict[str, Any]:
+    """Build Django's default Postgres config, honoring ``DATABASE_URL`` when set."""
+    url = os.environ.get("DATABASE_URL")
+    if not url:
+        return {"ENGINE": "django.db.backends.postgresql", "NAME": db_name}
+    parsed = urlparse(url)
+    cfg: dict[str, Any] = {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": unquote(parsed.path.lstrip("/")) or db_name,
+    }
+    if parsed.username:
+        cfg["USER"] = unquote(parsed.username)
+    if parsed.password:
+        cfg["PASSWORD"] = unquote(parsed.password)
+    if parsed.hostname:
+        cfg["HOST"] = parsed.hostname
+    if parsed.port is not None:
+        cfg["PORT"] = str(parsed.port)
+    return cfg
 
 
 def configure_django(django, settings, db_name: str) -> None:
     """Configure Django for a module without importing Django eagerly."""
     if not settings.configured:
         settings.configure(
-            DATABASES={"default": {"ENGINE": "django.db.backends.postgresql", "NAME": db_name}},
+            DATABASES={"default": _django_db_config(db_name)},
             INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth"],
             DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
         )

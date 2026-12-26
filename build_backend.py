@@ -29,6 +29,8 @@ Degradation is deliberate and quiet where a preload library is not expected:
 
 from __future__ import annotations
 
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -83,6 +85,48 @@ def _warn(message: str) -> None:
     print(f"build_backend: {message}", file=sys.stderr)
 
 
+def _resolve_io_artifact(cargo: str, lib_name: str) -> Path:
+    """Resolve the compiled ``crates/io`` release artifact path.
+
+    Honors ``CARGO_TARGET_DIR`` (via ``cargo metadata`` or env fallback) and
+    ``CARGO_BUILD_TARGET`` (cross-compilation target triple subdirectory).
+    """
+    target_dir: Path | None = None
+    try:
+        meta = subprocess.run(
+            [cargo, "metadata", "--format-version", "1", "--no-deps", "--manifest-path", str(_IO_MANIFEST)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        parsed = json.loads(meta.stdout)
+        raw_dir = parsed.get("target_directory")
+        if isinstance(raw_dir, str) and raw_dir:
+            target_dir = Path(raw_dir)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        pass
+
+    if target_dir is None:
+        env_target_dir = os.environ.get("CARGO_TARGET_DIR")
+        target_dir = Path(env_target_dir) if env_target_dir else _IO_MANIFEST.parent / "target"
+
+    build_target = os.environ.get("CARGO_BUILD_TARGET", "").strip()
+    if build_target:
+        return target_dir / build_target / "release" / lib_name
+    return target_dir / "release" / lib_name
+
+
+def _remove_stale_preload_libraries() -> None:
+    """Unlink any previously copied preload libraries so a failed build cannot package stale binaries."""
+    if not _PACKAGE_DIR.exists():
+        return
+    for stale in _PACKAGE_DIR.glob("libfrontrun_io.*"):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+
 def _compile_preload_library() -> None:
     """Compile ``crates/io`` and copy the result into the ``frontrun`` package.
 
@@ -98,14 +142,13 @@ def _compile_preload_library() -> None:
         _warn(f"crates/io sources not found at {_IO_MANIFEST}; skipping preload library build")
         return
 
+    _remove_stale_preload_libraries()
+
     cargo = shutil.which("cargo")
     if cargo is None:
         _warn("cargo not found on PATH; wheel will ship without the preload library")
         return
 
-    # crates/io is a standalone workspace, so its artifact lands under
-    # crates/io/target/release/ rather than the repo-root target dir.
-    io_dir = _IO_MANIFEST.parent
     try:
         subprocess.run(
             [cargo, "build", "--release", "--manifest-path", str(_IO_MANIFEST)],
@@ -115,7 +158,7 @@ def _compile_preload_library() -> None:
         _warn(f"failed to build crates/io ({exc}); wheel will ship without the preload library")
         return
 
-    built = io_dir / "target" / "release" / lib_name
+    built = _resolve_io_artifact(cargo, lib_name)
     if not built.exists():
         _warn(f"expected {built} after build but it is missing; wheel will ship without the preload library")
         return
