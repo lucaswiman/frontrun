@@ -100,3 +100,25 @@ def test_configure_django_parses_database_url(monkeypatch: pytest.MonkeyPatch) -
     assert db["PASSWORD"] == "pgpass"
     assert db["HOST"] == "dbhost"
     assert db["PORT"] == "5433"
+
+
+def test_build_backend_preserves_existing_preload_library_when_cargo_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When cargo is not on PATH, _compile_preload_library must not delete an existing preload library."""
+    pkg_dir = tmp_path / "frontrun"
+    pkg_dir.mkdir()
+    existing_so = pkg_dir / "libfrontrun_io.so"
+    existing_so.write_bytes(b"preexisting-elf")
+    manifest = tmp_path / "crates" / "io" / "Cargo.toml"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("[package]\nname = 'frontrun_io'\nversion = '0.0.0'\n")
+
+    monkeypatch.setattr(build_backend, "_PACKAGE_DIR", pkg_dir)
+    monkeypatch.setattr(build_backend, "_IO_MANIFEST", manifest)
+    monkeypatch.setattr(build_backend, "_preload_library_name", lambda: "libfrontrun_io.so")
+    monkeypatch.setattr(build_backend.shutil, "which", lambda _cmd: None)
+
+    build_backend._compile_preload_library()
+    assert existing_so.exists(), "existing preload library was deleted even though cargo was missing"
+    assert existing_so.read_bytes() == b"preexisting-elf"

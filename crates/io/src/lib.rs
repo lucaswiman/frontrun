@@ -1594,4 +1594,83 @@ mod tests {
         map.insert_if_gen(5, gen1, FdEntry::Tracked("file:/tmp/fresh".to_string()));
         assert_eq!(map.get(5), Some(&FdEntry::Tracked("file:/tmp/fresh".to_string())));
     }
+
+    #[test]
+    fn test_unnamed_unix_sockaddr_returns_none() {
+        // Unnamed AF_UNIX socket (e.g., socketpair / asyncio self-pipe) has
+        // addrlen == offsetof(sockaddr_un, sun_path). Must return None rather
+        // than over-merging all unnamed socketpairs into "socket:unix:".
+        let sun_path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+        let mut unnamed = vec![0u8; sun_path_offset];
+        let family_bytes = (AF_UNIX as libc::sa_family_t).to_ne_bytes();
+        let family_offset = std::mem::offset_of!(sockaddr, sa_family);
+        unnamed[family_offset..family_offset + family_bytes.len()].copy_from_slice(&family_bytes);
+        assert_eq!(
+            sockaddr_to_resource(unnamed.as_ptr() as *const sockaddr, unnamed.len() as socklen_t),
+            None
+        );
+    }
+
+    #[test]
+    fn test_pipe_writes_concurrent_large_lines_are_atomic() {
+        // Concurrent writes exceeding POSIX PIPE_BUF and the 64 KiB Linux pipe
+        // capacity must be serialized so partial writes never interleave mid-record.
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (fds[0], fds[1]);
+
+        let num_threads = 4usize;
+        let writes_per_thread = 6usize;
+        let payload_len = 80_000usize; // > 64 KiB Linux pipe buffer -> guaranteed partial writes!
+
+        let reader = std::thread::spawn(move || {
+            // Brief delay lets multiple writers fill the pipe and block on partial writes.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let mut all = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = unsafe { libc::read(rfd, chunk.as_mut_ptr() as *mut c_void, chunk.len()) };
+                if n <= 0 {
+                    break;
+                }
+                all.extend_from_slice(&chunk[..n as usize]);
+            }
+            unsafe { libc::close(rfd) };
+            String::from_utf8(all).expect("valid utf-8 pipe output")
+        });
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(num_threads));
+        let mut handles = Vec::new();
+        for t in 0..num_threads {
+            let b = barrier.clone();
+            let marker = (b'A' + t as u8) as char;
+            let body: String = std::iter::repeat_n(marker, payload_len).collect();
+            handles.push(std::thread::spawn(move || {
+                let line = format!("write\t{t}\t{t}\t{body}\n");
+                b.wait();
+                for _ in 0..writes_per_thread {
+                    write_to_fd(wfd, line.as_bytes());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        unsafe { libc::close(wfd) };
+
+        let output = reader.join().unwrap();
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), num_threads * writes_per_thread);
+        for line in lines {
+            let parts: Vec<&str> = line.split('\t').collect();
+            assert_eq!(parts.len(), 4, "corrupted/interleaved line: len={}", line.len());
+            let tid: usize = parts[1].parse().expect("numeric tid");
+            let expected_char = (b'A' + tid as u8) as char;
+            assert_eq!(parts[3].len(), payload_len);
+            assert!(
+                parts[3].bytes().all(|b| b == expected_char as u8),
+                "line body interleaved with another thread's bytes"
+            );
+        }
+    }
 }

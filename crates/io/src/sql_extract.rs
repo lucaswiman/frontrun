@@ -321,4 +321,17 @@ mod tests {
         buf2.extend_from_slice(&2u16.to_be_bytes());
         assert_eq!(extract_pg_query(&buf2), None);
     }
+
+    #[test]
+    fn test_coalesced_pg_messages_not_silently_truncated_to_first() {
+        // Coalesced buffer containing Q("BEGIN") + Q("UPDATE accounts SET balance = 0").
+        // Single-query extraction returning only "BEGIN" would silently drop the UPDATE!
+        let mut buf = make_simple_query("BEGIN");
+        buf.extend_from_slice(&make_simple_query("UPDATE accounts SET balance = 0"));
+        assert_eq!(
+            extract_pg_query(&buf),
+            None,
+            "extract_pg_query must not return only the first message of a coalesced multi-message buffer"
+        );
+    }
 }

@@ -182,3 +182,51 @@ impl Default for ObjectState {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vv::VersionVec;
+
+    /// Second-pass regression (#13): updating `span.first` on an out-of-order
+    /// pinned report at `span.first.path_id` must NOT discard `span.last`.
+    #[test]
+    fn test_record_access_span_preserves_last_on_out_of_order_first_update() {
+        let mut state = ObjectState::new();
+        let vv0 = VersionVec::new(2);
+        let mut vv2 = VersionVec::new(2);
+        vv2.increment(0);
+
+        state.record_access_span(Access::new(0, vv0.clone(), 0), AccessKind::Read);
+        state.record_access_span(Access::new(2, vv2, 0), AccessKind::Read);
+        // Out-of-order delayed report pinned to path_id=0 arrives after path_id=2.
+        state.record_access_span(Access::new(0, vv0, 0), AccessKind::Read);
+
+        let deps = state.dependent_accesses(AccessKind::Write, 1);
+        let pids: Vec<usize> = deps.iter().map(|a| a.path_id).collect();
+        assert!(
+            pids.contains(&2),
+            "span.last (path_id=2) must not be wiped out by pinned report at path_id=0; got {pids:?}"
+        );
+    }
+
+    /// Second-pass regression (MEDIUM #7f): `record_access` must not overwrite
+    /// a newer `path_id` when an out-of-order pinned report arrives with an older `path_id`.
+    #[test]
+    fn test_record_access_ignores_older_path_id() {
+        let mut state = ObjectState::new();
+        let mut vv2 = VersionVec::new(2);
+        vv2.increment(0);
+        let vv0 = VersionVec::new(2);
+
+        state.record_access(Access::new(2, vv2, 0), AccessKind::Write);
+        state.record_access(Access::new(0, vv0, 0), AccessKind::Write);
+
+        let deps = state.dependent_accesses(AccessKind::Read, 1);
+        assert_eq!(
+            deps.first().map(|a| a.path_id),
+            Some(2),
+            "older out-of-order path_id=0 must not overwrite newer path_id=2"
+        );
+    }
+}

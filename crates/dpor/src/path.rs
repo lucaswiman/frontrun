@@ -1775,4 +1775,69 @@ mod tests {
             "add_conservative_wakeup should stop at pos 2 where T2 is already in wakeup"
         );
     }
+
+    /// Second-pass regression (#11): `propagate_sleep` must wake a sleeping
+    /// synchronizing step (e.g. LockAttempt with active_accesses={lock_L: Write})
+    /// when `prev` executes a synchronizing step (e.g. LockRelease with empty
+    /// active_accesses).
+    #[test]
+    fn test_propagate_sleep_wakes_sync_step_with_accesses_on_sync() {
+        use crate::access::AccessKind;
+        let mut path = Path::new(None, SearchStrategy::Dfs);
+
+        // Exec 1: T0 runs LockAttempt(L, acquired=false) -> sync + Write(lock_L)
+        assert_eq!(path.schedule(&[0, 1], 0, 2), Some(0));
+        path.record_access(0, 999, AccessKind::Write);
+        path.mark_synchronization(0);
+        assert_eq!(path.schedule(&[1], 1, 2), Some(1));
+        path.mark_synchronization(1);
+        path.insert_wakeup(0, 1);
+        assert!(path.step());
+
+        // Exec 2: T1 runs LockRelease(L) -> sync with empty active_accesses.
+        // T0 is in branch[0].sleep with synchronization=true AND non-empty steps.
+        assert_eq!(path.schedule(&[0, 1], 0, 2), Some(1));
+        path.mark_synchronization(0);
+        assert_eq!(path.schedule(&[0], 0, 2), Some(0));
+
+        assert!(
+            !path.branches[1].propagated_sleep_steps.contains_key(&0),
+            "T0's synchronizing LockAttempt must wake across T1's synchronizing LockRelease"
+        );
+    }
+
+    /// Second-pass regression (MEDIUM #6): `bit_reversal_index` must yield a
+    /// full permutation over `n` consecutive calls for non-power-of-two `n = 5`.
+    #[test]
+    fn test_bit_reversal_non_power_of_two_five_full_permutation() {
+        let mut seen = Vec::new();
+        for step in 0..5u64 {
+            seen.push(bit_reversal_index(step, 0, 5));
+        }
+        let mut sorted = seen.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            vec![0, 1, 2, 3, 4],
+            "bit_reversal_index(step, 0, 5) must cover all 5 indices without duplicates, got {seen:?}"
+        );
+    }
+
+    /// Second-pass regression (MEDIUM #4): `compute_notdep` must treat
+    /// `e_branch.synchronization` as non-commuting with `e_prime`.
+    #[test]
+    fn test_compute_notdep_respects_e_branch_synchronization() {
+        use crate::access::AccessKind;
+        let mut path = Path::new(None, SearchStrategy::Dfs);
+        assert_eq!(path.schedule(&[0, 1], 0, 2), Some(0));
+        path.mark_synchronization(0);
+        assert_eq!(path.schedule(&[1], 1, 2), Some(1));
+        path.record_access(1, 50, AccessKind::Write);
+
+        let (_notdep, commute) = path.compute_notdep(0, 1, 1);
+        assert!(
+            !commute,
+            "compute_notdep must not report commute=true when e_branch performed a synchronization op"
+        );
+    }
 }

@@ -1650,4 +1650,81 @@ mod tests {
             );
         }
     }
+
+    /// Second-pass regression (#12): bounded DPOR must still reverse an
+    /// `inline_skipped` (resource-grouped) race when `notdep[0]` fits within
+    /// `preemption_bound` but `notdep[1..]` exceeds it.
+    #[test]
+    fn test_bounded_inline_skipped_race_reverses_when_notdep_tail_exceeds_bound() {
+        const UNRELATED: u64 = 1;
+        const TABLE_A: u64 = 10;
+        const TABLE_B: u64 = 20;
+        const GROUP_A: u64 = 100;
+        const GROUP_B: u64 = 200;
+
+        let mut engine = DporEngine::new(3, Some(1), 500, None, SearchStrategy::Dfs);
+        engine.register_resource_group(TABLE_A, GROUP_A);
+        engine.register_resource_group(TABLE_B, GROUP_B);
+
+        let mut orders = Vec::new();
+        let mut exec_num = 0usize;
+        loop {
+            let mut exec = engine.begin_execution();
+            let mut pcs = [0usize; 3];
+            let mut flag = false;
+            let mut order_a = Vec::new();
+            while let Some(tid) = engine.schedule(&mut exec) {
+                match (tid, pcs[tid]) {
+                    (0, 0) => {
+                        engine.process_access(&mut exec, 0, UNRELATED, AccessKind::Write);
+                        pcs[0] = 1;
+                    }
+                    (0, 1) => {
+                        engine.process_synced_io_access(&mut exec, 0, TABLE_A, AccessKind::Write);
+                        order_a.push(0);
+                        pcs[0] = 2;
+                        exec.finish_thread(0);
+                    }
+                    (1, 0) => {
+                        engine.process_synced_io_access(&mut exec, 1, TABLE_B, AccessKind::Write);
+                        pcs[1] = 1;
+                        // In exec 0 only, schedule T2 next (preemption 1 at pos 3) while
+                        // T1 is still runnable. On replay of notdep=[1, 2] at pos 1, pos 1
+                        // chooses T1 (p=1, still runnable), so notdep[1]=T2 at pos 2 needs
+                        // p=2 > bound=1 and gets dropped by retain_roots. T1 then sets
+                        // `flag = true` at pcs[1]=1, causing T2 to skip TABLE_A and erasing
+                        // the race — so [2, 0] (which needs only 1 preemption) is missed!
+                        if exec_num == 0 && pcs[2] == 0 {
+                            engine.prefer_next_thread(2);
+                        }
+                    }
+                    (1, 1) => {
+                        flag = true;
+                        engine.process_access(&mut exec, 1, UNRELATED + 1, AccessKind::Write);
+                        pcs[1] = 2;
+                        exec.finish_thread(1);
+                    }
+                    (2, 0) => {
+                        if !flag {
+                            engine.process_synced_io_access(&mut exec, 2, TABLE_A, AccessKind::Write);
+                            order_a.push(2);
+                        }
+                        pcs[2] = 1;
+                        exec.finish_thread(2);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            orders.push(order_a);
+            exec_num += 1;
+            if !engine.next_execution_after(&exec) {
+                break;
+            }
+        }
+
+        assert!(
+            orders.contains(&vec![2, 0]),
+            "bounded DPOR (bound=1) must reverse grouped race [0, 2] to [2, 0]; got {orders:?}"
+        );
+    }
 }
