@@ -5,14 +5,15 @@
 //! **Paper ref**: Abdulla et al., "Source Sets: A Foundation for Optimal
 //! Dynamic Partial Order Reduction", JACM 2017.
 //!
-//! **Current algorithm**: Race detection is performed during execution
-//! (Algorithm 1 style, JACM'17 p.16 lines 5-9), not deferred to maximal
-//! executions (Algorithm 2 style, p.24 lines 1-6). Happens-before is tracked
+//! **Current algorithm**: Deferred race detection (Algorithm 2 style,
+//! JACM'17 p.24 lines 1-6): races are collected during execution as
+//! `PendingRace` entries and processed in `advance()`, where the full trace
+//! is available for computing `notdep` sequences. Happens-before is tracked
 //! via vector clocks (Section 10, JACM'17 p.34-35).
 
 use std::collections::HashMap;
 
-use crate::access::{Access, AccessKind, AccessOrigin};
+use crate::access::{Access, AccessKind};
 use crate::object::{ObjectId, ObjectState};
 use crate::path::{Path, PendingRace, SearchStrategy, TraceStatus};
 use crate::thread::Thread;
@@ -44,6 +45,7 @@ pub struct Execution {
     pub active_thread: usize,
     pub lock_release_vv: HashMap<u64, VersionVec>,
     pub aborted: bool,
+    pub truncated: bool,
     pub schedule_trace: Vec<usize>,
 }
 
@@ -55,6 +57,7 @@ impl Execution {
             active_thread: 0,
             lock_release_vv: HashMap::new(),
             aborted: false,
+            truncated: false,
             schedule_trace: Vec::new(),
         }
     }
@@ -76,13 +79,6 @@ impl Execution {
         self.threads.iter().filter(|t| t.is_runnable()).map(|t| t.id).collect()
     }
 }
-
-/// The main DPOR engine.
-///
-/// Uses deferred race detection (Algorithm 2 style, JACM'17 p.24 lines 1-6):
-/// races are collected during execution as `PendingRace` entries and processed
-/// at maximal executions (in `next_execution()`), where the full trace is
-/// available for computing notdep sequences.
 
 /// A lock release event recorded during execution for deferred backtracking.
 #[derive(Clone, Debug)]
@@ -115,6 +111,12 @@ struct DeferredLockAttempt {
     acquired: bool,
 }
 
+/// The main DPOR engine.
+///
+/// Uses deferred race detection (Algorithm 2 style, JACM'17 p.24 lines 1-6):
+/// races are collected during execution as `PendingRace` entries and processed
+/// at maximal executions (in `advance()`), where the full trace is available
+/// for computing `notdep` sequences.
 pub struct DporEngine {
     pub path: Path,
     num_threads: usize,
@@ -185,6 +187,7 @@ impl DporEngine {
         }
         if self.path.current_position() >= self.max_branches {
             execution.aborted = true;
+            execution.truncated = true;
             return None;
         }
         let preferred = self.preferred_thread;
@@ -204,15 +207,66 @@ impl DporEngine {
         self.preferred_thread = Some(thread_id);
     }
 
+    /// Shared implementation for all access-recording entry points.
+    #[allow(clippy::too_many_arguments)]
+    fn record_access_impl(
+        &mut self,
+        execution: &mut Execution,
+        thread_id: usize,
+        object_id: ObjectId,
+        kind: AccessKind,
+        current_path_id: usize,
+        use_io_vv: bool,
+        span_recording: bool,
+        check_resource_group: bool,
+        is_attribute_race: bool,
+    ) {
+        let current_vv = if use_io_vv {
+            execution.threads[thread_id].io_vv.clone()
+        } else {
+            execution.threads[thread_id].dpor_vv.clone()
+        };
+
+        let object_state = execution.objects.entry(object_id).or_default();
+        let has_group = check_resource_group && self.has_resource_group(object_id);
+        let path = &self.path;
+        let resource_groups = &self.resource_groups;
+        let pending_races = &mut self.pending_races;
+
+        object_state.for_each_dependent_access(kind, thread_id, |prev_access| {
+            if !prev_access.happens_before(&current_vv) {
+                let skip_inline = has_group
+                    && path.has_cross_group_intermediates(
+                        prev_access.path_id,
+                        current_path_id,
+                        resource_groups,
+                    );
+                pending_races.push(PendingRace {
+                    prev_path_id: prev_access.path_id,
+                    current_path_id,
+                    thread_id,
+                    race_object: Some(object_id),
+                    inline_skipped: skip_inline,
+                    is_attribute_race,
+                });
+            }
+        });
+
+        let access = Access::new(current_path_id, current_vv, thread_id);
+        if span_recording {
+            object_state.record_access_span(access, kind);
+        } else {
+            object_state.record_access(access, kind);
+        }
+
+        // Record access for sleep set independence checks.
+        self.path.record_access(current_path_id, object_id, kind);
+    }
+
     /// Report a shared memory access and detect races.
     ///
-    /// Collect races as accesses arrive. Backtracking uses the completed trace
-    /// so late access and synchronization reports are visible.
-    ///
-    /// The inline insertion ensures correctness (no races are dropped due to
-    /// notdep feasibility issues). The deferred notdep processing adds multi-step
-    /// wakeup sequences that can reduce redundant exploration by guiding through
-    /// independent intermediate events.
+    /// Collect races as accesses arrive. Backtracking runs in `advance()` on
+    /// the completed trace so late access and synchronization reports are visible.
     pub fn process_access(
         &mut self,
         execution: &mut Execution,
@@ -236,42 +290,23 @@ impl DporEngine {
         kind: AccessKind,
         current_path_id: usize,
     ) {
-        let current_dpor_vv = execution.threads[thread_id].dpor_vv.clone();
-
-        let object_state = execution.objects.entry(object_id).or_insert_with(ObjectState::new);
-
-        for prev_access in object_state.dependent_accesses(kind, thread_id) {
-            if !prev_access.happens_before(&current_dpor_vv) {
-                self.pending_races.push(PendingRace {
-                    prev_path_id: prev_access.path_id,
-                    current_path_id,
-                    thread_id,
-                    race_object: Some(object_id),
-                    inline_skipped: false,
-                    is_attribute_race: true,
-                });
-            }
-        }
-
-        let access = Access::new(current_path_id, current_dpor_vv, thread_id, AccessOrigin::PythonMemory);
-        object_state.record_access(access, kind);
-
-        // Record access for sleep set independence checks.
-        self.path.record_access(current_path_id, object_id, kind, AccessOrigin::PythonMemory);
+        self.record_access_impl(
+            execution,
+            thread_id,
+            object_id,
+            kind,
+            current_path_id,
+            false,
+            false,
+            false,
+            true,
+        );
     }
 
     /// Like [`process_access`] but uses span recording semantics (keeps the
     /// earliest *and* latest access per thread rather than only the latest).
     /// Uses the regular `dpor_vv` for happens-before computation, so
     /// lock-based synchronization is still respected.
-    ///
-    /// This is useful for container-level access keys (`__cmethods__`) and
-    /// for names a thread loads repeatedly (`LOAD_GLOBAL`, `LOAD_DEREF`,
-    /// `FOR_ITER`).  The first position lets DPOR insert into the wakeup tree
-    /// at the earliest point, enabling exploration of interleavings where
-    /// another thread runs between the first and subsequent accesses; the
-    /// last position keeps the trailing access racing with other threads'
-    /// writes, which keeping only the first would silently drop.
     pub fn process_first_access(
         &mut self,
         execution: &mut Execution,
@@ -293,40 +328,23 @@ impl DporEngine {
         kind: AccessKind,
         current_path_id: usize,
     ) {
-        let current_dpor_vv = execution.threads[thread_id].dpor_vv.clone();
-
-        let object_state = execution.objects.entry(object_id).or_insert_with(ObjectState::new);
-
-        for prev_access in object_state.dependent_accesses(kind, thread_id) {
-            if !prev_access.happens_before(&current_dpor_vv) {
-                self.pending_races.push(PendingRace {
-                    prev_path_id: prev_access.path_id,
-                    current_path_id,
-                    thread_id,
-                    race_object: Some(object_id),
-                    inline_skipped: false,
-                    is_attribute_race: false,
-                });
-            }
-        }
-
-        let access = Access::new(current_path_id, current_dpor_vv, thread_id, AccessOrigin::PythonMemory);
-        object_state.record_access_span(access, kind);
-
-        self.path.record_access(current_path_id, object_id, kind, AccessOrigin::PythonMemory);
+        self.record_access_impl(
+            execution,
+            thread_id,
+            object_id,
+            kind,
+            current_path_id,
+            false,
+            true,
+            false,
+            false,
+        );
     }
 
     /// Like [`process_access`] but uses `dpor_vv` (lock-aware) with
-    /// `record_access_span` recording semantics.  Intended for I/O
-    /// operations that go through Python-level code (Redis, SQL) where
-    /// Python locks are tracked by `report_sync` and should be respected.
-    ///
-    /// When the object has a registered resource group (via
-    /// [`register_resource_group`]), inline wakeup insertion is skipped.
-    /// Races are still collected as `PendingRace` entries for deferred
-    /// notdep processing at the end of the execution. This prevents
-    /// backtrack explosion from intermediate operations on unrelated
-    /// tables (Defect #15).
+    /// `record_access_span` recording semantics. Intended for I/O operations
+    /// that go through Python-level code (Redis, SQL) where Python locks are
+    /// tracked by `report_sync` and should be respected.
     pub fn process_synced_io_access(
         &mut self,
         execution: &mut Execution,
@@ -335,52 +353,23 @@ impl DporEngine {
         kind: AccessKind,
     ) {
         let current_path_id = self.path.current_position().saturating_sub(1);
-        let current_dpor_vv = execution.threads[thread_id].dpor_vv.clone();
-
-        let object_state = execution.objects.entry(object_id).or_insert_with(ObjectState::new);
-
-        // Check if races on this object involve intermediate accesses
-        // from different resource groups. When true, we skip inline wakeup
-        // and rely on deferred notdep processing to provide multi-step
-        // guidance. This avoids backtrack explosion from intermediate
-        // operations on unrelated tables (Defect #15).
-        let has_group = self.has_resource_group(object_id);
-
-        for prev_access in object_state.dependent_accesses(kind, thread_id) {
-            if !prev_access.happens_before(&current_dpor_vv) {
-                // Check if there are intermediate accesses from different
-                // resource groups between this race pair. If so, skip inline
-                // wakeup to avoid explosion. If not (same group or no
-                // intermediates from other groups), do inline as normal.
-                let skip_inline = has_group
-                    && self.path.has_cross_group_intermediates(
-                        prev_access.path_id,
-                        current_path_id,
-                        &self.resource_groups,
-                    );
-                self.pending_races.push(PendingRace {
-                    prev_path_id: prev_access.path_id,
-                    current_path_id,
-                    thread_id,
-                    race_object: Some(object_id),
-                    inline_skipped: skip_inline,
-                    is_attribute_race: false,
-                });
-            }
-        }
-
-        let access = Access::new(current_path_id, current_dpor_vv, thread_id, AccessOrigin::IoDirect);
-        object_state.record_access_span(access, kind);
-
-        self.path.record_access(current_path_id, object_id, kind, AccessOrigin::IoDirect);
+        self.record_access_impl(
+            execution,
+            thread_id,
+            object_id,
+            kind,
+            current_path_id,
+            false,
+            true,
+            true,
+            false,
+        );
     }
 
     /// Like [`process_access`] but uses the thread's `io_vv` instead of
-    /// `dpor_vv`.  Because `io_vv` does not include lock-based
-    /// happens-before edges, I/O accesses from different threads always
-    /// appear potentially concurrent — even when they occur inside
-    /// separate lock acquisitions.  This lets DPOR explore interleavings
-    /// around file/socket operations and catch TOCTOU races.
+    /// `dpor_vv`. Because `io_vv` does not include lock-based happens-before
+    /// edges, I/O accesses from different threads always appear potentially
+    /// concurrent — even when they occur inside separate lock acquisitions.
     pub fn process_io_access(
         &mut self,
         execution: &mut Execution,
@@ -389,14 +378,10 @@ impl DporEngine {
         kind: AccessKind,
     ) {
         let current_path_id = self.path.current_position().saturating_sub(1);
-        self.process_io_access_at(execution, thread_id, object_id, kind, current_path_id, AccessOrigin::IoDirect);
+        self.process_io_access_at(execution, thread_id, object_id, kind, current_path_id);
     }
 
-    /// Like [`process_io_access`] but uses a specific `path_id` and explicit
-    /// `origin` instead of the current path position.  Used by [`process_sync`]
-    /// for lock events which must be attributed to the thread's last scheduling
-    /// point, not the live path position (which may have been advanced by
-    /// another thread on free-threaded Python).
+    /// Like [`process_io_access`] but uses a specific `path_id`.
     fn process_io_access_at(
         &mut self,
         execution: &mut Execution,
@@ -404,60 +389,31 @@ impl DporEngine {
         object_id: ObjectId,
         kind: AccessKind,
         current_path_id: usize,
-        origin: AccessOrigin,
     ) {
-        let current_io_vv = execution.threads[thread_id].io_vv.clone();
-
-        let object_state = execution.objects.entry(object_id).or_insert_with(ObjectState::new);
-
-        for prev_access in object_state.dependent_accesses(kind, thread_id) {
-            if !prev_access.happens_before(&current_io_vv) {
-                self.pending_races.push(PendingRace {
-                    prev_path_id: prev_access.path_id,
-                    current_path_id,
-                    thread_id,
-                    race_object: Some(object_id),
-                    inline_skipped: false,
-                    is_attribute_race: false,
-                });
-            }
-        }
-
-        let access = Access::new(current_path_id, current_io_vv, thread_id, origin);
-        // io_vv deliberately omits lock happens-before edges. Keep both
-        // endpoints so another actor can also run before a repeated acquire.
-        object_state.record_access_span(access, kind);
-
-        self.path.record_access(current_path_id, object_id, kind, origin);
+        self.record_access_impl(
+            execution,
+            thread_id,
+            object_id,
+            kind,
+            current_path_id,
+            true,
+            true,
+            false,
+            false,
+        );
     }
 
-    /// Process a synchronization event (lock acquire/release, thread spawn/join).
+    /// Process a synchronization event (lock acquire/release, thread spawn/join)
+    /// with an optional explicit `path_id` for lock events.
     ///
-    /// Updates vector clocks to establish happens-before edges.
-    /// Paper: Definition 3.2 properties 1-7 (JACM'17 p.12-13) define valid
-    /// happens-before assignments. Lock acquire/release create edges via
-    /// vector clock joins; thread spawn/join do the same.
+    /// Updates vector clocks to establish happens-before edges (JACM'17 Def 3.2).
+    /// Lock acquire/release create edges via vector clock joins; thread spawn/join
+    /// establish causal ordering between parent and child.
     ///
-    /// **Lock handling**: The paper's Algorithms 3-4 (JACM'17 p.27-28) handle
-    /// locks by relaxing Assumption 3.1 (processes can disable each other).
-    /// Our approach is different: we use a separate `io_vv` vector clock that
-    /// omits lock HB edges, making lock operations always appear concurrent
-    /// for wakeup tree insertion. This is conservative (may over-explore)
-    /// but catches multi-lock races that pure HB-based tracking would miss.
-    /// Process a synchronization event with an explicit `path_id` for lock events.
-    ///
-    /// The `path_id` parameter pins lock-related I/O accesses to a specific
-    /// scheduling step: the one the reporting thread is *executing* when the
-    /// event happens (the scheduler snapshots it before advancing the engine
-    /// at each scheduling point).  The thread's own next scheduling point has
-    /// usually already committed the following transition by the time the
-    /// event is reported -- and on free-threaded Python another thread may
-    /// have advanced `path.pos` further still -- so the live position would
-    /// attribute the event one step late, after the lock is already held
-    /// (defect #22).
-    ///
-    /// When `path_id` is `None`, the current `path.current_position()` is used
-    /// (correct only when nothing has been scheduled since the event's step).
+    /// The `path_id` parameter pins lock-related I/O accesses to the scheduling
+    /// step the reporting thread is executing when the event happens. When
+    /// `path_id` is `None`, the current `path.current_position().saturating_sub(1)`
+    /// is used.
     pub fn process_sync(
         &mut self,
         execution: &mut Execution,
@@ -470,13 +426,10 @@ impl DporEngine {
         match event {
             SyncEvent::LockAcquire { lock_id } => {
                 if let Some(release_vv) = execution.lock_release_vv.get(&lock_id) {
-                    let release_vv = release_vv.clone();
-                    execution.threads[thread_id].dpor_vv.join(&release_vv);
+                    execution.threads[thread_id].dpor_vv.join(release_vv);
                 }
                 let lock_obj_id = lock_id ^ Self::LOCK_OBJECT_XOR;
-                self.process_io_access_at(
-                    execution, thread_id, lock_obj_id, AccessKind::Write, pid, AccessOrigin::LockSynthetic,
-                );
+                self.process_io_access_at(execution, thread_id, lock_obj_id, AccessKind::Write, pid);
                 // Record for deferred lock release backtracking.
                 self.deferred_lock_acquires.push(DeferredLockAcquire {
                     thread_id,
@@ -485,20 +438,9 @@ impl DporEngine {
             }
             SyncEvent::LockAttempt { lock_id, acquired } => {
                 if !acquired {
-                    // A failed trylock is still an operation on the lock:
-                    // give it a synthetic Write access so it races with
-                    // other threads' acquires (exploring the success branch
-                    // via the ordinary race-reversal machinery).  Successful
-                    // attempts already get this access from the accompanying
-                    // LockAcquire event.
                     let lock_obj_id = lock_id ^ Self::LOCK_OBJECT_XOR;
-                    self.process_io_access_at(
-                        execution, thread_id, lock_obj_id, AccessKind::Write, pid, AccessOrigin::LockSynthetic,
-                    );
+                    self.process_io_access_at(execution, thread_id, lock_obj_id, AccessKind::Write, pid);
                 }
-                // Record for deferred release→attempt backtracking (both
-                // outcomes): a later release of this lock must explore the
-                // ordering where the attempt happens while the lock is held.
                 self.deferred_lock_attempts.push(DeferredLockAttempt {
                     thread_id,
                     path_id: pid,
@@ -510,29 +452,9 @@ impl DporEngine {
                 let vv = execution.threads[thread_id].dpor_vv.clone();
                 execution.lock_release_vv.insert(lock_id, vv);
                 // Publish the pre-release clock, then advance the releaser's
-                // local epoch.  An acquirer joins only the published prefix;
-                // accesses performed by the releaser after this release (but
-                // before its next scheduler hand-off) must remain concurrent
-                // with the acquirer's post-wake accesses.
+                // local epoch so post-release accesses remain concurrent with
+                // the acquirer's post-wake accesses.
                 execution.threads[thread_id].dpor_vv.increment(thread_id);
-                // Lock-aware DPOR: release does NOT create an io_vv access.
-                //
-                // Previous approach: separate virtual objects for acquire/release,
-                // both as Write via io_vv.  This created TWO independent race
-                // dimensions per lock, causing overcounting (e.g. 3 traces
-                // instead of 2 for N=2 threads with a single lock).
-                //
-                // New approach: acquire-acquire races (via LOCK_OBJECT_XOR) handle
-                // lock ordering.  For multi-lock bugs (where thread T releases
-                // lock_a then acquires lock_b), we use DEFERRED release
-                // backtracking: at the end of the execution, we check if any
-                // thread released a lock then later acquired another.  If so, we
-                // insert backtracks at the release position, enabling another
-                // thread to interleave between the two critical sections.
-                //
-                // This is precise: single-lock tests get no release backtracks
-                // (thread doesn't acquire after releasing), while multi-lock
-                // tests get exactly the backtracks needed for bug detection.
                 self.deferred_lock_releases.push(DeferredLockRelease {
                     thread_id,
                     path_id: pid,
@@ -550,21 +472,13 @@ impl DporEngine {
                 let parent_io_vv = execution.threads[thread_id].io_vv.clone();
                 execution.threads[child_thread].dpor_vv.join(&parent_dpor_vv);
                 execution.threads[child_thread].io_vv.join(&parent_io_vv);
+                // Advance the parent's clocks after publishing the pre-spawn
+                // prefix so post-spawn parent accesses remain concurrent with
+                // the child thread.
+                execution.threads[thread_id].dpor_vv.increment(thread_id);
+                execution.threads[thread_id].io_vv.increment(thread_id);
             }
         }
-    }
-
-    /// Advance to the next execution.
-    ///
-    /// Processes deferred races from the just-completed execution by computing
-    /// notdep sequences and inserting them into wakeup trees, then steps the
-    /// exploration tree to find the next unexplored path.
-    ///
-    /// Paper ref: Algorithm 2 (JACM'17 p.24):
-    ///   Lines 1-6: process races at maximal execution → compute notdep → insert wut
-    ///   Lines 14-20: step the exploration tree (pick next from wakeup tree)
-    pub fn next_execution(&mut self) -> bool {
-        self.advance(None)
     }
 
     /// Use a completed run to validate the cached footprints of sleeping actors.
@@ -573,9 +487,14 @@ impl DporEngine {
     }
 
     fn advance(&mut self, execution: Option<&Execution>) -> bool {
+        self.preferred_thread = None;
         self.executions_completed += 1;
         if let Some(max) = self.max_executions {
             if self.executions_completed >= max {
+                self.pending_races.clear();
+                self.deferred_lock_releases.clear();
+                self.deferred_lock_acquires.clear();
+                self.deferred_lock_attempts.clear();
                 return false;
             }
         }
@@ -586,25 +505,12 @@ impl DporEngine {
         for race in &races {
             if !race.inline_skipped {
                 self.path.insert_race_wakeup(
-                    race.prev_path_id, race.current_path_id, race.thread_id, race.race_object
+                    race.prev_path_id, race.current_path_id, race.thread_id
                 );
             }
         }
         self.path.process_deferred_races(&races);
 
-        // Lock-aware DPOR: deferred release backtracking.
-        //
-        // For each lock release where the releasing thread later acquires
-        // another lock, insert backtrack opportunities for other runnable
-        // threads at the release position.  This is the key mechanism for
-        // detecting multi-lock atomicity bugs: it allows another thread to
-        // run between a thread's two critical sections.
-        //
-        // This is DEFERRED (not inline during execution) so that we only
-        // insert backtracks when we can confirm the thread continued to
-        // another lock acquire.  For single-lock programs, no thread does
-        // acquire-after-release, so no backtracks are inserted — giving
-        // exact trace counts.
         self.process_deferred_lock_releases();
 
         self.path.previous_trace_status = (0..self.num_threads).map(|tid| {
@@ -620,7 +526,7 @@ impl DporEngine {
     /// Process deferred lock releases for inter-critical-section backtracking.
     ///
     /// For each lock release by thread T, check if T later acquired any lock
-    /// in this execution.  If so, insert backtrack opportunities at the release
+    /// in this execution. If so, insert backtrack opportunities at the release
     /// position for all other runnable threads, enabling exploration of
     /// interleavings between T's critical sections.
     fn process_deferred_lock_releases(&mut self) {
@@ -628,54 +534,36 @@ impl DporEngine {
         let acquires = std::mem::take(&mut self.deferred_lock_acquires);
         let attempts = std::mem::take(&mut self.deferred_lock_attempts);
 
-        // Attribution: every lock event's `path_id` is the scheduling step the
-        // reporting thread was *executing* when the event physically happened
-        // (the scheduler pins it before advancing the engine; see
-        // `DporScheduler._pin_sync_events_to_current_step`).  So a release at
-        // `r` completes inside step `r`, and "right after the release" is the
-        // step `r + 1`, while "before the release" is `r` itself.
+        let mut max_acquire_by_thread: Vec<Option<usize>> = vec![None; self.num_threads];
+        for acq in &acquires {
+            if let Some(slot) = max_acquire_by_thread.get_mut(acq.thread_id) {
+                *slot = Some(slot.map_or(acq.path_id, |prev| prev.max(acq.path_id)));
+            }
+        }
+
         for release in &releases {
-            let has_later_acquire = acquires.iter().any(|acq| {
-                acq.thread_id == release.thread_id && acq.path_id > release.path_id
-            });
+            let has_later_acquire = max_acquire_by_thread
+                .get(release.thread_id)
+                .copied()
+                .flatten()
+                .is_some_and(|max_pid| max_pid > release.path_id);
             if has_later_acquire {
-                // Insert backtrack for each other runnable thread at the
-                // step following the release, i.e. between the releaser's two
-                // critical sections.
                 let pid = release.path_id + 1;
                 for tid in 0..self.num_threads {
                     if tid != release.thread_id {
-                        self.path.insert_wakeup(pid, tid, None);
+                        self.path.insert_wakeup(pid, tid);
                     }
                 }
             }
 
-            // Trylock-aware backtracking: if another thread performed a
-            // non-blocking acquire attempt of the SAME lock after this
-            // release, reverse the (release, attempt) pair — schedule the
-            // attempting thread at the release position, where its trylock
-            // fails and the failure branch executes.  A blocking acquire
-            // would merely wait there (pointless to explore, hence the
-            // acquire-only rule above), but a trylock failure is observable
-            // behavior: e.g. the lost-wakeup pattern
-            //   q.append(x); if not lock.acquire(blocking=False): return
-            // silently drops x when the attempt lands inside the holder's
-            // critical section after its final queue-empty check.
             for attempt in &attempts {
                 if attempt.lock_id == release.lock_id
                     && attempt.thread_id != release.thread_id
                 {
                     if attempt.path_id > release.path_id {
-                        // Preempt the holder at the release's own step, i.e.
-                        // BEFORE the release actually happens, so the attempt
-                        // lands while the lock is still held.
-                        self.path.insert_wakeup(release.path_id, attempt.thread_id, None);
+                        self.path.insert_wakeup(release.path_id, attempt.thread_id);
                     } else if !attempt.acquired {
-                        // Explored-clock timeouts are represented as a failed
-                        // attempt by the clock actor.  When the timeout ran
-                        // first, seed the reverse order at that exact branch:
-                        // let the holder release before the deadline fires.
-                        self.path.insert_wakeup(attempt.path_id, release.thread_id, None);
+                        self.path.insert_wakeup(attempt.path_id, release.thread_id);
                     }
                 }
             }
@@ -786,7 +674,8 @@ mod tests {
     #[test]
     fn test_single_access_trace_counts() {
         use AccessKind::{Read as R, Write as W};
-        let cases: &[(&str, &[(ObjectId, AccessKind)], u64)] = &[
+        type TraceCountCase<'a> = (&'a str, &'a [(ObjectId, AccessKind)], u64);
+        let cases: &[TraceCountCase<'_>] = &[
             ("independent writes", &[(0, W), (1, W)], 1),
             ("independent reads", &[(1, R), (1, R)], 1),
             ("two writers", &[(1, W), (1, W)], 2),
@@ -851,16 +740,16 @@ mod tests {
         }
 
         let mut engine = DporEngine::new(2, None, 100_000, None, SearchStrategy::Dfs);
-        let thread_ops = vec![
-            vec![(0u64, AccessKind::Read), (0, AccessKind::Write)],
-            vec![(0u64, AccessKind::Read), (0, AccessKind::Write)],
+        let thread_ops = [
+            [(0u64, AccessKind::Read), (0, AccessKind::Write)],
+            [(0u64, AccessKind::Read), (0, AccessKind::Write)],
         ];
         let mut found_bug = false;
 
         loop {
             let mut execution = engine.begin_execution();
             let mut state = State { counter: 0, local: [0, 0] };
-            let mut pcs = vec![0usize; 2];
+            let mut pcs = [0usize; 2];
 
             loop {
                 for i in 0..2 {
@@ -1053,14 +942,14 @@ mod tests {
                             SyncEvent::LockRelease { lock_id: *lock_id },
                             None,
                         );
-                        // Unblock any thread waiting for this lock
-                        for tid in 0..2 {
-                            if tid != chosen && execution.threads[tid].blocked {
-                                if pcs[tid] < thread_ops[tid].len() {
-                                    if let Op::LockAcquire(lid) = &thread_ops[tid][pcs[tid]] {
-                                        if lid == lock_id {
-                                            execution.unblock_thread(tid);
-                                        }
+                        for (tid, &pc_val) in pcs.iter().enumerate() {
+                            if tid != chosen
+                                && execution.threads[tid].blocked
+                                && pc_val < thread_ops[tid].len()
+                            {
+                                if let Op::LockAcquire(lid) = &thread_ops[tid][pc_val] {
+                                    if lid == lock_id {
+                                        execution.unblock_thread(tid);
                                     }
                                 }
                             }
@@ -1098,20 +987,19 @@ mod tests {
     #[test]
     fn test_two_philosophers_all_orderings() {
         let mut engine = DporEngine::new(2, None, 10000, None, SearchStrategy::Dfs);
-        let thread_ops: Vec<Vec<(u64, AccessKind)>> = vec![
-            vec![(1, AccessKind::Write), (2, AccessKind::Write)],
-            vec![(2, AccessKind::Write), (1, AccessKind::Write)],
+        let thread_ops = [
+            [(1u64, AccessKind::Write), (2, AccessKind::Write)],
+            [(2u64, AccessKind::Write), (1, AccessKind::Write)],
         ];
         let mut exec_count = 0;
-        let mut traces = Vec::new();
 
         loop {
             let mut execution = engine.begin_execution();
-            let mut pcs = vec![0usize; 2];
+            let mut pcs = [0usize; 2];
 
             loop {
-                for i in 0..2 {
-                    if pcs[i] >= thread_ops[i].len() {
+                for (i, &pc_val) in pcs.iter().enumerate() {
+                    if pc_val >= thread_ops[i].len() {
                         execution.finish_thread(i);
                     }
                 }
@@ -1131,7 +1019,6 @@ mod tests {
                 pcs[chosen] += 1;
             }
 
-            traces.push(execution.schedule_trace.clone());
             exec_count += 1;
             if !engine.next_execution_after(&execution) {
                 break;
@@ -1182,6 +1069,7 @@ mod tests {
 
             // Thread state: array[0..3], thread 0's loop variable i
             let mut array = [0i64; 4];
+            let mut read_vals = [0i64; 4];
             let mut pcs = [0usize; 4]; // program counter per thread
             // Thread 0: reads array[3], array[2], array[1], array[0] in sequence
             //   (stops when it finds a zero)
@@ -1191,8 +1079,8 @@ mod tests {
 
             loop {
                 // Mark finished threads
-                for j in 1..4 {
-                    if pcs[j] >= 2 {
+                for (j, &pc_val) in pcs.iter().enumerate().skip(1) {
+                    if pc_val >= 2 {
                         execution.finish_thread(j);
                     }
                 }
@@ -1231,18 +1119,14 @@ mod tests {
                             // Read array[j-1]
                             let obj_id = (j - 1) as u64;
                             engine.process_access(&mut execution, j, obj_id, AccessKind::Read);
-                            // Store the read value for the write step
-                            let val = array[j - 1];
-                            array[j] = val + 1; // Actually, the write happens at pc=1
-                            // Undo: we should separate read and write
-                            array[j] = 0; // Reset, write happens at next step
+                            read_vals[j] = array[j - 1];
                             pcs[j] += 1;
                         }
                         1 => {
-                            // Write array[j] := array[j-1] + 1
+                            // Write array[j] := read_vals[j] + 1
                             let obj_id = j as u64;
                             engine.process_access(&mut execution, j, obj_id, AccessKind::Write);
-                            array[j] = array[j - 1] + 1;
+                            array[j] = read_vals[j] + 1;
                             pcs[j] += 1;
                         }
                         _ => {}

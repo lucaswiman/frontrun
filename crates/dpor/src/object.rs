@@ -6,8 +6,6 @@
 //! at least one is a write (JACM'17 Section 3.3 p.13-14). Independent events
 //! can be reordered without changing the resulting state (Def 3.3).
 
-use std::collections::HashMap;
-
 use crate::access::{Access, AccessKind};
 
 /// Opaque integer ID for shared objects.
@@ -15,74 +13,73 @@ pub type ObjectId = u64;
 
 /// Earliest and latest access of one kind by one thread.
 ///
-/// Most recording modes keep a single access (first == last).  Span
-/// recording keeps both: the earliest access gives the most useful wakeup
-/// tree insertion point for read-then-write patterns (e.g. between a SELECT
-/// and UPDATE in a transaction), while the latest access is required for
-/// soundness — a later read (e.g. a SELECT *after* an UPDATE on the same
-/// row) must still race with other threads' writes, otherwise the branch
-/// that interleaves between the two statements is silently never explored.
+/// Most recording modes keep a single access (`last == None`). Span recording
+/// keeps both endpoints when they occur at distinct scheduling steps: the
+/// earliest access gives the most useful wakeup tree insertion point for
+/// read-then-write patterns (e.g. between a SELECT and UPDATE in a
+/// transaction), while the latest access is required for soundness — a later
+/// read (e.g. a SELECT *after* an UPDATE on the same row) must still race with
+/// other threads' writes. When two span accesses occur at the same `path_id`
+/// (e.g. separated by an in-step `LockRelease`), the later access supersedes
+/// `first` because its vector clock is monotonically `>=` the earlier one.
 #[derive(Clone, Debug)]
 struct AccessSpan {
     first: Access,
-    last: Access,
+    last: Option<Access>,
 }
 
 impl AccessSpan {
     fn new(access: Access) -> Self {
-        Self {
-            first: access.clone(),
-            last: access,
-        }
+        Self { first: access, last: None }
     }
 
-    /// Iterate the distinct accesses in this span (one when first == last).
+    /// Iterate the distinct accesses in this span.
     fn entries(&self) -> impl Iterator<Item = &Access> {
-        let dup = self.last.path_id == self.first.path_id;
-        std::iter::once(&self.first).chain((!dup).then_some(&self.last))
+        std::iter::once(&self.first).chain(self.last.as_ref())
     }
 
-    fn has_path_id(&self, path_id: usize) -> bool {
-        self.first.path_id == path_id || self.last.path_id == path_id
+    /// Whether this span contains an access at `path_id` whose vector clock is
+    /// `>=` `other.dpor_vv` (so any race with `other` is also a race with it).
+    fn dominates(&self, other: &Access) -> bool {
+        self.entries()
+            .any(|a| a.path_id == other.path_id && other.dpor_vv.partial_le(&a.dpor_vv))
     }
 }
 
 /// Tracks per-thread accesses to a shared object for DPOR.
 ///
-/// Maintains per-thread spans of read and write accesses.  A **Write** by
-/// another thread depends on *both* the reads and the writes from each
-/// other thread, because the wakeup tree insertions differ: inserting at a
-/// read position allows the scheduler to interleave between a read and a
-/// subsequent write on the same object (TOCTOU bugs), while inserting at
-/// the write position only reorders complete read-write pairs.
+/// Indexed by dense `thread_id` in `Vec<Option<AccessSpan>>` for deterministic
+/// iteration order and zero-hash hot-path lookup.
+///
+/// Maintains per-thread spans of read and write accesses. A **Write** by
+/// another thread depends on *both* the reads and the writes from each other
+/// thread, because the wakeup tree insertions differ: inserting at a read
+/// position allows the scheduler to interleave between a read and a subsequent
+/// write on the same object (TOCTOU bugs), while inserting at the write
+/// position only reorders complete read-write pairs.
 #[derive(Clone, Debug)]
 pub struct ObjectState {
     /// Per-thread read access span.
-    per_thread_read: HashMap<usize, AccessSpan>,
+    per_thread_read: Vec<Option<AccessSpan>>,
     /// Per-thread write access span.
-    per_thread_write: HashMap<usize, AccessSpan>,
+    per_thread_write: Vec<Option<AccessSpan>>,
     /// Per-thread weak-write access span.
-    per_thread_weak_write: HashMap<usize, AccessSpan>,
+    per_thread_weak_write: Vec<Option<AccessSpan>>,
     /// Per-thread weak-read access span.
-    per_thread_weak_read: HashMap<usize, AccessSpan>,
+    per_thread_weak_read: Vec<Option<AccessSpan>>,
 }
 
 impl ObjectState {
     pub fn new() -> Self {
         Self {
-            per_thread_read: HashMap::new(),
-            per_thread_write: HashMap::new(),
-            per_thread_weak_write: HashMap::new(),
-            per_thread_weak_read: HashMap::new(),
+            per_thread_read: Vec::new(),
+            per_thread_write: Vec::new(),
+            per_thread_weak_write: Vec::new(),
+            per_thread_weak_read: Vec::new(),
         }
     }
 
-    /// Whether *thread* has an access of the given map recorded at *path_id*.
-    fn map_has_path_id(map: &HashMap<usize, AccessSpan>, thread: usize, path_id: usize) -> bool {
-        map.get(&thread).is_some_and(|span| span.has_path_id(path_id))
-    }
-
-    fn map_for_kind(&self, kind: AccessKind) -> &HashMap<usize, AccessSpan> {
+    fn slots_for_kind(&self, kind: AccessKind) -> &[Option<AccessSpan>] {
         match kind {
             AccessKind::Read => &self.per_thread_read,
             AccessKind::Write => &self.per_thread_write,
@@ -91,46 +88,7 @@ impl ObjectState {
         }
     }
 
-    /// Returns all accesses that the given `kind` by `current_thread` depends on.
-    ///
-    /// Paper: dependency is defined in JACM'17 Section 3.3 (p.13-14). Two events
-    /// on the same object are dependent unless both are reads (reads commute).
-    ///
-    /// - A **Read** depends on writes from *other* threads (reads are independent).
-    /// - A **Write** depends on both reads and writes from *other* threads.
-    ///   Returning both ensures DPOR inserts into wakeup trees at read
-    ///   positions (for TOCTOU detection) and write positions (for
-    ///   write-write ordering).
-    ///
-    /// Accesses that share a path position with a stronger access by the same
-    /// thread (e.g. the read and write halves of a single UPDATE statement)
-    /// are *dominated* and skipped so a single statement does not produce
-    /// duplicate wakeup insertions.
-    pub fn dependent_accesses(&self, kind: AccessKind, current_thread: usize) -> Vec<&Access> {
-        let mut result: Vec<&Access> = Vec::new();
-        for (index, previous_kind) in AccessKind::ALL.into_iter().enumerate() {
-            if !kind.conflicts(previous_kind) {
-                continue;
-            }
-            for (thread, span) in self.map_for_kind(previous_kind) {
-                if *thread == current_thread {
-                    continue;
-                }
-                for access in span.entries() {
-                    let dominated = AccessKind::ALL[..index].iter().any(|stronger_kind| {
-                        kind.conflicts(*stronger_kind)
-                            && Self::map_has_path_id(self.map_for_kind(*stronger_kind), *thread, access.path_id)
-                    });
-                    if !dominated {
-                        result.push(access);
-                    }
-                }
-            }
-        }
-        result
-    }
-
-    fn map_for(&mut self, kind: AccessKind) -> &mut HashMap<usize, AccessSpan> {
+    fn slots_for_mut(&mut self, kind: AccessKind) -> &mut Vec<Option<AccessSpan>> {
         match kind {
             AccessKind::Read => &mut self.per_thread_read,
             AccessKind::Write => &mut self.per_thread_write,
@@ -139,30 +97,81 @@ impl ObjectState {
         }
     }
 
+    /// Visit all accesses that `kind` by `current_thread` depends on, in
+    /// deterministic `(AccessKind::ALL, thread_id)` order without allocating.
+    ///
+    /// An access at `(thread, path_id)` is skipped as dominated only if an
+    /// earlier conflicting kind already recorded an access at the same
+    /// `(thread, path_id)` with vector clock `>=` this access's vector clock
+    /// (so every race with this access is also caught by the dominating one).
+    pub fn for_each_dependent_access<'a>(&'a self, kind: AccessKind, current_thread: usize, mut f: impl FnMut(&'a Access)) {
+        for (index, previous_kind) in AccessKind::ALL.into_iter().enumerate() {
+            if !kind.conflicts(previous_kind) {
+                continue;
+            }
+            for (thread, slot) in self.slots_for_kind(previous_kind).iter().enumerate() {
+                if thread == current_thread {
+                    continue;
+                }
+                let Some(span) = slot else { continue };
+                for access in span.entries() {
+                    let dominated = AccessKind::ALL[..index].iter().any(|prior_kind| {
+                        kind.conflicts(*prior_kind)
+                            && self
+                                .slots_for_kind(*prior_kind)
+                                .get(thread)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|prior_span| prior_span.dominates(access))
+                    });
+                    if !dominated {
+                        f(access);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns all accesses that `kind` by `current_thread` depends on.
+    pub fn dependent_accesses(&self, kind: AccessKind, current_thread: usize) -> Vec<&Access> {
+        let mut result = Vec::new();
+        self.for_each_dependent_access(kind, current_thread, |access| result.push(access));
+        result
+    }
+
     /// Record the **latest** access per thread (single-entry semantics):
     /// each new access replaces the previous one.
     pub fn record_access(&mut self, access: Access, kind: AccessKind) {
         let thread_id = access.thread_id;
-        self.map_for(kind).insert(thread_id, AccessSpan::new(access));
+        let slots = self.slots_for_mut(kind);
+        if thread_id >= slots.len() {
+            slots.resize(thread_id + 1, None);
+        }
+        slots[thread_id] = Some(AccessSpan::new(access));
     }
 
     /// Like [`record_access`] but tracks both the earliest and latest access
-    /// per thread.  Keeping only either endpoint is unsound whenever a thread
+    /// per thread. Keeping only either endpoint is unsound whenever a thread
     /// can touch the same object twice: for synced I/O (SQL/Redis) a thread
     /// that writes a row and later reads it back (UPDATE ... ; SELECT ...)
     /// would drop the later read, and for Python memory a second
-    /// `LOAD_GLOBAL` of the same name would drop the re-read.  Either way the
-    /// race between that access and another thread's write is never detected
-    /// and DPOR reports exhaustion without exploring the interleaving where
-    /// the other thread's write lands in between.
+    /// `LOAD_GLOBAL` of the same name would drop the re-read.
     pub fn record_access_span(&mut self, access: Access, kind: AccessKind) {
         let thread_id = access.thread_id;
-        match self.map_for(kind).entry(thread_id) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().last = access;
+        let slots = self.slots_for_mut(kind);
+        if thread_id >= slots.len() {
+            slots.resize(thread_id + 1, None);
+        }
+        match &mut slots[thread_id] {
+            Some(span) => {
+                if span.first.path_id == access.path_id {
+                    span.first = access;
+                    span.last = None;
+                } else {
+                    span.last = Some(access);
+                }
             }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(AccessSpan::new(access));
+            slot @ None => {
+                *slot = Some(AccessSpan::new(access));
             }
         }
     }

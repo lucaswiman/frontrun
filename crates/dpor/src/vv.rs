@@ -23,6 +23,10 @@ impl VersionVec {
         self.clocks.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.clocks.is_empty()
+    }
+
     pub fn get(&self, thread_id: usize) -> u32 {
         if thread_id < self.clocks.len() {
             self.clocks[thread_id]
