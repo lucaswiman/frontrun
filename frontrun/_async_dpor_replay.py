@@ -13,13 +13,14 @@ rather than the engine's ``_schedule_next``).
 
 from __future__ import annotations
 
+import asyncio
+import math
 import threading
 from typing import Any
 
 from frontrun import _async_cooperative
 from frontrun._async_autopause import _in_scheduler_pause, _scheduler_var, _task_id_var
 from frontrun._async_cooperative import (
-    _real_asyncio_condition,
     _real_asyncio_sleep,
     _release_task_async_locks,
 )
@@ -61,7 +62,6 @@ class _ReplayAsyncScheduler(_AsyncSchedulerBase):
     ) -> None:
         super().__init__(deadlock_timeout=deadlock_timeout)
         self._event_loop_thread_id = threading.get_ident()
-        self._condition = _real_asyncio_condition()
         self._replay_schedule = list(schedule)
         # Start at index 1 because schedule[0] is consumed as the initial _current_task.
         self._replay_index = 1 if schedule else 0
@@ -107,8 +107,9 @@ class _ReplayAsyncScheduler(_AsyncSchedulerBase):
         self.execution: Any = ReplayExecution()
 
     def _blocked_tasks(self) -> set[int]:
-        """Tasks unavailable on cooperative primitives during replay."""
-        return self._event_blocked | self._lock_blocked.keys()
+        """Tasks unavailable on cooperative primitives or perpetual sleeps during replay."""
+        perpetual = {tid for tid, deadline in self._sleepers.items() if deadline == math.inf}
+        return self._event_blocked | self._lock_blocked.keys() | perpetual
 
     def _extend_schedule(self) -> bool:
         return extend_replay_schedule(
@@ -123,7 +124,9 @@ class _ReplayAsyncScheduler(_AsyncSchedulerBase):
         """Sleep-arm of a replay clock advance: drop the sleeper (no engine)."""
         self._sleepers.pop(event.actor_id, None)
 
-    def on_task_suspended(self, task_id: int) -> None:
+    def on_task_suspended(self, task_id: int, yielded: Any = None) -> None:
+        if yielded is None or (isinstance(yielded, asyncio.Future) and yielded.done()):
+            return
         if self._deadlines.in_timed_wait(task_id):
             self._naturally_timeout_blocked.add(task_id)
             self.execution.block_thread(task_id)
@@ -228,13 +231,21 @@ class _ReplayAsyncScheduler(_AsyncSchedulerBase):
                         if self._finished or self._error:
                             return
                         alive = [t for t in range(self._num_replay_tasks) if t not in self._tasks_done]
-                        if alive and all(t in self._sleepers for t in alive):
-                            # Every live task is asleep: only time can move.
+                        if alive and all(t in self._sleepers or t in self._blocked_tasks() for t in alive):
+                            # Every live task is asleep or blocked: only a finite deadline can move time.
                             next_deadline = self._deadlines.next_deadline()
                             if next_deadline is not None:
                                 self._replay_advance_clock(next_deadline)
                                 self._condition.notify_all()
                                 continue
+                            if self._expected_deadlock:
+                                description = (
+                                    "all unfinished replay tasks are blocked on perpetual sleeps or primitives"
+                                )
+                                self._error = DeadlockError(f"Replay deadlock: {description}", description)
+                                self._on_error_set()
+                                self._condition.notify_all()
+                                return
                         try:
                             await frontrun_wait_for(self._condition.wait(), timeout=self.deadlock_timeout)
                         except TimeoutError:
@@ -344,17 +355,18 @@ class _ReplayAsyncScheduler(_AsyncSchedulerBase):
         _scheduler_var.set(self)
         _task_id_var.set(task_id)
         if self._detect_sql or self._detect_redis:
-            from frontrun._io_detection import (
-                set_dpor_scheduler_task,
-                set_dpor_thread_id_task,
-                set_io_reporter_task,
-                set_tx_store_task,
-            )
+            from frontrun._io_detection import push_task_dpor_context
 
-            set_dpor_scheduler_task(self)
-            set_dpor_thread_id_task(task_id)
-            set_io_reporter_task(lambda _resource_id, _kind: None)
-            store = set_tx_store_task()
+            def _noop_io_reporter(_resource_id: str, _kind: str) -> None:
+                return None
+
+            tokens, store = push_task_dpor_context(
+                scheduler=self,
+                thread_id=task_id,
+                io_reporter=_noop_io_reporter,
+                tx_store=True,
+            )
+            self._task_ctx_tokens[task_id] = tokens
             store._in_transaction = False
             store._is_autobegin = False
             store._tx_buffer = []
@@ -370,14 +382,9 @@ class _ReplayAsyncScheduler(_AsyncSchedulerBase):
         _scheduler_var.set(None)
         _task_id_var.set(None)
         if self._detect_sql or self._detect_redis:
-            from frontrun._io_detection import set_dpor_scheduler_task, set_dpor_thread_id_task, set_io_reporter_task
+            from frontrun._io_detection import pop_task_dpor_context
 
-            set_dpor_scheduler_task(None)
-            set_dpor_thread_id_task(None)
-            set_io_reporter_task(None)
-
-    def finish_task(self, task_id: int) -> None:
-        self._tasks_done.add(task_id)
+            pop_task_dpor_context(self._task_ctx_tokens.pop(task_id, None))
 
     async def _mark_done(self, task_id: Any) -> None:
         """Mark a task as finished and update _current_task if needed."""

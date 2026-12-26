@@ -21,7 +21,9 @@ scheduler.
 from __future__ import annotations
 
 import asyncio
+import asyncio.locks
 import functools
+import types
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
@@ -35,19 +37,25 @@ from frontrun._opcode_observer import _make_object_key
 from frontrun.async_scheduler import SchedulerTimeoutError
 
 __all__ = [
+    "_CooperativeAsyncBarrier",
+    "_CooperativeAsyncBoundedSemaphore",
     "_CooperativeAsyncCondition",
     "_CooperativeAsyncEvent",
     "_CooperativeAsyncLock",
     "_CooperativeAsyncQueue",
+    "_CooperativeAsyncSemaphore",
+    "_async_parked_barriers",
     "_async_parked_conditions",
     "_async_parked_events",
     "_async_parked_queues",
+    "_async_parked_semaphores",
     "_async_task_held_locks",
     "_async_wake_sync_id",
     "_guard_async_exploration",
     "_patch_asyncio_event",
     "_patch_asyncio_lock",
     "_patch_asyncio_queue_condition",
+    "_patch_asyncio_semaphore_barrier",
     "_real_asyncio_condition",
     "_real_asyncio_sleep",
     "_release_task_async_locks",
@@ -55,6 +63,7 @@ __all__ = [
     "_unpatch_asyncio_event",
     "_unpatch_asyncio_lock",
     "_unpatch_asyncio_queue_condition",
+    "_unpatch_asyncio_semaphore_barrier",
     "_wake_parked_async_event_waiters",
     "_wake_parked_async_primitive_waiters",
 ]
@@ -88,17 +97,19 @@ _real_asyncio_queue = asyncio.Queue
 _real_asyncio_lifo_queue = asyncio.LifoQueue
 _real_asyncio_priority_queue = asyncio.PriorityQueue
 _real_asyncio_condition = asyncio.Condition
+_real_asyncio_semaphore = asyncio.Semaphore
+_real_asyncio_bounded_semaphore = asyncio.BoundedSemaphore
+_real_asyncio_barrier = asyncio.Barrier
 _real_asyncio_sleep = asyncio.sleep
 
 _async_lock_patch_count = 0
 _async_event_patch_count = 0
 _async_queue_condition_patch_count = 0
+_async_semaphore_barrier_patch_count = 0
 _async_patch_lock = _rt.lock()
 
 # Per-lock wait-for graph for async DPOR deadlock detection.
 _async_wait_graph: WaitForGraph | None = None
-# Map from lock id(obj) → owning task_id
-_async_lock_owners: dict[int, int] = {}
 # Reverse map: task_id → set of lock objects held by that task.
 # Used to force-release locks when a task finishes without calling release().
 _async_task_held_locks: dict[int, set[Any]] = {}
@@ -123,6 +134,8 @@ def _in_virtual_timed_wait(scheduler: Any, task_id: int) -> bool:
 _async_parked_events: set[_CooperativeAsyncEvent] = set()
 _async_parked_queues: set[_CooperativeAsyncQueue[Any]] = set()
 _async_parked_conditions: set[_CooperativeAsyncCondition] = set()
+_async_parked_semaphores: set[_CooperativeAsyncSemaphore] = set()
+_async_parked_barriers: set[_CooperativeAsyncBarrier] = set()
 
 
 # ---------------------------------------------------------------------------
@@ -187,26 +200,70 @@ def _active_dpor_context() -> _AsyncDporContext | None:
 # ---------------------------------------------------------------------------
 
 
-def _report_state_access(obj: object, suffix: str, kind: str) -> None:
-    """Report an access to a primitive's synthetic ``__*_state__`` object.
+def _stable_obj_id(scheduler: Any, obj: object) -> int:
+    """Return a schedule-stable object ID when available, falling back to ``id(obj)``."""
+    stable_ids = getattr(scheduler, "_stable_ids", None)
+    return stable_ids.get(obj) if stable_ids is not None else id(obj)
 
-    Shared by every cooperative primitive; ``suffix`` selects the per-type
-    state object (``"__lock_state__"`` / ``"__event_state__"``).
+
+def _report_state_access(obj: object, suffix: str, kind: str) -> None:
+    """Report a non-attribute synthetic access to a primitive's ``__*_state__`` object.
+
+    Uses ``report_task_first_access`` (non-attribute race) so synthetic state
+    conflicts drive DPOR exploration without tripping ``error_on_any_race=True``.
     """
     ctx = _active_dpor_context()
     if ctx is None or ctx.errored:
         return
     scheduler = ctx.scheduler
-    stable_ids = scheduler._stable_ids
-    obj_id = stable_ids.get(obj) if stable_ids is not None else id(obj)
+    obj_id = _stable_obj_id(scheduler, obj)
     key = _make_object_key(obj_id, suffix)
-    scheduler.report_task_access(ctx.task_id, key, kind)
+    report = getattr(scheduler, "report_task_first_access", None) or scheduler.report_task_access
+    report(ctx.task_id, key, kind)
 
 
 def _async_wake_sync_id(scheduler: Any, obj: object, waiter: int) -> int:
-    stable_ids = scheduler._stable_ids
-    obj_id = stable_ids.get(obj) if stable_ids is not None else id(obj)
-    return event_wake_sync_id(obj_id, waiter)
+    return event_wake_sync_id(_stable_obj_id(scheduler, obj), waiter)
+
+
+def _publish_peer_sync_edges(scheduler: Any, sender_task_id: int, obj: object) -> None:
+    """Publish happens-before ``lock_release`` edges for all peer tasks.
+
+    Used by Event.set() and Queue.put_nowait() so fast-path consumers that do
+    not park in ``_engine_parked_wait`` still join the producer's vector clock.
+    """
+    num_tasks = getattr(scheduler, "_num_engine_tasks", 0)
+    for peer in range(num_tasks):
+        if peer != sender_task_id:
+            scheduler.report_task_sync(sender_task_id, "lock_release", _async_wake_sync_id(scheduler, obj, peer))
+
+
+async def _advance_and_pause(scheduler: Any, task_id: int, marker: Any, *, force: bool = False) -> None:
+    """Close any in-progress turn segment, then pause at a fresh scheduling point.
+
+    When ``force`` is False and the task has not yet emitted any sync event in
+    its current turn (e.g. immediately after entering the task or resuming from
+    an ``await``), skip advancing so DPOR does not split an empty prefix turn
+    before the primitive operation (which degrades Mazurkiewicz trace counts).
+    """
+    pause = getattr(scheduler, "pause", None)
+    if pause is None:
+        return
+    if not force:
+        has_turn_sync = getattr(scheduler, "has_turn_sync", None)
+        if has_turn_sync is not None and not has_turn_sync(task_id):
+            return
+    on_task_yielded = getattr(scheduler, "on_task_yielded", None)
+    if on_task_yielded is not None:
+        depth = _in_scheduler_pause.get()
+        _in_scheduler_pause.set(depth + 1)
+        try:
+            async with scheduler._condition:
+                on_task_yielded(task_id)
+                scheduler._condition.notify_all()
+        finally:
+            _in_scheduler_pause.set(depth)
+    await pause(task_id, marker)
 
 
 def _unblock_primitive_waiter(scheduler: Any, waiter: int) -> None:
@@ -301,11 +358,12 @@ def _reset_async_lock_state() -> None:
     """
     if _async_wait_graph is not None:
         _async_wait_graph.clear()
-    _async_lock_owners.clear()
     _async_task_held_locks.clear()
     _async_parked_events.clear()
     _async_parked_queues.clear()
     _async_parked_conditions.clear()
+    _async_parked_semaphores.clear()
+    _async_parked_barriers.clear()
 
 
 def _wake_parked_async_event_waiters() -> None:
@@ -319,6 +377,10 @@ def _wake_parked_async_primitive_waiters() -> None:
         queue_obj._wake_all_for_abort()
     for condition in list(_async_parked_conditions):
         condition._wake_all_for_abort()
+    for sem in list(_async_parked_semaphores):
+        sem._wake_all_for_abort()
+    for barrier in list(_async_parked_barriers):
+        barrier._wake_all_for_abort()
 
 
 # ---------------------------------------------------------------------------
@@ -369,27 +431,29 @@ class _CooperativeAsyncLock:
         # for the pause's own yields.
         scheduler = _scheduler_var.get()
         ctx = _active_dpor_context()
+        # Every lock acquisition is a DPOR scheduling boundary BEFORE acquiring
+        # the underlying lock so both acquisition orders and inter-critical-section
+        # interleavings (including synchronous critical sections with no inner
+        # awaits) are directly reachable.
         needs_cross_resource_pause = bool(
             scheduler is not None
             and (getattr(scheduler, "_detect_sql", False) or getattr(scheduler, "_detect_redis", False))
         )
         already_holds_lock = bool(task_id is not None and _async_task_held_locks.get(task_id))
-        # The scheduling-point decision deliberately ignores ``_error`` (unlike
-        # Queue/Condition) — its "fallback" is to acquire without pausing, not
-        # to bail.  ``ctx is not None`` is exactly the old ``scheduler is not
-        # None and task_id is not None`` here (engine is invariantly present).
-        if (
-            ctx is not None
-            and _in_scheduler_pause.get() == 0
-            and (self._lock.locked() or already_holds_lock or needs_cross_resource_pause)
-        ):
-            await ctx.scheduler.pause(ctx.task_id, ("lock_acquire", id(self)))
+        if ctx is not None and _in_scheduler_pause.get() == 0:
+            stable_id = _stable_obj_id(ctx.scheduler, self)
+            await _advance_and_pause(
+                ctx.scheduler,
+                ctx.task_id,
+                ("lock_acquire", stable_id),
+                force=already_holds_lock or needs_cross_resource_pause,
+            )
 
         lock_was_held = self._lock.locked()
         handoff_owner = self._waiters[0] if self._waiters else None
         acquire_will_block = lock_was_held or handoff_owner is not None
         if task_id is not None and graph is not None and acquire_will_block:
-            lock_id = id(self)
+            graph_lock_id = id(self)
             # A waiter guarded by a *virtual* timeout (asyncio.timeout /
             # wait_for registered a timeout-kind deadline for this task)
             # cannot participate in a permanent deadlock: the clock actor
@@ -401,9 +465,9 @@ class _CooperativeAsyncLock:
             timed_wait = _in_virtual_timed_wait(scheduler, task_id)
             if not timed_wait:
                 # Register: this task is waiting for this lock
-                cycle = graph.add_waiting(task_id, lock_id)
+                cycle = graph.add_waiting(task_id, graph_lock_id)
                 if cycle is not None:
-                    graph.remove_waiting(task_id, lock_id)
+                    graph.remove_waiting(task_id, graph_lock_id)
                     desc = format_cycle(cycle)
                     error = DeadlockError(f"Async lock deadlock detected: {desc}", desc)
                     # Put the scheduler into abort mode before unwinding user
@@ -445,47 +509,49 @@ class _CooperativeAsyncLock:
                 _in_scheduler_pause.set(depth)
                 self._waiters.remove(task_id)
                 if not timed_wait:
-                    graph.remove_waiting(task_id, lock_id)
+                    graph.remove_waiting(task_id, graph_lock_id)
                 if scheduler is not None:
                     scheduler.execution.unblock_thread(task_id)
                     scheduler._lock_blocked.pop(task_id, None)
+            # Wait until DPOR schedules this woken task before reporting
+            # lock_acquire and entering the critical section (skipped when
+            # called nested inside Condition.wait's elevated pause, which runs
+            # its own wait_until_scheduled_after_block).
+            if scheduler is not None and scheduler._error is None and _in_scheduler_pause.get() == 0:
+                await scheduler.wait_until_scheduled_after_block(task_id, "lock acquire")
         else:
             result = await self._lock.acquire()
 
         # Record ownership
         if task_id is not None and graph is not None:
-            lock_id = id(self)
+            graph_lock_id = id(self)
             self._owner = task_id
-            _async_lock_owners[lock_id] = task_id
             _async_task_held_locks.setdefault(task_id, set()).add(self)
-            graph.add_holding(task_id, lock_id)
+            graph.add_holding(task_id, graph_lock_id)
             scheduler = _scheduler_var.get()
             if scheduler is not None:
-                scheduler.report_task_sync(task_id, "lock_acquire", lock_id)
+                stable_id = _stable_obj_id(scheduler, self)
+                scheduler.report_task_sync(task_id, "lock_acquire", stable_id)
                 _report_state_access(self, "__lock_state__", "weak_write")
-                if not already_holds_lock and not lock_was_held and _in_scheduler_pause.get() == 0:
-                    await scheduler.pause(task_id, ("lock_held", lock_id))
-                    on_task_yielded = getattr(scheduler, "on_task_yielded", None)
-                    if on_task_yielded is not None:
-                        on_task_yielded(task_id)
-                    await _real_asyncio_sleep(0)
 
         return result
 
     def release(self) -> None:
         graph = _async_wait_graph
         if self._owner is not None:
-            task_id = self._owner
-            lock_id = id(self)
+            owner_task_id = self._owner
+            caller_task_id = _task_id_var.get()
+            sync_task_id = caller_task_id if caller_task_id is not None else owner_task_id
+            graph_lock_id = id(self)
             if graph is not None:
-                graph.remove_holding(task_id, lock_id)
-            _async_lock_owners.pop(lock_id, None)
-            held = _async_task_held_locks.get(task_id)
+                graph.remove_holding(owner_task_id, graph_lock_id)
+            held = _async_task_held_locks.get(owner_task_id)
             if held is not None:
                 held.discard(self)
             scheduler = _scheduler_var.get()
             if scheduler is not None:
-                scheduler.report_task_sync(task_id, "lock_release", lock_id)
+                stable_id = _stable_obj_id(scheduler, self)
+                scheduler.report_task_sync(sync_task_id, "lock_release", stable_id)
                 _report_state_access(self, "__lock_state__", "weak_write")
             self._owner = None
         self._lock.release()
@@ -512,7 +578,6 @@ def _release_task_async_locks(task_id: int) -> None:
         lock_id = id(lock_obj)
         if graph is not None:
             graph.remove_holding(task_id, lock_id)
-        _async_lock_owners.pop(lock_id, None)
         lock_obj._owner = None
         if lock_obj._lock.locked():
             lock_obj._lock.release()
@@ -526,8 +591,8 @@ def _patch_asyncio_lock() -> None:
         if _async_lock_patch_count > 1:
             return
         _async_wait_graph = WaitForGraph()
-        _async_lock_owners.clear()
         asyncio.Lock = _CooperativeAsyncLock  # type: ignore[assignment,misc]
+        asyncio.locks.Lock = _CooperativeAsyncLock  # type: ignore[assignment,misc]
 
 
 def _unpatch_asyncio_lock() -> None:
@@ -540,6 +605,7 @@ def _unpatch_asyncio_lock() -> None:
         if _async_lock_patch_count > 0:
             return
         asyncio.Lock = _real_asyncio_lock  # type: ignore[assignment,misc]
+        asyncio.locks.Lock = _real_asyncio_lock  # type: ignore[assignment,misc]
         _reset_async_lock_state()
         _async_wait_graph = None
 
@@ -569,6 +635,12 @@ class _CooperativeAsyncEvent:
     def is_set(self) -> bool:
         result = self._event.is_set()
         _report_state_access(self, "__event_state__", "read")
+        if result:
+            ctx = _active_dpor_context()
+            if ctx is not None and not ctx.errored:
+                ctx.scheduler.report_task_sync(
+                    ctx.task_id, "lock_acquire", _async_wake_sync_id(ctx.scheduler, self, ctx.task_id)
+                )
         return result
 
     def clear(self) -> None:
@@ -582,10 +654,14 @@ class _CooperativeAsyncEvent:
         # the set()/wait() ordering on an already-set event is never a DPOR
         # choice (Event.wait on a set event completes synchronously).
         if ctx is not None and _in_scheduler_pause.get() == 0:
-            await ctx.scheduler.pause(ctx.task_id, ("event_wait", id(self)))
+            await _advance_and_pause(ctx.scheduler, ctx.task_id, ("event_wait", _stable_obj_id(ctx.scheduler, self)))
 
         if self._event.is_set():
             _report_state_access(self, "__event_state__", "read")
+            if ctx is not None and not ctx.errored:
+                ctx.scheduler.report_task_sync(
+                    ctx.task_id, "lock_acquire", _async_wake_sync_id(ctx.scheduler, self, ctx.task_id)
+                )
             return True
         # A scheduler-detected deadlock/timeout aborts the run: tasks free-run
         # to completion (see InterleavedLoop.run_all), so waiting here would
@@ -635,16 +711,27 @@ class _CooperativeAsyncEvent:
         if ctx is not None and not ctx.errored:
             scheduler = ctx.scheduler
             _report_state_access(self, "__event_state__", "write")
+            # Publish happens-before edges for all peers so fast-path wait() /
+            # is_set() consumers join the setter's vector clock.  Skip any
+            # waiter in self._waiters that was already removed from
+            # _event_blocked (e.g. a virtual wait_for timeout that fired before
+            # its cancelled inner Event.wait removed itself) so we do not
+            # manufacture a spurious edge for that stale waiter.
+            stale_waiters = {w for w in self._waiters if w not in scheduler._event_blocked}
+            emitted: set[int] = set()
+            num_tasks = getattr(scheduler, "_num_engine_tasks", 0)
+            for peer in range(num_tasks):
+                if peer != ctx.task_id and peer not in stale_waiters:
+                    scheduler.report_task_sync(ctx.task_id, "lock_release", _async_wake_sync_id(scheduler, self, peer))
+                    emitted.add(peer)
             for waiter in list(self._waiters):
-                # A virtual wait_for timeout can fire before its cancelled
-                # inner Event.wait coroutine gets a loop turn to remove itself
-                # from this list.  The timeout handler removes the logical
-                # waiter from _event_blocked immediately; do not manufacture a
-                # later set() -> waiter happens-before edge for that stale
-                # physical waiter, or DPOR can prune the timeout-first race.
-                if waiter not in scheduler._event_blocked:
+                if waiter in stale_waiters:
                     continue
-                scheduler.report_task_sync(ctx.task_id, "lock_release", _async_wake_sync_id(scheduler, self, waiter))
+                if waiter not in emitted:
+                    scheduler.report_task_sync(
+                        ctx.task_id, "lock_release", _async_wake_sync_id(scheduler, self, waiter)
+                    )
+                    emitted.add(waiter)
                 _unblock_primitive_waiter(scheduler, waiter)
         self._event.set()
 
@@ -658,6 +745,7 @@ def _patch_asyncio_event() -> None:
         _async_event_patch_count += 1
         if _async_event_patch_count == 1:
             asyncio.Event = _CooperativeAsyncEvent  # type: ignore[assignment,misc]
+            asyncio.locks.Event = _CooperativeAsyncEvent  # type: ignore[assignment,misc]
 
 
 def _unpatch_asyncio_event() -> None:
@@ -669,6 +757,7 @@ def _unpatch_asyncio_event() -> None:
         if _async_event_patch_count > 0:
             return
         asyncio.Event = _real_asyncio_event  # type: ignore[assignment,misc]
+        asyncio.locks.Event = _real_asyncio_event  # type: ignore[assignment,misc]
         _async_parked_events.clear()
 
 
@@ -716,7 +805,7 @@ class _CooperativeAsyncQueue(_real_asyncio_queue):  # type: ignore[misc,valid-ty
 
     @classmethod
     def __class_getitem__(cls, item: Any) -> Any:
-        return cls
+        return types.GenericAlias(cls, item)
 
     def _wake_all_for_abort(self) -> None:
         for waiters in (self._frontrun_get_waiters, self._frontrun_put_waiters):
@@ -750,7 +839,14 @@ class _CooperativeAsyncQueue(_real_asyncio_queue):  # type: ignore[misc,valid-ty
         # commuting and never explores their orderings.
         _report_state_access(self, "__queue_state__", "write")
         item = super().get_nowait()
-        self._frontrun_put_waiters.wake_one(_active_dpor_context(), self)
+        ctx = _active_dpor_context()
+        active_ctx = ctx if ctx is not None and not ctx.errored else None
+        if active_ctx is not None:
+            active_ctx.scheduler.report_task_sync(
+                active_ctx.task_id, "lock_acquire", _async_wake_sync_id(active_ctx.scheduler, self, active_ctx.task_id)
+            )
+            _publish_peer_sync_edges(active_ctx.scheduler, active_ctx.task_id, self)
+        self._frontrun_put_waiters.wake_one(active_ctx, self)
         if not self._frontrun_get_waiters and not self._frontrun_put_waiters:
             _async_parked_queues.discard(self)
         return item
@@ -758,7 +854,11 @@ class _CooperativeAsyncQueue(_real_asyncio_queue):  # type: ignore[misc,valid-ty
     def put_nowait(self, item: Any) -> None:
         _report_state_access(self, "__queue_state__", "write")
         super().put_nowait(item)
-        self._frontrun_get_waiters.wake_one(_active_dpor_context(), self)
+        ctx = _active_dpor_context()
+        active_ctx = ctx if ctx is not None and not ctx.errored else None
+        if active_ctx is not None:
+            _publish_peer_sync_edges(active_ctx.scheduler, active_ctx.task_id, self)
+        self._frontrun_get_waiters.wake_one(active_ctx, self)
         if not self._frontrun_get_waiters and not self._frontrun_put_waiters:
             _async_parked_queues.discard(self)
 
@@ -768,7 +868,7 @@ class _CooperativeAsyncQueue(_real_asyncio_queue):  # type: ignore[misc,valid-ty
             return await super().get()
         scheduler = ctx.scheduler
         task_id = ctx.task_id
-        await scheduler.pause(task_id, ("queue_get", id(self)))
+        await _advance_and_pause(scheduler, task_id, ("queue_get", _stable_obj_id(scheduler, self)))
         while self.empty():
             if getattr(self, "_is_shutdown", False):
                 raise asyncio.QueueShutDown
@@ -806,7 +906,7 @@ class _CooperativeAsyncQueue(_real_asyncio_queue):  # type: ignore[misc,valid-ty
             return
         scheduler = ctx.scheduler
         task_id = ctx.task_id
-        await scheduler.pause(task_id, ("queue_put", id(self)))
+        await _advance_and_pause(scheduler, task_id, ("queue_put", _stable_obj_id(scheduler, self)))
         if getattr(self, "_is_shutdown", False):
             raise asyncio.QueueShutDown
         while self.full():
@@ -1049,6 +1149,7 @@ def _patch_asyncio_queue_condition() -> None:
             asyncio.queues.LifoQueue = _CooperativeAsyncLifoQueue  # type: ignore[assignment,misc]
             asyncio.queues.PriorityQueue = _CooperativeAsyncPriorityQueue  # type: ignore[assignment,misc]
             asyncio.Condition = _CooperativeAsyncCondition  # type: ignore[assignment,misc]
+            asyncio.locks.Condition = _CooperativeAsyncCondition  # type: ignore[assignment,misc]
 
 
 def _unpatch_asyncio_queue_condition() -> None:
@@ -1066,5 +1167,253 @@ def _unpatch_asyncio_queue_condition() -> None:
         asyncio.queues.LifoQueue = _real_asyncio_lifo_queue  # type: ignore[assignment,misc]
         asyncio.queues.PriorityQueue = _real_asyncio_priority_queue  # type: ignore[assignment,misc]
         asyncio.Condition = _real_asyncio_condition  # type: ignore[assignment,misc]
+        asyncio.locks.Condition = _real_asyncio_condition  # type: ignore[assignment,misc]
         _async_parked_queues.clear()
         _async_parked_conditions.clear()
+
+
+# ---------------------------------------------------------------------------
+# Cooperative asyncio.Semaphore / BoundedSemaphore / Barrier
+# ---------------------------------------------------------------------------
+
+
+class _CooperativeAsyncSemaphore:
+    """Drop-in ``asyncio.Semaphore`` replacement whose waits are engine-visible."""
+
+    def __init__(self, value: int = 1) -> None:
+        if value < 0:
+            raise ValueError("Semaphore initial value must be >= 0")
+        self._value = value
+        self._waiters = _AsyncWaiters()
+        self._real_semaphore = _real_asyncio_semaphore(value)
+
+    def locked(self) -> bool:
+        _report_state_access(self, "__sem_state__", "read")
+        return self._value == 0 or bool(self._waiters)
+
+    def _wake_all_for_abort(self) -> None:
+        for fut in self._waiters:
+            if not fut.done():
+                fut.set_result(None)
+
+    async def acquire(self) -> bool:
+        ctx = _active_dpor_context()
+        if ctx is None:
+            return await self._real_semaphore.acquire()
+        scheduler = ctx.scheduler
+        task_id = ctx.task_id
+        if _in_scheduler_pause.get() == 0:
+            await _advance_and_pause(scheduler, task_id, ("sem_acquire", _stable_obj_id(scheduler, self)))
+        while self._value <= 0:
+            if ctx.errored:
+                raise SchedulerTimeoutError("semaphore acquire aborted by scheduler")
+            fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._waiters.add(task_id, fut)
+
+            def _cleanup(fut: asyncio.Future[None] = fut) -> None:
+                self._waiters.discard(fut)
+                if not self._waiters:
+                    _async_parked_semaphores.discard(self)
+
+            await _engine_parked_wait(
+                scheduler,
+                task_id,
+                fut,
+                parked_set=_async_parked_semaphores,
+                obj=self,
+                reason="semaphore acquire",
+                cleanup=_cleanup,
+            )
+            if ctx.errored:
+                raise SchedulerTimeoutError("semaphore acquire aborted by scheduler")
+        self._value -= 1
+        if not ctx.errored:
+            scheduler.report_task_sync(task_id, "lock_acquire", _stable_obj_id(scheduler, self))
+            _report_state_access(self, "__sem_state__", "write")
+        return True
+
+    def release(self) -> None:
+        ctx = _active_dpor_context()
+        if ctx is None:
+            self._real_semaphore.release()
+            return
+        self._value += 1
+        active_ctx = ctx if not ctx.errored else None
+        if active_ctx is not None:
+            active_ctx.scheduler.report_task_sync(
+                active_ctx.task_id, "lock_release", _stable_obj_id(active_ctx.scheduler, self)
+            )
+            _report_state_access(self, "__sem_state__", "write")
+        self._waiters.wake_one(active_ctx, self)
+        if not self._waiters:
+            _async_parked_semaphores.discard(self)
+
+    async def __aenter__(self) -> None:
+        await self.acquire()
+
+    async def __aexit__(self, *args: Any) -> None:
+        self.release()
+
+
+class _CooperativeAsyncBoundedSemaphore(_CooperativeAsyncSemaphore):
+    """Drop-in ``asyncio.BoundedSemaphore`` replacement raising on over-release."""
+
+    def __init__(self, value: int = 1) -> None:
+        super().__init__(value)
+        self._bound_value = value
+        self._real_semaphore = _real_asyncio_bounded_semaphore(value)
+
+    def release(self) -> None:
+        ctx = _active_dpor_context()
+        if ctx is None:
+            self._real_semaphore.release()
+            return
+        if self._value >= self._bound_value:
+            raise ValueError("BoundedSemaphore released too many times")
+        super().release()
+
+
+class _CooperativeAsyncBarrier:
+    """Drop-in ``asyncio.Barrier`` replacement whose waits are engine-visible."""
+
+    def __init__(self, parties: int) -> None:
+        if parties < 1:
+            raise ValueError("parties must be >= 1")
+        self._parties = parties
+        self._state = 0  # 0=filling, 1=draining, -1=resetting, -2=broken
+        self._count = 0
+        self._waiters = _AsyncWaiters()
+        self._real_barrier = _real_asyncio_barrier(parties)
+
+    @property
+    def parties(self) -> int:
+        return self._parties
+
+    @property
+    def n_waiting(self) -> int:
+        if self._state == 0:
+            return self._count
+        return 0
+
+    @property
+    def broken(self) -> bool:
+        return self._state == -2
+
+    def _wake_all_for_abort(self) -> None:
+        for fut in self._waiters:
+            if not fut.done():
+                fut.set_result(None)
+
+    def _release_waiters(self, ctx: _AsyncDporContext | None) -> None:
+        active_ctx = ctx if ctx is not None and not ctx.errored else None
+        while self._waiters:
+            self._waiters.wake_one(active_ctx, self)
+        _async_parked_barriers.discard(self)
+
+    async def wait(self) -> int:
+        ctx = _active_dpor_context()
+        if ctx is None:
+            return await self._real_barrier.wait()
+        scheduler = ctx.scheduler
+        task_id = ctx.task_id
+        if _in_scheduler_pause.get() == 0:
+            await _advance_and_pause(scheduler, task_id, ("barrier_wait", _stable_obj_id(scheduler, self)))
+        if self._state < 0:
+            raise asyncio.BrokenBarrierError("Barrier is broken")
+        _report_state_access(self, "__barrier_state__", "write")
+        index = self._count
+        self._count += 1
+        if index + 1 == self._parties:
+            # Last party releases all waiters for this generation.
+            self._count = 0
+            if not ctx.errored:
+                _publish_peer_sync_edges(scheduler, task_id, self)
+            self._release_waiters(ctx)
+            return index
+        # Park until the last party arrives or the barrier breaks/resets.
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiters.add(task_id, fut)
+        if not ctx.errored:
+            _publish_peer_sync_edges(scheduler, task_id, self)
+
+        def _cleanup(fut: asyncio.Future[None] = fut) -> None:
+            self._waiters.discard(fut)
+            if not self._waiters:
+                _async_parked_barriers.discard(self)
+
+        try:
+            await _engine_parked_wait(
+                scheduler,
+                task_id,
+                fut,
+                parked_set=_async_parked_barriers,
+                obj=self,
+                reason="barrier wait",
+                cleanup=_cleanup,
+            )
+        except BaseException:
+            if self._state == 0 and self._count > 0:
+                self._count -= 1
+            raise
+        if ctx.errored:
+            raise SchedulerTimeoutError("barrier wait aborted by scheduler")
+        if self._state < 0:
+            raise asyncio.BrokenBarrierError("Barrier is broken")
+        return index
+
+    async def reset(self) -> None:
+        ctx = _active_dpor_context()
+        if ctx is None:
+            await self._real_barrier.reset()
+            return
+        if self._count > 0:
+            self._state = -1
+            self._count = 0
+            self._release_waiters(ctx)
+        self._state = 0
+
+    async def abort(self) -> None:
+        ctx = _active_dpor_context()
+        if ctx is None:
+            await self._real_barrier.abort()
+            return
+        self._state = -2
+        self._count = 0
+        self._release_waiters(ctx)
+
+    async def __aenter__(self) -> int:
+        return await self.wait()
+
+    async def __aexit__(self, *args: Any) -> None:
+        pass
+
+
+def _patch_asyncio_semaphore_barrier() -> None:
+    global _async_semaphore_barrier_patch_count  # noqa: PLW0603
+    with _async_patch_lock:
+        _async_semaphore_barrier_patch_count += 1
+        if _async_semaphore_barrier_patch_count == 1:
+            asyncio.Semaphore = _CooperativeAsyncSemaphore  # type: ignore[assignment,misc]
+            asyncio.BoundedSemaphore = _CooperativeAsyncBoundedSemaphore  # type: ignore[assignment,misc]
+            asyncio.Barrier = _CooperativeAsyncBarrier  # type: ignore[assignment,misc]
+            asyncio.locks.Semaphore = _CooperativeAsyncSemaphore  # type: ignore[assignment,misc]
+            asyncio.locks.BoundedSemaphore = _CooperativeAsyncBoundedSemaphore  # type: ignore[assignment,misc]
+            asyncio.locks.Barrier = _CooperativeAsyncBarrier  # type: ignore[assignment,misc]
+
+
+def _unpatch_asyncio_semaphore_barrier() -> None:
+    global _async_semaphore_barrier_patch_count  # noqa: PLW0603
+    with _async_patch_lock:
+        if _async_semaphore_barrier_patch_count <= 0:
+            return
+        _async_semaphore_barrier_patch_count -= 1
+        if _async_semaphore_barrier_patch_count > 0:
+            return
+        asyncio.Semaphore = _real_asyncio_semaphore  # type: ignore[assignment,misc]
+        asyncio.BoundedSemaphore = _real_asyncio_bounded_semaphore  # type: ignore[assignment,misc]
+        asyncio.Barrier = _real_asyncio_barrier  # type: ignore[assignment,misc]
+        asyncio.locks.Semaphore = _real_asyncio_semaphore  # type: ignore[assignment,misc]
+        asyncio.locks.BoundedSemaphore = _real_asyncio_bounded_semaphore  # type: ignore[assignment,misc]
+        asyncio.locks.Barrier = _real_asyncio_barrier  # type: ignore[assignment,misc]
+        _async_parked_semaphores.clear()
+        _async_parked_barriers.clear()

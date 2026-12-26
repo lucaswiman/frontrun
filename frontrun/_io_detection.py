@@ -226,6 +226,45 @@ def clear_tx_store_task() -> None:
     _tx_store_var.set(_UNSET)
 
 
+def push_task_dpor_context(
+    *,
+    scheduler: Any = _UNSET,
+    thread_id: Any = _UNSET,
+    io_reporter: Any = _UNSET,
+    tx_store: bool = False,
+) -> tuple[list[tuple[contextvars.ContextVar[Any], contextvars.Token[Any]]], Any]:
+    """Install task-local DPOR contextvars and return ``(tokens, store)`` for exact restore."""
+    tokens: list[tuple[contextvars.ContextVar[Any], contextvars.Token[Any]]] = []
+    if scheduler is not _UNSET:
+        tokens.append((_dpor_scheduler_var, _dpor_scheduler_var.set(scheduler)))
+    if thread_id is not _UNSET:
+        tokens.append((_dpor_thread_id_var, _dpor_thread_id_var.set(thread_id)))
+    if io_reporter is not _UNSET:
+        tokens.append((_io_reporter_var, _io_reporter_var.set(io_reporter)))
+    store: Any = None
+    if tx_store:
+        store = _TxStore()
+        tokens.append((_tx_store_var, _tx_store_var.set(store)))
+    return tokens, store
+
+
+def pop_task_dpor_context(
+    tokens: list[tuple[contextvars.ContextVar[Any], contextvars.Token[Any]]] | None,
+) -> None:
+    """Restore task-local DPOR contextvars captured by ``push_task_dpor_context``."""
+    if not tokens:
+        clear_dpor_scheduler_task()
+        clear_dpor_thread_id_task()
+        clear_io_reporter_task()
+        clear_tx_store_task()
+        return
+    for var, token in reversed(tokens):
+        try:
+            var.reset(token)
+        except ValueError:
+            var.set(_UNSET)
+
+
 def get_dpor_context() -> tuple[Any, int] | None:
     """Return ``(scheduler, thread_id)`` if DPOR is active, else ``None``."""
     scheduler = get_dpor_scheduler()

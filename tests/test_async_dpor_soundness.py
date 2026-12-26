@@ -170,16 +170,16 @@ async def test_async_multi_lock_atomicity_without_inner_await() -> None:
 @pytest.mark.asyncio
 async def test_contended_async_lock_waits_for_schedule_after_unblock() -> None:
     """A task unblocking from a contended asyncio.Lock must call wait_until_scheduled_after_block."""
+    from frontrun._async_autopause import wrap_auto_paused_tasks
     from frontrun._async_cooperative import (
         _patch_asyncio_lock,
         _reset_async_lock_state,
         _unpatch_asyncio_lock,
     )
-    from frontrun._dpor_core import make_dpor_engine
 
     wait_calls: list[tuple[int, str]] = []
 
-    class SpyScheduler(AsyncDporScheduler):
+    class SpyReplayScheduler(_ReplayAsyncScheduler):
         async def wait_until_scheduled_after_block(self, task_id: int, reason: str) -> None:
             wait_calls.append((task_id, reason))
             await super().wait_until_scheduled_after_block(task_id, reason)
@@ -187,9 +187,10 @@ async def test_contended_async_lock_waits_for_schedule_after_unblock() -> None:
     _patch_asyncio_lock()
     try:
         _reset_async_lock_state()
-        engine = make_dpor_engine(num_threads=2, preemption_bound=None, max_branches=1000, max_executions=1)
-        execution = engine.begin_execution()
-        scheduler = SpyScheduler(engine, execution, 2)
+        # Schedule: task 0 enters, acquires lock, and yields at inner sleep(0);
+        # task 1 enters and contends on lock (blocks); task 0 resumes and releases;
+        # task 1 unblocks and waits for schedule before acquiring.
+        scheduler = SpyReplayScheduler([0, 1, 0, 1, 1], num_tasks=2)
         lock = asyncio.Lock()
 
         async def holder() -> None:
@@ -200,9 +201,8 @@ async def test_contended_async_lock_waits_for_schedule_after_unblock() -> None:
             async with lock:
                 await asyncio.sleep(0)
 
-        # Force holder to acquire first, yield while holding, contender blocks on acquire,
-        # then holder releases.
-        await scheduler.run_all([holder, contender])
+        wrapped = wrap_auto_paused_tasks({0: holder, 1: contender}, scheduler)
+        await scheduler.run_all(wrapped)
         assert any(reason == "lock acquire" for _, reason in wait_calls), (
             f"contended asyncio.Lock acquire never called wait_until_scheduled_after_block: {wait_calls}"
         )
@@ -631,7 +631,7 @@ async def test_virtual_timeouts_reject_nan() -> None:
             ("timeout_at", lambda: asyncio.timeout_at(float("nan"))),
         ]:
             try:
-                res = fn()
+                res: Any = fn()
                 if hasattr(res, "__aenter__"):
                     async with res:
                         await asyncio.sleep(0)

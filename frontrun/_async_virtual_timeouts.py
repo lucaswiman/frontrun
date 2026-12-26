@@ -47,8 +47,8 @@ __all__ = [
 ]
 
 _real_asyncio_wait_for = asyncio.wait_for
-_real_asyncio_timeout = getattr(asyncio, "timeout", None)
-_real_asyncio_timeout_at = getattr(asyncio, "timeout_at", None)
+_real_asyncio_timeout = asyncio.timeout
+_real_asyncio_timeout_at = asyncio.timeout_at
 # Whatever was installed when the outermost frontrun patch scope started.
 # These may be third-party instrumentation; unmanaged callers delegate to them
 # and the final unpatch restores them.  The ``_real_*`` objects above remain the
@@ -211,13 +211,12 @@ def _virtual_timeout_impl(value: float | None, *, at: bool) -> Any:
         real = _real_asyncio_timeout_at if at else _real_asyncio_timeout
     else:
         real = _saved_asyncio_timeout_at if at else _saved_asyncio_timeout
-    if internal or scheduler is None or task_id is None or clock is None or real is None:
-        if real is None:
-            name = "timeout_at" if at else "timeout"
-            raise RuntimeError(f"asyncio.{name} is not available on this Python version")
+    if internal or scheduler is None or task_id is None or clock is None:
         return real(value)
     if value is None:
         return _VirtualAsyncTimeoutContext(scheduler, task_id, None, deadline=None)
+    if math.isnan(value):
+        raise ValueError("Invalid timeout: NaN (not a number)")
     if at and isinstance(value, _VirtualLoopDeadline) and value.clock is clock:
         # timeout_at(cm.when()): the value carries its exact virtual deadline.
         # Recover it rather than round-tripping through loop.time(), which
@@ -379,6 +378,11 @@ async def _virtual_asyncio_wait_for(awaitable: Awaitable[Any], timeout: float | 
         wait_for = _real_asyncio_wait_for if internal else _saved_asyncio_wait_for
         return await wait_for(awaitable, timeout)
 
+    if math.isnan(timeout):
+        if asyncio.iscoroutine(awaitable):
+            awaitable.close()
+        raise ValueError("Invalid timeout: NaN (not a number)")
+
     if timeout <= 0:
         inner = asyncio.ensure_future(awaitable)
         if inner.done():
@@ -405,9 +409,17 @@ async def _virtual_asyncio_wait_for(awaitable: Awaitable[Any], timeout: float | 
     # schedule head stalls on the parked task until the wall-clock watchdog
     # cancels a *different* task mid-suspension (false counterexample).
     parked = engine_execution is None and not wraps_logical_task
-    token = _VirtualAsyncTimeoutToken(
-        on_fire=(lambda: scheduler.unpark_timed_wait(task_id)) if parked else None,
-    )
+
+    def _on_timeout_fire() -> None:
+        # Cancel the guarded inner awaitable immediately when the virtual
+        # deadline fires so it cannot run another step or mutate shared state
+        # while the waiter is waiting to be rescheduled.
+        if not inner.done():
+            inner.cancel()
+        if parked:
+            scheduler.unpark_timed_wait(task_id)
+
+    token = _VirtualAsyncTimeoutToken(on_fire=_on_timeout_fire)
     scheduler.add_timeout_deadline(task_id, clock.now() + timeout, token)
     if engine_execution is not None and event_blocked is not None:
         event_blocked.add(task_id)
@@ -464,13 +476,11 @@ def _patch_asyncio_timeouts() -> None:
         if _async_timeout_patch_count > 1:
             return
         _saved_asyncio_wait_for = asyncio.wait_for
-        _saved_asyncio_timeout = getattr(asyncio, "timeout", None)
-        _saved_asyncio_timeout_at = getattr(asyncio, "timeout_at", None)
+        _saved_asyncio_timeout = asyncio.timeout
+        _saved_asyncio_timeout_at = asyncio.timeout_at
         asyncio.wait_for = _virtual_asyncio_wait_for  # type: ignore[assignment]
-        if _real_asyncio_timeout is not None:
-            asyncio.timeout = _virtual_timeout_context  # type: ignore[assignment]
-        if _real_asyncio_timeout_at is not None:
-            asyncio.timeout_at = _virtual_timeout_at_context  # type: ignore[assignment]
+        asyncio.timeout = _virtual_timeout_context  # type: ignore[assignment]
+        asyncio.timeout_at = _virtual_timeout_at_context  # type: ignore[assignment]
 
 
 def _unpatch_asyncio_timeouts() -> None:
@@ -482,7 +492,5 @@ def _unpatch_asyncio_timeouts() -> None:
         if _async_timeout_patch_count > 0:
             return
         asyncio.wait_for = _saved_asyncio_wait_for  # type: ignore[assignment]
-        if _real_asyncio_timeout is not None:
-            asyncio.timeout = _saved_asyncio_timeout  # type: ignore[assignment]
-        if _real_asyncio_timeout_at is not None:
-            asyncio.timeout_at = _saved_asyncio_timeout_at  # type: ignore[assignment]
+        asyncio.timeout = _saved_asyncio_timeout  # type: ignore[assignment]
+        asyncio.timeout_at = _saved_asyncio_timeout_at  # type: ignore[assignment]

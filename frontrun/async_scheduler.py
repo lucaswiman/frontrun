@@ -50,15 +50,27 @@ from frontrun._async_autopause import _in_scheduler_pause
 from frontrun._deadlock import DeadlockError
 from frontrun._virtual_clock import real_monotonic
 
-# Real asyncio.sleep captured before any patching, for the shared pause() yield.
-# async_scheduler loads before explore() patches asyncio.sleep, so this is the
-# genuine original (same object _async_cooperative captures independently).
+# Real asyncio primitives captured before any patching.
 _real_asyncio_sleep = asyncio.sleep
+_real_asyncio_lock = asyncio.Lock
+_real_asyncio_condition = asyncio.Condition
+
+
+def _make_real_asyncio_condition() -> asyncio.Condition:
+    """Create an unpatched asyncio.Condition with a real underlying asyncio.Lock.
+
+    ``asyncio.Condition()`` looks up ``Lock`` in ``asyncio.locks`` globals when
+    no lock is passed; passing ``_real_asyncio_lock()`` explicitly keeps the
+    scheduler's own condition completely isolated from cooperative-lock patching.
+    """
+    return _real_asyncio_condition(_real_asyncio_lock())
+
 
 __all__ = [
     "InterleavedLoop",
     "SchedulerTimeoutError",
     "_AsyncSchedulerBase",
+    "_InternalSchedulerError",
     "_in_frontrun_timer",
     "_install_frontrun_timer_tagging",
     "_patch_loop_instance_attr",
@@ -82,6 +94,14 @@ _in_frontrun_timer: contextvars.ContextVar[bool] = contextvars.ContextVar("front
 
 class SchedulerTimeoutError(TimeoutError):
     """Timeout raised by frontrun's scheduler machinery, not user code."""
+
+
+class _InternalSchedulerError(RuntimeError):
+    """Wraps an unexpected error originating in frontrun's own scheduler plumbing."""
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
 
 
 class WorkerCancelledError(asyncio.CancelledError, RuntimeError):
@@ -267,12 +287,20 @@ class InterleavedLoop:
         """Wait for a physically-woken task to be scheduled again (no-op default)."""
 
     def report_task_sync(self, task_id: int, event_type: str, sync_id: int) -> None:
-        """Report a happens-before sync edge to the engine (no-op default)."""
+        """Report a happens-before sync edge to the engine (tracks turn sync activity)."""
+        self._turn_had_sync.add(task_id)
+
+    def has_turn_sync(self, task_id: Any) -> bool:
+        """Return whether *task_id* has already emitted a sync event in its current turn."""
+        return task_id in self._turn_had_sync
 
     def report_task_access(self, task_id: int, object_id: int, kind: str) -> None:
         """Report a memory / resource access to the engine (no-op default)."""
 
-    def on_task_suspended(self, task_id: int) -> None:
+    def report_task_first_access(self, task_id: int, object_id: int, kind: str) -> None:
+        """Report a non-attribute synthetic access to the engine (no-op default)."""
+
+    def on_task_suspended(self, task_id: int, yielded: Any = None) -> None:
         """Mark an ordinary natural await as physically suspended."""
 
     def on_task_resumed(self, task_id: int) -> None:
@@ -298,9 +326,10 @@ class InterleavedLoop:
         return False
 
     def __init__(self, *, deadlock_timeout: float = 5.0):
-        self._condition = asyncio.Condition()
+        self._condition = _make_real_asyncio_condition()
         self._finished = False
         self._error: Exception | None = None
+        self._internal_error: BaseException | None = None
         self._tasks_done: set[Any] = set()
         self._num_tasks: int = 0  # set by run_all
         self._waiting_count: int = 0
@@ -309,6 +338,8 @@ class InterleavedLoop:
         # tell "tasks blocked on unmanaged awaitables" from "tasks running".
         self._progress: int = 0
         self.deadlock_timeout = deadlock_timeout
+        self._turn_had_sync: set[Any] = set()
+        self._task_ctx_tokens: dict[Any, list[Any]] = {}
 
     # ------------------------------------------------------------------
     # Scheduling policy — override in subclasses
@@ -377,6 +408,7 @@ class InterleavedLoop:
             if self._finished or self._error:
                 return
             if self.should_proceed(task_id, marker):
+                self._turn_had_sync.discard(task_id)
                 self.on_proceed(task_id, marker)
                 self._condition.notify_all()
                 return
@@ -392,8 +424,9 @@ class InterleavedLoop:
             self._waiting_count += 1
             try:
                 if self._waiting_count >= alive and alive > 0:
-                    self._handle_all_waiting_deadlock(task_id, marker)
-                    return
+                    if not self._try_wake_before_all_waiting_deadlock():
+                        self._handle_all_waiting_deadlock(task_id, marker)
+                        return
 
                 while True:
                     try:
@@ -415,6 +448,7 @@ class InterleavedLoop:
                     if self._finished or self._error:
                         return
                     if self.should_proceed(task_id, marker):
+                        self._turn_had_sync.discard(task_id)
                         self.on_proceed(task_id, marker)
                         self._condition.notify_all()
                         return
@@ -458,6 +492,14 @@ class InterleavedLoop:
         self._on_error_set()
         self._condition.notify_all()
         return True
+
+    def _try_wake_before_all_waiting_deadlock(self) -> bool:
+        """Hook called under ``_condition`` before declaring an all-waiting deadlock.
+
+        Return True if a pending wakeup/notification was dispatched so the caller
+        should wait instead of aborting.
+        """
+        return False
 
     def _handle_all_waiting_deadlock(self, task_id: Any, marker: Any = None) -> None:
         """Handle instant deadlock: all alive tasks are waiting, none can proceed.
@@ -523,15 +565,20 @@ class InterleavedLoop:
         tasks: list[asyncio.Task[None]] = []
 
         def _cancel_error_peers() -> None:
-            current = asyncio.current_task()
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
             for task in tasks:
                 if task is not current and not task.done():
                     cleanup_cancellations.add(task)
                     task.cancel()
 
         async def _run(task_id: Any, func: Callable[..., Awaitable[None]]) -> None:
+            in_worker_body = False
             try:
                 self._setup_task_context(task_id)
+                in_worker_body = True
                 await func()
             except asyncio.CancelledError as e:
                 current = asyncio.current_task()
@@ -542,15 +589,30 @@ class InterleavedLoop:
                 await self._report_error(error)
                 _cancel_error_peers()
             except Exception as e:
-                errors[task_id] = e
-                await self._report_error(e)
-                _cancel_error_peers()
+                if not in_worker_body:
+                    if self._internal_error is None:
+                        self._internal_error = e
+                    await self._report_error(_InternalSchedulerError(e))
+                    _cancel_error_peers()
+                else:
+                    errors[task_id] = e
+                    await self._report_error(e)
+                    _cancel_error_peers()
             except BaseException as e:
-                errors[task_id] = e
-                await self._report_error(RuntimeError(f"worker {task_id!r} terminated with {type(e).__name__}"))
+                if not in_worker_body:
+                    if self._internal_error is None:
+                        self._internal_error = e
+                    await self._report_error(_InternalSchedulerError(e))
+                else:
+                    errors[task_id] = e
+                    await self._report_error(RuntimeError(f"worker {task_id!r} terminated with {type(e).__name__}"))
                 _cancel_error_peers()
             finally:
-                self._cleanup_task_context(task_id)
+                try:
+                    self._cleanup_task_context(task_id)
+                except BaseException as cleanup_exc:
+                    if self._internal_error is None:
+                        self._internal_error = cleanup_exc
                 await self._mark_done(task_id)
 
         tasks = [asyncio.create_task(_run(tid, func), name=str(tid)) for tid, func in task_funcs.items()]
@@ -572,6 +634,8 @@ class InterleavedLoop:
                 if not t.done():
                     t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if self._internal_error is not None:
+                raise self._internal_error from None
             # from None on the first two: a recorded deadlock or worker error is
             # the root cause, and chaining the timeout that merely surfaced it
             # would bury the real diagnosis.  The SchedulerTimeoutError below is
@@ -583,6 +647,20 @@ class InterleavedLoop:
             raise SchedulerTimeoutError(
                 "Tasks did not complete within timeout. Check for deadlocks in your schedule."
             ) from timeout_exc
+        except BaseException:
+            # External cancellation (or KeyboardInterrupt): cancel and await
+            # every worker task before returning so none leak past teardown.
+            cancelling_for_timeout = True
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        finally:
+            await self._cancel_background_tasks()
+
+        if self._internal_error is not None:
+            raise self._internal_error
 
         # A DeadlockError verdict is the root cause: report_error's first-wins
         # rule means a genuine worker error would have claimed self._error
@@ -637,7 +715,7 @@ class InterleavedLoop:
             if self._progress != before:
                 continue
             for _ in range(10):
-                await asyncio.sleep(0)
+                await _real_asyncio_sleep(0)
                 if self._progress != before or gathered.done():
                     break
             if gathered.done():
@@ -668,6 +746,9 @@ class InterleavedLoop:
         # scheduler cleanup before CancelledError reaches worker wrappers.
         raise TimeoutError
 
+    async def _cancel_background_tasks(self) -> None:
+        """Hook for subclasses that spawn helper background tasks during run_all()."""
+
     @property
     def had_error(self) -> bool:
         """True if an error was reported during execution."""
@@ -693,14 +774,41 @@ class _AsyncSchedulerBase(InterleavedLoop):
     #: Prefix for the "never scheduled" watchdog error (replay overrides it).
     _deadlock_prefix: str = "Deadlock"
 
-    def _notify_waiters_soon(self) -> None:
-        async def _notify() -> None:
-            async with self._condition:
-                self._condition.notify_all()
+    def __init__(self, *, deadlock_timeout: float = 5.0):
+        super().__init__(deadlock_timeout=deadlock_timeout)
+        self._notify_task: asyncio.Task[None] | None = None
 
-        asyncio.get_running_loop().create_task(_notify())
+    def _notify_waiters_soon(self) -> None:
+        if self._notify_task is not None and not self._notify_task.done():
+            return
+
+        async def _notify() -> None:
+            try:
+                async with self._condition:
+                    self._condition.notify_all()
+            finally:
+                self._notify_task = None
+
+        self._notify_task = asyncio.get_running_loop().create_task(_notify())
+
+    async def _cancel_background_tasks(self) -> None:
+        notify = self._notify_task
+        self._notify_task = None
+        if notify is not None and not notify.done():
+            notify.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await notify
 
     # -- scheduling hooks (subclass-provided) ---------------------------
+
+    def _try_wake_before_all_waiting_deadlock(self) -> bool:
+        # When an async turn handoff (e.g. on_task_yielded) already selected a
+        # runnable task whose notify task hasn't executed yet, notify all
+        # waiters right now instead of falsely declaring all-waiting deadlock.
+        if self._current_task is not None and self._current_task not in self._tasks_done:
+            self._condition.notify_all()
+            return True
+        return False
 
     def _should_kick(self, task_id: int) -> bool:
         """Whether ``kick_stalled_schedule`` should hand the turn onward now."""
@@ -760,9 +868,11 @@ class _AsyncSchedulerBase(InterleavedLoop):
                         self._error = SchedulerTimeoutError(
                             f"{self._deadlock_prefix}: task {task_id} woke from {reason} but was never scheduled"
                         )
+                        self._on_error_set()
                         self._condition.notify_all()
                         return
                 if not (self._finished or self._error):
+                    self._turn_had_sync.discard(task_id)
                     self._on_scheduled_after_block(task_id)
         finally:
             _in_scheduler_pause.set(depth)

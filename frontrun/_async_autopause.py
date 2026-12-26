@@ -21,10 +21,13 @@ def _notify_task_yielded(scheduler: Any, task_id: int) -> None:
         on_task_yielded(task_id)
 
 
-def _notify_task_suspended(scheduler: Any, task_id: int) -> None:
+def _notify_task_suspended(scheduler: Any, task_id: int, yielded: Any = None) -> None:
     hook = getattr(scheduler, "on_task_suspended", None)
     if hook is not None:
-        hook(task_id)
+        try:
+            hook(task_id, yielded)
+        except TypeError:
+            hook(task_id)
 
 
 def _notify_task_resumed(scheduler: Any, task_id: int) -> None:
@@ -58,10 +61,16 @@ class _AutoPauseIterator:
         self._buffered_value: Any = None
         self._naturally_blocked = False
 
-    def _mark_naturally_suspended(self) -> None:
+    def _mark_naturally_suspended(self, yielded: Any) -> None:
         if _in_scheduler_pause.get() > 0:
             return
-        _notify_task_suspended(self._scheduler, self._task_id)
+        # Bare ``None`` (e.g. ``await asyncio.sleep(0)``) and already-resolved
+        # Futures resume on the very next event-loop tick without blocking;
+        # marking the task engine-blocked on them hides a runnable task from
+        # DPOR and lets virtual-clock autojump fire timers prematurely.
+        if yielded is None or (isinstance(yielded, asyncio.Future) and yielded.done()):
+            return
+        _notify_task_suspended(self._scheduler, self._task_id, yielded)
         self._naturally_blocked = True
 
     def _mark_naturally_resumed(self) -> None:
@@ -76,14 +85,17 @@ class _AutoPauseIterator:
     def __iter__(self) -> _AutoPauseIterator:
         return self
 
+    def _after_inner_yield(self, yielded: Any) -> Any:
+        self._mark_naturally_suspended(yielded)
+        _notify_task_yielded(self._scheduler, self._task_id)
+        return yielded
+
     def _resume_inner(self) -> Any:
         """The pause coroutine finished: clear it, resume the inner coroutine
         with the buffered value, and report the await-point yield."""
         self._pause_iter = None
         yielded = self._inner.send(self._buffered_value)
-        self._mark_naturally_suspended()
-        _notify_task_yielded(self._scheduler, self._task_id)
-        return yielded
+        return self._after_inner_yield(yielded)
 
     def send(self, value: Any) -> Any:
         if self._pause_iter is not None:
@@ -93,7 +105,10 @@ class _AutoPauseIterator:
                 return self._resume_inner()
 
         if _in_scheduler_pause.get() > 0:
-            return self._inner.send(value)
+            yielded = self._inner.send(value)
+            if _in_scheduler_pause.get() == 0:
+                return self._after_inner_yield(yielded)
+            return yielded
 
         self._mark_naturally_resumed()
         self._buffered_value = value
@@ -145,11 +160,14 @@ class _AutoPauseIterator:
                 # teardown): unwind the user coroutine with what actually
                 # escaped, exactly where an unwrapped await would raise.
                 self._pause_iter = None
-                return self._inner.throw(exc)
+                yielded = self._inner.throw(exc)
+                return self._after_inner_yield(yielded)
         self._mark_naturally_resumed()
         if val is None and tb is None:
-            return self._inner.throw(typ)
-        return self._inner.throw(typ, val, tb)
+            yielded = self._inner.throw(typ)
+        else:
+            yielded = self._inner.throw(typ, val, tb)
+        return self._after_inner_yield(yielded)
 
     def close(self) -> None:
         self._close_pause_iter()

@@ -57,6 +57,7 @@ from frontrun._async_autopause import (
 )
 from frontrun._async_cooperative import _guard_async_exploration, _real_asyncio_sleep
 from frontrun._certificate import PassEvidence, certify_pass
+from frontrun._deadlock import DeadlockError
 from frontrun._random_schedules import burst_round, fair_schedule_strategy, random_round_robin_schedule
 from frontrun._sql_cursor_async import patch_sql_async, unpatch_sql_async
 from frontrun._threaded_runner import PatchScope
@@ -446,30 +447,25 @@ class AwaitScheduler(InterleavedLoop):
         # cursors report table/row accesses.  The random shuffler has no DPOR
         # engine, so report_and_wait / row-lock methods are no-ops; scheduling
         # already happens at await points.
-        from frontrun._io_detection import (
-            set_dpor_scheduler_task,
-            set_dpor_thread_id_task,
-            set_io_reporter_task,
-            set_tx_store_task,
-        )
-
-        set_dpor_scheduler_task(self)
-        set_dpor_thread_id_task(task_id)
-        set_tx_store_task()
+        from frontrun._io_detection import push_task_dpor_context
 
         def _io_reporter(resource_id: str, kind: str) -> None:
             current = _task_id_var.get()
             self.sql_accesses.append((current if current is not None else task_id, resource_id, kind))
 
-        set_io_reporter_task(_io_reporter)
+        tokens, _ = push_task_dpor_context(
+            scheduler=self,
+            thread_id=task_id,
+            io_reporter=_io_reporter,
+            tx_store=True,
+        )
+        self._task_ctx_tokens[task_id] = tokens
 
     def _cleanup_task_context(self, task_id: Any) -> None:
         if self._detect_sql:
-            from frontrun._io_detection import set_dpor_scheduler_task, set_dpor_thread_id_task, set_io_reporter_task
+            from frontrun._io_detection import pop_task_dpor_context
 
-            set_dpor_scheduler_task(None)
-            set_dpor_thread_id_task(None)
-            set_io_reporter_task(None)
+            pop_task_dpor_context(self._task_ctx_tokens.pop(task_id, None))
         _scheduler_var.set(None)
         _task_id_var.set(None)
 
@@ -493,7 +489,7 @@ class AwaitScheduler(InterleavedLoop):
         depth = _in_scheduler_pause.get()
         _in_scheduler_pause.set(depth + 1)
         try:
-            await asyncio.sleep(0)
+            await _real_asyncio_sleep(0)
             await super().pause(task_id, marker)
         finally:
             _in_scheduler_pause.set(depth)
@@ -514,7 +510,6 @@ class AsyncShuffler:
 
     def __init__(self, scheduler: AwaitScheduler):
         self.scheduler = scheduler
-        self.errors: dict[int, Exception] = {}
         # Whether the most recent run was cut short by a timeout/deadlock.
         # When True the resulting state is partial/cancelled and must NOT be
         # evaluated as a normal completion.
@@ -786,8 +781,6 @@ async def explore_async_random(
         virtual_time=clock != "real",
         pin_loop_time=asyncio.get_running_loop() if clock != "real" else None,
     ):
-        import time
-
         rng = random.Random(seed)
         num_tasks = len(tasks)
         # Verdict-less accumulator: the pass verdict is only stamped by
@@ -798,10 +791,10 @@ async def explore_async_random(
         decisive_executions = 0
         inconclusive_timeouts = 0
         max_ops_truncations = 0
-        total_deadline = time.monotonic() + total_timeout if total_timeout is not None else None
+        total_deadline = _real_monotonic() + total_timeout if total_timeout is not None else None
 
         for _attempt in range(max_attempts):
-            if total_deadline is not None and time.monotonic() > total_deadline:
+            if total_deadline is not None and _real_monotonic() > total_deadline:
                 # A pre-expired budget explores nothing: the final result is
                 # then inconclusive, never a vacuous pass.
                 break
@@ -845,6 +838,8 @@ async def explore_async_random(
                 try:
                     await runner.run(funcs, timeout=timeout_per_run, detect_external_deadlock=False)
                 except Exception as task_err:  # noqa: BLE001
+                    if scheduler._internal_error is not None and task_err is scheduler._internal_error:
+                        raise
                     if scheduler._max_ops_exhausted:
                         result.num_explored += 1
                         seen_schedule_hashes.add(hash(tuple(schedule)))
@@ -881,15 +876,15 @@ async def explore_async_random(
                 # constructive counterexample and is surfaced; a plain wall-clock
                 # timeout with no scheduler-detected deadlock only means the
                 # worker was slow, which is inconclusive.
-                if runner.scheduler.had_error:
+                if isinstance(runner.scheduler._error, DeadlockError):
                     result.property_holds = False
                     result.counterexample = schedule
                     result.unique_interleavings = len(seen_schedule_hashes)
                     sched_err = runner.scheduler._error
-                    detail = str(sched_err) if sched_err is not None else "tasks did not complete within the timeout"
+                    detail = sched_err.cycle_description or str(sched_err)
                     result.explanation = f"Deadlock detected after {result.num_explored} interleaving(s).\n\n{detail}"
                     return result
-                if runner.timed_out:
+                if runner.timed_out or runner.scheduler.had_error:
                     inconclusive_timeouts += 1
                     continue
 

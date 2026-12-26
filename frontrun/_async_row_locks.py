@@ -73,6 +73,8 @@ class AsyncRowLockProtocol:
                 if self._registry.active_lock_owner(res_id) is None:
                     newly_acquired.append(res_id)
                 self._registry.record_acquire(task_id, res_id, graph)
+                if self._host._error is None:
+                    self._host.report_task_sync(task_id, "lock_acquire", lock_id)
                 acquired.append(res_id)
             return acquired
         except BaseException:
@@ -81,10 +83,26 @@ class AsyncRowLockProtocol:
 
     def release(self, task_id: int, resources: list[str] | None = None) -> None:
         graph = _async_cooperative._async_wait_graph
-        for res_id, _lock_id in self._registry.pop(task_id, graph, resources):
-            for _waiter, future in self.waiters.get(res_id, []):
+        released = self._registry.pop(task_id, graph, resources)
+        woke_any = False
+        for res_id, lock_id in released:
+            if self._host._error is None:
+                self._host.report_task_sync(task_id, "lock_release", lock_id)
+            for waiter, future in self.waiters.get(res_id, []):
+                # Mirror _unblock_primitive_waiter: make the woken waiter
+                # immediately runnable in both the engine and replay view so
+                # the next scheduling step can pick it before its coroutine
+                # resumes.
+                self._host._event_blocked.discard(waiter)
+                self._host._lock_blocked.pop(waiter, None)
+                self._host.execution.unblock_thread(waiter)
                 if not future.done():
                     future.set_result(None)
+                woke_any = True
+        if woke_any:
+            notify = getattr(self._host, "_notify_waiters_soon", None)
+            if notify is not None:
+                notify()
 
     def wake_all(self) -> None:
         for waiters in self.waiters.values():
