@@ -29,7 +29,12 @@ use path::SearchStrategy;
 struct PyDporEngine {
     inner: DporEngine,
     execution: Option<Py<PyExecution>>,
+    engine_id: u64,
+    next_execution_id: u64,
+    active_execution_id: Option<u64>,
 }
+
+static NEXT_ENGINE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Per-execution state, exposed to Python.
 ///
@@ -39,6 +44,8 @@ struct PyDporEngine {
 #[pyclass]
 struct PyExecution {
     inner: Execution,
+    engine_id: u64,
+    execution_id: u64,
 }
 
 #[pymethods]
@@ -53,16 +60,30 @@ impl PyDporEngine {
         search: Option<&str>,
     ) -> PyResult<Self> {
         let strategy = Self::parse_search_strategy(search)?;
+        let engine_id = NEXT_ENGINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             inner: DporEngine::new(num_threads, preemption_bound, max_branches, max_executions, strategy),
             execution: None,
+            engine_id,
+            next_execution_id: 0,
+            active_execution_id: None,
         })
     }
 
     /// Start a new execution. Returns fresh per-execution state.
     fn begin_execution(&mut self, py: Python<'_>) -> PyResult<Py<PyExecution>> {
-        let execution = Py::new(py, PyExecution { inner: self.inner.begin_execution() })?;
+        self.next_execution_id = self.next_execution_id.wrapping_add(1);
+        let execution_id = self.next_execution_id;
+        let execution = Py::new(
+            py,
+            PyExecution {
+                inner: self.inner.begin_execution(),
+                engine_id: self.engine_id,
+                execution_id,
+            },
+        )?;
         self.execution = Some(execution.clone_ref(py));
+        self.active_execution_id = Some(execution_id);
         Ok(execution)
     }
 
@@ -157,6 +178,21 @@ impl PyDporEngine {
         Ok(())
     }
 
+    /// Report a Python-level I/O access (Redis, SQL) pinned to an explicit `path_id`.
+    fn report_synced_io_access_at(
+        &mut self,
+        execution: &mut PyExecution,
+        thread_id: usize,
+        object_id: u64,
+        kind: &str,
+        path_id: usize,
+    ) -> PyResult<()> {
+        self.check_execution_and_thread(execution, thread_id)?;
+        let access_kind = Self::parse_access_kind(kind)?;
+        self.inner.process_synced_io_access_at(&mut execution.inner, thread_id, object_id, access_kind, path_id);
+        Ok(())
+    }
+
     /// Report an I/O access (file/socket).  Uses a separate vector clock
     /// that ignores lock-based happens-before, so I/O from different
     /// threads is always treated as potentially concurrent.
@@ -219,9 +255,13 @@ impl PyDporEngine {
 
     /// Finish current execution and advance to next path. Returns True if more to explore.
     fn next_execution(&mut self, py: Python<'_>) -> PyResult<bool> {
-        let Some(execution) = self.execution.take() else { return Ok(false) };
-        let borrowed = execution.try_borrow(py)?;
-        let has_more = self.inner.next_execution_after(&borrowed.inner);
+        let Some(execution) = self.execution.as_ref() else { return Ok(false) };
+        let has_more = {
+            let borrowed = execution.try_borrow(py)?;
+            self.inner.next_execution_after(&borrowed.inner)
+        };
+        self.execution = None;
+        self.active_execution_id = None;
         Ok(has_more)
     }
 
@@ -294,6 +334,11 @@ impl PyDporEngine {
     }
 
     fn check_execution(&self, execution: &PyExecution) -> PyResult<()> {
+        if execution.engine_id != self.engine_id || Some(execution.execution_id) != self.active_execution_id {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "execution does not match this engine's active execution",
+            ));
+        }
         let expected = self.inner.num_threads();
         let actual = execution.inner.threads.len();
         if actual != expected {
@@ -331,7 +376,7 @@ impl PyDporEngine {
     ///   - "round-robin:7"               → RoundRobin with seed=7
     ///   - "stride"                      → Stride with seed=0
     ///   - "stride:3"                    → Stride with seed=3
-    ///   - "conflict-first"              → ConflictFirst (deterministic priority by race depth)
+    ///   - "conflict-first"              → ConflictFirst (reverse DFS, highest thread ID first)
     fn parse_search_strategy(search: Option<&str>) -> PyResult<SearchStrategy> {
         match search {
             None | Some("dfs") => Ok(SearchStrategy::Dfs),

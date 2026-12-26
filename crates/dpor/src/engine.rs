@@ -353,6 +353,18 @@ impl DporEngine {
         kind: AccessKind,
     ) {
         let current_path_id = self.path.current_position().saturating_sub(1);
+        self.process_synced_io_access_at(execution, thread_id, object_id, kind, current_path_id);
+    }
+
+    /// Like [`process_synced_io_access`] but pins attribution to `current_path_id`.
+    pub fn process_synced_io_access_at(
+        &mut self,
+        execution: &mut Execution,
+        thread_id: usize,
+        object_id: ObjectId,
+        kind: AccessKind,
+        current_path_id: usize,
+    ) {
         self.record_access_impl(
             execution,
             thread_id,
@@ -437,9 +449,11 @@ impl DporEngine {
                 });
             }
             SyncEvent::LockAttempt { lock_id, acquired } => {
+                let lock_obj_id = lock_id ^ Self::LOCK_OBJECT_XOR;
                 if !acquired {
-                    let lock_obj_id = lock_id ^ Self::LOCK_OBJECT_XOR;
                     self.process_io_access_at(execution, thread_id, lock_obj_id, AccessKind::Write, pid);
+                } else {
+                    self.path.record_access(pid, lock_obj_id, AccessKind::Write);
                 }
                 self.deferred_lock_attempts.push(DeferredLockAttempt {
                     thread_id,
@@ -449,6 +463,8 @@ impl DporEngine {
                 });
             }
             SyncEvent::LockRelease { lock_id } => {
+                let lock_obj_id = lock_id ^ Self::LOCK_OBJECT_XOR;
+                self.path.record_access(pid, lock_obj_id, AccessKind::Write);
                 let vv = execution.threads[thread_id].dpor_vv.clone();
                 execution.lock_release_vv.insert(lock_id, vv);
                 // Publish the pre-release clock, then advance the releaser's
@@ -541,6 +557,13 @@ impl DporEngine {
             }
         }
 
+        // Index attempts by lock_id (preserving execution order) to avoid
+        // O(releases * attempts) scanning.
+        let mut attempts_by_lock: HashMap<u64, Vec<&DeferredLockAttempt>> = HashMap::new();
+        for attempt in &attempts {
+            attempts_by_lock.entry(attempt.lock_id).or_default().push(attempt);
+        }
+
         for release in &releases {
             let has_later_acquire = max_acquire_by_thread
                 .get(release.thread_id)
@@ -556,22 +579,22 @@ impl DporEngine {
                 }
             }
 
-            for attempt in &attempts {
-                if attempt.lock_id == release.lock_id
-                    && attempt.thread_id != release.thread_id
-                {
-                    if attempt.path_id > release.path_id {
-                        self.path.insert_reversal_wakeup(
-                            release.path_id,
-                            attempt.path_id,
-                            attempt.thread_id,
-                        );
-                    } else if !attempt.acquired {
-                        self.path.insert_reversal_wakeup(
-                            attempt.path_id,
-                            release.path_id,
-                            release.thread_id,
-                        );
+            if let Some(lock_attempts) = attempts_by_lock.get(&release.lock_id) {
+                for attempt in lock_attempts {
+                    if attempt.thread_id != release.thread_id {
+                        if attempt.path_id > release.path_id {
+                            self.path.insert_reversal_wakeup(
+                                release.path_id,
+                                attempt.path_id,
+                                attempt.thread_id,
+                            );
+                        } else if !attempt.acquired {
+                            self.path.insert_reversal_wakeup(
+                                attempt.path_id,
+                                release.path_id,
+                                release.thread_id,
+                            );
+                        }
                     }
                 }
             }

@@ -27,7 +27,7 @@
  {params_resolved, params_unresolved}.
  ***************************************************************************)
 
-EXTENDS Integers, Sequences, FiniteSets, TLC
+EXTENDS Integers, FiniteSets, TLC
 
 CONSTANTS
     Tables,        \* e.g. {"accounts", "users"}
@@ -181,7 +181,7 @@ Check ==
 
 Next == Check
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Spec == Init /\ [][Next]_vars
 
 (* --------------------------------------------------------------------------
    INVARIANTS — The Properties We Verify
@@ -269,13 +269,11 @@ DifferentRowsIndependent ==
 
 \* INVARIANT 10: Suppression correctness.
 \*
-\* The suppression flag (_sql_suppress) is set iff parsing succeeded AND
-\* at least one table was found.  Endpoint reports are skipped only when
-\* suppression is active.  This means: if suppression is active, SQL-level
-\* MUST have reported something (at least one table).
-\*
-\* Model this as: parsed=TRUE implies AccessKinds is non-empty for all
-\* statement types in our classification.
+\* Endpoint I/O suppression is active for parsed SQL statements (which report
+\* table/row accesses plus a __database__ read intent) and for opaque/unparsed
+\* statements (which report a conservative __database__ write; see
+\* SuppressionSafety.tla). For parsed operations in this refinement model,
+\* AccessKinds must be non-empty.
 
 SuppressionCorrectness ==
     op1.parsed => (AccessKinds(op1) /= {})

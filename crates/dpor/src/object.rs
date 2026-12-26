@@ -139,12 +139,18 @@ impl ObjectState {
     }
 
     /// Record the **latest** access per thread (single-entry semantics):
-    /// each new access replaces the previous one.
+    /// each new access replaces the previous one, unless an out-of-order pinned
+    /// report arrives with an older `path_id`.
     pub fn record_access(&mut self, access: Access, kind: AccessKind) {
         let thread_id = access.thread_id;
         let slots = self.slots_for_mut(kind);
         if thread_id >= slots.len() {
             slots.resize(thread_id + 1, None);
+        }
+        if let Some(existing) = &slots[thread_id] {
+            if access.path_id < existing.first.path_id {
+                return;
+            }
         }
         slots[thread_id] = Some(AccessSpan::new(access));
     }
@@ -163,10 +169,14 @@ impl ObjectState {
         }
         match &mut slots[thread_id] {
             Some(span) => {
-                if span.first.path_id == access.path_id {
+                if access.path_id < span.first.path_id {
+                    let prev_first = std::mem::replace(&mut span.first, access);
+                    if span.last.is_none() {
+                        span.last = Some(prev_first);
+                    }
+                } else if span.first.path_id == access.path_id {
                     span.first = access;
-                    span.last = None;
-                } else {
+                } else if span.last.as_ref().is_none_or(|last| access.path_id >= last.path_id) {
                     span.last = Some(access);
                 }
             }

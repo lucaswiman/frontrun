@@ -25,7 +25,7 @@
      conservatively reports a conflict with every other SQL operation.
  ***************************************************************************)
 
-EXTENDS Integers, FiniteSets, TLC
+EXTENDS FiniteSets, TLC
 
 CONSTANTS
     Tables,

@@ -22,6 +22,7 @@
 //!   `Sleep' = {q ∈ sleep(E) | E ⊢ p♦q}`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::access::AccessKind;
 use crate::thread::ThreadStatus;
@@ -55,6 +56,7 @@ pub(crate) enum TraceStatus {
 pub struct ExploredStep {
     pub steps: Vec<AccessMap>,
     pub synchronization: bool,
+    pub runnable_change: bool,
     pub(crate) trace_status: TraceStatus,
 }
 
@@ -151,9 +153,10 @@ pub struct Branch {
     /// Wakeup tree: threads/sequences to explore at this scheduling point.
     /// Paper: wut(E) in Algorithm 2 (JACM'17 p.24).
     pub wakeup: WakeupTree,
-    // Sync operations and changes in runnable actors can enable another step
-    // even when their recorded memory footprints are disjoint.
+    // Explicit synchronization operations (locks, spawn/join via `process_sync`).
     synchronization: bool,
+    // Runnable-set changes (thread finished/blocked/unblocked) observed by `schedule_preferred`.
+    runnable_change: bool,
     /// Sleep set: threads excluded from wakeup tree insertion because
     /// an equivalent execution starting with them has already been explored.
     /// Indexed by thread ID; `true` = sleeping.
@@ -162,12 +165,12 @@ pub struct Branch {
     pub active_accesses: AccessMap,
     /// For each previously-explored (Visited) thread at this position,
     /// its recorded step snapshot in state `s[E]`.
-    pub explored_steps: HashMap<usize, ExploredStep>,
+    pub explored_steps: HashMap<usize, Arc<ExploredStep>>,
     /// Sleep set entries propagated from the previous scheduling point.
     ///
     /// Paper ref: Algorithm 2 line 16 (JACM'17 p.24):
     ///   Sleep' = {q ∈ sleep(E) | E ⊢ p♦q}
-    pub propagated_sleep_steps: HashMap<usize, ExploredStep>,
+    pub propagated_sleep_steps: HashMap<usize, Arc<ExploredStep>>,
 }
 
 impl Branch {
@@ -179,6 +182,7 @@ impl Branch {
             preemptions,
             wakeup: WakeupTree::empty(),
             synchronization: false,
+            runnable_change: false,
             sleep: vec![false; num_threads],
             active_accesses: HashMap::new(),
             explored_steps: HashMap::new(),
@@ -231,6 +235,14 @@ impl Path {
         let Some(branch) = self.branches.get_mut(position) else { return };
         if !branch.synchronization {
             branch.synchronization = true;
+            self.refresh_sleep_after(position);
+        }
+    }
+
+    fn mark_runnable_change(&mut self, position: usize) {
+        let Some(branch) = self.branches.get_mut(position) else { return };
+        if !branch.runnable_change {
+            branch.runnable_change = true;
             self.refresh_sleep_after(position);
         }
     }
@@ -297,7 +309,7 @@ impl Path {
             // The engine runs ahead of physical execution by at most one
             // scheduling step. Cover both possible origins of this change.
             for pos in self.pos.saturating_sub(2)..self.pos {
-                self.mark_synchronization(pos);
+                self.mark_runnable_change(pos);
             }
         }
         self.previous_runnable.clear();
@@ -309,6 +321,7 @@ impl Path {
             self.propagate_sleep(self.pos);
             self.branches[self.pos].active_accesses.clear();
             self.branches[self.pos].synchronization = false;
+            self.branches[self.pos].runnable_change = false;
             let chosen = self.branches[self.pos].active_thread;
             self.pos += 1;
             return Some(chosen);
@@ -403,15 +416,22 @@ impl Path {
         let prev_branch = &self.branches[prev];
         let prev_active_thread = prev_branch.active_thread;
         let prev_sync = prev_branch.synchronization;
+        let prev_any_sync = prev_sync || prev_branch.runnable_change;
         let prev_accesses = &prev_branch.active_accesses;
 
         let stays_asleep = |step: &ExploredStep| -> bool {
             match step.trace_status {
-                TraceStatus::Contended if prev_sync => return false,
-                TraceStatus::Incomplete if prev_sync || !prev_accesses.is_empty() => return false,
+                TraceStatus::Contended if prev_any_sync => return false,
+                TraceStatus::Incomplete if prev_any_sync || !prev_accesses.is_empty() => return false,
                 _ => {}
             }
-            if step.synchronization && step.steps.iter().all(HashMap::is_empty) && prev_sync {
+            if step.synchronization && prev_sync {
+                return false;
+            }
+            if (step.synchronization || step.runnable_change)
+                && step.steps.iter().all(HashMap::is_empty)
+                && prev_any_sync
+            {
                 return false;
             }
             step.steps
@@ -419,7 +439,7 @@ impl Path {
                 .all(|s| accesses_are_independent(s, prev_accesses))
         };
 
-        let mut propagated: HashMap<usize, ExploredStep> = HashMap::new();
+        let mut propagated: HashMap<usize, Arc<ExploredStep>> = HashMap::new();
 
         // 1. Propagated-sleeping threads from earlier positions.
         for (&tid, step) in &prev_branch.propagated_sleep_steps {
@@ -427,7 +447,7 @@ impl Path {
                 continue;
             }
             if stays_asleep(step) {
-                propagated.insert(tid, step.clone());
+                propagated.insert(tid, Arc::clone(step));
             }
         }
 
@@ -438,7 +458,7 @@ impl Path {
             }
             if let Some(step) = prev_branch.explored_steps.get(&tid) {
                 if stays_asleep(step) {
-                    propagated.insert(tid, step.clone());
+                    propagated.insert(tid, Arc::clone(step));
                 }
             }
         }
@@ -546,21 +566,37 @@ impl Path {
             branch.threads.get(thread_id).copied(),
             Some(ThreadStatus::Pending) | Some(ThreadStatus::Visited)
         );
-        runnable
-            && (branch.wakeup.contains_thread(thread_id)
-                || branch.sleep.get(thread_id).copied().unwrap_or(false)
-                || branch.propagated_sleep_steps.contains_key(&thread_id))
+        if !runnable {
+            return false;
+        }
+        if branch.wakeup.contains_thread(thread_id) {
+            return true;
+        }
+        if branch.sleep.get(thread_id).copied().unwrap_or(false)
+            && branch
+                .explored_steps
+                .get(&thread_id)
+                .is_some_and(|s| s.trace_status == TraceStatus::Complete)
+        {
+            return true;
+        }
+        branch
+            .propagated_sleep_steps
+            .get(&thread_id)
+            .is_some_and(|s| s.trace_status == TraceStatus::Complete)
     }
 
     /// Advance to the next unexplored execution path.
     /// Picks the next thread from the wakeup tree at the deepest branch.
     pub fn step(&mut self) -> bool {
         // Under preemption bounding, collect each popped branch's active
-        // accesses by thread (zero-clone moves) so that when we reach the
-        // backtrack point we capture the visited thread's branch-local future
-        // steps without polluting sibling branches.
+        // accesses and synchronization flags by thread so that when we reach
+        // the backtrack point we capture the visited thread's branch-local
+        // future steps without polluting sibling branches.
         let collect_future = self.preemption_bound.is_some();
         let mut popped_by_thread: HashMap<usize, Vec<AccessMap>> = HashMap::new();
+        let mut popped_sync_by_thread: HashMap<usize, bool> = HashMap::new();
+        let mut popped_runnable_by_thread: HashMap<usize, bool> = HashMap::new();
 
         while let Some(branch) = self.branches.last_mut() {
             let active = branch.active_thread;
@@ -573,18 +609,27 @@ impl Path {
                     .copied()
                     .unwrap_or(TraceStatus::Complete);
                 let mut steps = vec![accesses];
+                let mut synchronization = branch.synchronization;
+                let mut runnable_change = branch.runnable_change;
                 if collect_future {
                     if let Some(later) = popped_by_thread.get(&active) {
                         steps.extend(later.iter().rev().cloned());
                     }
+                    if popped_sync_by_thread.get(&active).copied().unwrap_or(false) {
+                        synchronization = true;
+                    }
+                    if popped_runnable_by_thread.get(&active).copied().unwrap_or(false) {
+                        runnable_change = true;
+                    }
                 }
                 branch.explored_steps.insert(
                     active,
-                    ExploredStep {
+                    Arc::new(ExploredStep {
                         steps,
-                        synchronization: branch.synchronization,
+                        synchronization,
+                        runnable_change,
                         trace_status,
-                    },
+                    }),
                 );
                 if active < branch.sleep.len() {
                     branch.sleep[active] = true;
@@ -606,34 +651,44 @@ impl Path {
             // explored, some sleep set optimizations lost). This is the right
             // trade-off for stop_on_first=True where finding the first bug fast
             // matters more than minimizing total exploration.
-            let next_thread = {
-                let threads = branch.wakeup.root_threads();
-                if threads.is_empty() {
-                    None
-                } else {
-                    let mut sorted = threads;
-                    sorted.sort_unstable();
-                    let n = sorted.len();
-                    Some(match &self.search_strategy {
-                        SearchStrategy::Dfs => sorted[0],
-                        SearchStrategy::BitReversal { seed } => {
-                            let idx = bit_reversal_index(self.selection_counter, *seed, n);
-                            self.selection_counter += 1;
-                            sorted[idx]
-                        }
-                        SearchStrategy::RoundRobin { seed } => {
-                            let idx = ((self.selection_counter.wrapping_add(*seed)) % n as u64) as usize;
-                            self.selection_counter += 1;
-                            sorted[idx]
-                        }
-                        SearchStrategy::Stride { seed } => {
-                            let stride = coprime_stride(*seed, n);
-                            let idx = ((self.selection_counter.wrapping_mul(stride as u64)) % n as u64) as usize;
-                            self.selection_counter += 1;
-                            sorted[idx]
-                        }
-                        SearchStrategy::ConflictFirst => sorted[n - 1],
-                    })
+            let next_thread = match &self.search_strategy {
+                SearchStrategy::Dfs => branch.wakeup.min_thread(),
+                SearchStrategy::ConflictFirst => branch.wakeup.root_threads().into_iter().max(),
+                SearchStrategy::BitReversal { seed } => {
+                    let mut sorted = branch.wakeup.root_threads();
+                    if sorted.is_empty() {
+                        None
+                    } else {
+                        sorted.sort_unstable();
+                        let idx = bit_reversal_index(self.selection_counter, *seed, sorted.len());
+                        self.selection_counter = self.selection_counter.wrapping_add(1);
+                        Some(sorted[idx])
+                    }
+                }
+                SearchStrategy::RoundRobin { seed } => {
+                    let mut sorted = branch.wakeup.root_threads();
+                    if sorted.is_empty() {
+                        None
+                    } else {
+                        sorted.sort_unstable();
+                        let n = sorted.len() as u64;
+                        let idx = (self.selection_counter.wrapping_add(*seed) % n) as usize;
+                        self.selection_counter = self.selection_counter.wrapping_add(1);
+                        Some(sorted[idx])
+                    }
+                }
+                SearchStrategy::Stride { seed } => {
+                    let mut sorted = branch.wakeup.root_threads();
+                    if sorted.is_empty() {
+                        None
+                    } else {
+                        sorted.sort_unstable();
+                        let n = sorted.len();
+                        let stride = coprime_stride(*seed, n);
+                        let idx = (self.selection_counter.wrapping_mul(stride as u64) % n as u64) as usize;
+                        self.selection_counter = self.selection_counter.wrapping_add(1);
+                        Some(sorted[idx])
+                    }
                 }
             };
             if let Some(next) = next_thread {
@@ -655,15 +710,31 @@ impl Path {
                 return true;
             }
 
-            if let Some(popped) = self.branches.pop() {
+            if let Some(mut popped) = self.branches.pop() {
                 if collect_future {
-                    if let Some(step) = popped.explored_steps.get(&popped.active_thread) {
-                        if let Some(first) = step.steps.first() {
+                    if popped.synchronization {
+                        popped_sync_by_thread.insert(popped.active_thread, true);
+                    }
+                    if popped.runnable_change {
+                        popped_runnable_by_thread.insert(popped.active_thread, true);
+                    }
+                    if let Some(step_arc) = popped.explored_steps.remove(&popped.active_thread) {
+                        if step_arc.synchronization {
+                            popped_sync_by_thread.insert(popped.active_thread, true);
+                        }
+                        if step_arc.runnable_change {
+                            popped_runnable_by_thread.insert(popped.active_thread, true);
+                        }
+                        let first_map = match Arc::try_unwrap(step_arc) {
+                            Ok(step) => step.steps.into_iter().next(),
+                            Err(shared) => shared.steps.first().cloned(),
+                        };
+                        if let Some(first) = first_map {
                             if !first.is_empty() {
                                 popped_by_thread
                                     .entry(popped.active_thread)
                                     .or_default()
-                                    .push(first.clone());
+                                    .push(first);
                             }
                         }
                     }
@@ -697,7 +768,7 @@ impl Path {
         e_prime_pos: usize,
         resource_groups: &HashMap<u64, u64>,
     ) -> bool {
-        if e_pos >= self.branches.len() {
+        if e_prime_pos <= e_pos + 1 || e_pos >= self.branches.len() {
             return false;
         }
         // Collect groups of the racing event's accesses
@@ -771,7 +842,9 @@ impl Path {
 
         let mut sequence = Vec::new();
         let endpoint = self.branches.get(e_prime_pos);
-        let mut commute = endpoint.is_some();
+        let mut commute = endpoint.is_some()
+            && !(e_branch.synchronization && e_branch.active_accesses.is_empty())
+            && !endpoint.is_some_and(|end| end.synchronization && end.active_accesses.is_empty());
         for pos in (e_pos + 1)..e_prime_pos {
             if let Some(step_branch) = self.branches.get(pos) {
                 let step_thread = step_branch.active_thread;
@@ -795,10 +868,11 @@ impl Path {
                     }
                 } else {
                     sequence.push(step_thread);
-                    if step_branch.synchronization {
+                    if step_branch.synchronization || step_branch.runnable_change {
                         included_sync = true;
                     }
                     if step_branch.synchronization
+                        || step_branch.runnable_change
                         || (step_thread != e_prime_thread
                             && endpoint.is_some_and(|end| {
                                 !accesses_are_independent(step_accesses, &end.active_accesses)
@@ -869,6 +943,13 @@ impl Path {
 
         let allow_prefix_coverage = self.preemption_bound.is_none() && commute;
         self.branches[path_id].wakeup.insert_sequence(&notdep, allow_prefix_coverage);
+        // Under preemption bounding, `notdep[1..]` may exceed the bound during
+        // replay and be pruned by `retain_roots`. For `inline_skipped` races
+        // (where direct wakeup was omitted), also insert `race.thread_id` so a
+        // valid within-bound reversal is never lost.
+        if race.inline_skipped && self.preemption_bound.is_some() && first_thread != race.thread_id {
+            self.insert_wakeup(path_id, race.thread_id);
+        }
     }
 
     /// Check if `thread_id` can be inserted at `path_id` (runnable, not sleeping).
@@ -947,20 +1028,29 @@ fn bit_reversal_index(step: u64, seed: u64, n: usize) -> usize {
         return 0;
     }
     // Find smallest power of 2 >= n
-    let bits = (n as u64).next_power_of_two().trailing_zeros();
-    let mask = (1u64 << bits) - 1;
-    // Try successive values until we land in [0, n)
-    // For power-of-two n this always succeeds on first try.
-    // For non-power-of-two, we skip out-of-range values.
-    let mut attempt = step;
-    loop {
-        let val = (attempt.wrapping_add(seed)) & mask;
-        let reversed = val.reverse_bits() >> (64 - bits);
-        if (reversed as usize) < n {
-            return reversed as usize;
-        }
-        attempt += 1;
+    let domain = (n as u64).next_power_of_two();
+    let bits = domain.trailing_zeros();
+    let mask = domain - 1;
+    // Fast path for power-of-two n: direct O(1) bit reversal.
+    if domain == n as u64 {
+        let val = step.wrapping_add(seed) & mask;
+        return (val.reverse_bits() >> (64 - bits)) as usize;
     }
+    // Non-power-of-two n: take the `target`-th valid (< n) element of the
+    // van der Corput permutation of 0..domain, rotated by `seed`. Over any n
+    // consecutive steps this produces a true full permutation of 0..n.
+    let target = (step.wrapping_add(seed) % (n as u64)) as usize;
+    let mut seen = 0usize;
+    for k in 0..domain {
+        let reversed = (k.reverse_bits() >> (64 - bits)) as usize;
+        if reversed < n {
+            if seen == target {
+                return reversed;
+            }
+            seen += 1;
+        }
+    }
+    0
 }
 
 #[cfg(test)]
@@ -1201,6 +1291,7 @@ mod tests {
         assert!(path.step());
 
         path.insert_wakeup(0, 0); // 0 is Visited, so this should be a no-op
+        assert!(!path.branches[0].wakeup.contains_thread(0));
     }
 
     #[test]
@@ -1219,6 +1310,7 @@ mod tests {
 
         path.insert_wakeup(0, 0);
         path.insert_wakeup(0, 2);
+        assert!(!path.branches[0].wakeup.contains_thread(0));
         assert!(path.branches[0].wakeup.contains_thread(2));
     }
 

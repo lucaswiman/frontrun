@@ -25,7 +25,7 @@
  conservative (assume conflict) in this case.
  ***************************************************************************)
 
-EXTENDS Integers, Sequences, FiniteSets, TLC
+EXTENDS Integers, TLC
 
 CONSTANTS
     Tables,      \* e.g. {"accounts", "users"}
@@ -96,13 +96,6 @@ ReadVal(db, op) ==
     IF op.type = "read"
     THEN db[<<op.table, op.pk>>]
     ELSE 0
-
-\* Apply a sequence of operations left-to-right.
-RECURSIVE ApplySeq(_, _)
-ApplySeq(db, ops) ==
-    IF ops = <<>>
-    THEN db
-    ELSE ApplySeq(ApplyOp(db, Head(ops)), Tail(ops))
 
 (* --------------------------------------------------------------------------
    State Machine: Check all pairs of operations
