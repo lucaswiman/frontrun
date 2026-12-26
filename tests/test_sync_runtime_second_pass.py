@@ -241,11 +241,9 @@ class TestCooperativeSecondPassHigh:
         assert calls == []
 
     def test_cooperative_queue_honors_bypass_cooperative_primitives(self) -> None:
-        import queue
-
-        with rt.bypass_cooperative_primitives():
+        with rt._with_real_threading_primitives():
             q = coop.CooperativeQueue()
-        assert type(q) is queue.Queue
+        assert type(q) is rt.queue_
 
 
 # ---------------------------------------------------------------------------
@@ -269,9 +267,8 @@ class TestSyncRuntimeSecondPassMedium:
 
     def test_io_anchored_replay_enforces_bijection_on_exact_match(self) -> None:
         sched = _IOAnchoredReplayScheduler(
-            schedule=[0, 1],
+            io_schedule=[],
             num_threads=2,
-            io_anchors=[],
         )
         assert sched._anchors_match("redis\x1fGET\x1fabc\x1fdb0", "redis\x1fGET\x1fxyz\x1fdb0") is True
         # abc is already bound to xyz, so exact match (abc, abc) must violate bijection!
@@ -280,7 +277,7 @@ class TestSyncRuntimeSecondPassMedium:
     def test_before_sync_retry_and_before_io_return_false_on_truncation(self) -> None:
         from frontrun._dpor import PyDporEngine
 
-        engine = PyDporEngine(2, None, 10, 1, "dfs", 0)
+        engine = PyDporEngine(2, preemption_bound=None, max_branches=1, max_executions=10)
         execution = engine.begin_execution()
         sched = DporScheduler(engine, execution, 2, deadlock_timeout=1.0)
         # First step consumes max_branches=1; next _schedule_next truncates.
@@ -288,11 +285,11 @@ class TestSyncRuntimeSecondPassMedium:
         assert sched.before_sync_retry(0) is False
         assert sched._truncated is True
 
-        engine2 = PyDporEngine(2, None, 10, 1, "dfs", 0)
+        engine2 = PyDporEngine(2, preemption_bound=None, max_branches=1, max_executions=10)
         execution2 = engine2.begin_execution()
         sched2 = DporScheduler(engine2, execution2, 2, deadlock_timeout=1.0)
         sched2._schedule_next()
-        assert sched2.before_io(0) is False
+        assert sched2.before_io(0, "sql:t") is False
         assert sched2._truncated is True
 
     def test_trace_filter_scope_none_does_not_pin_default_filter(self) -> None:

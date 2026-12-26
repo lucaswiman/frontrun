@@ -39,9 +39,10 @@ class TestPreloadBridgeKindMapping:
         bridge.listener(ev)
 
         events = bridge.drain(0)
-        assert len(events) == 1, "sql_write event should be buffered"
-        # tuple is (obj_key, kind, resource_id, detail, call_chain)
-        assert events[0][1] == "write", "sql_write must map to DPOR 'write', not 'read'"
+        # Table-level write + database-level read intent lock (to conflict with opaque DDL/DB writes)
+        mapped = {(ev[2], ev[1]) for ev in events}
+        assert ("sql:accounts", "write") in mapped, f"sql_write must map table access to DPOR 'write', got {events}"
+        assert ("sql:__database__", "read") in mapped, f"sql_write must emit DB read intent lock, got {events}"
 
     def test_unregister_thread_discards_sql_trace_context(self) -> None:
         """A reused native TID must not inherit a dead worker's SQL details."""

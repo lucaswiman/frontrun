@@ -53,20 +53,37 @@ _redis_state_lock = _rt.lock()
 
 def suppress_redis_endpoint(client: Any) -> None:
     """Register the Redis client's server endpoint for delayed LD_PRELOAD suppression."""
+    from frontrun._io_detection import format_socket_peer_resource_id
+
     pool = getattr(client, "connection_pool", None)
     if pool is None:
         return
     kwargs = getattr(pool, "connection_kwargs", {})
     path = kwargs.get("path")
     if path is not None:
-        real_path = os.path.realpath(_redis_arg_text(path))
-        with _suppress_lock:
-            _suppressed_redis_endpoints.add(f"socket:unix:{real_path}")
+        raw_path = _redis_arg_text(path)
+        candidates = {
+            cid
+            for p in (raw_path, os.path.realpath(raw_path))
+            if (cid := format_socket_peer_resource_id(p)) is not None
+        }
+        if candidates:
+            with _suppress_lock:
+                _suppressed_redis_endpoints.update(candidates)
         return
-    host = _canonical_host(_redis_arg_text(kwargs.get("host", "localhost")))
+    raw_host = _redis_arg_text(kwargs.get("host", "localhost"))
     port = _redis_arg_text(kwargs.get("port", 6379))
-    with _suppress_lock:
-        _suppressed_redis_endpoints.add(f"socket:{host}:{port}")
+    hosts = [raw_host]
+    if raw_host.lower() == "localhost":
+        hosts = ["127.0.0.1", "::1"]
+    candidates = set()
+    for h in hosts:
+        cid = format_socket_peer_resource_id((h, port))
+        if cid is not None:
+            candidates.add(cid)
+    if candidates:
+        with _suppress_lock:
+            _suppressed_redis_endpoints.update(candidates)
 
 
 def is_redis_endpoint_suppressed(resource_id: str) -> bool:

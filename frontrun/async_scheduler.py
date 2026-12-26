@@ -486,10 +486,11 @@ class InterleavedLoop:
         Override to provide a more informative error message or to honor
         ``_classify_unmanaged_stall_as_deadlock``.
         """
-        self._error = SchedulerTimeoutError(
-            f"Deadlock: task {task_id!r} timed out waiting at marker {marker!r} (fallback timeout)"
-        )
-        self._on_error_set()
+        if self._error is None:
+            self._error = SchedulerTimeoutError(
+                f"Deadlock: task {task_id!r} timed out waiting at marker {marker!r} (fallback timeout)"
+            )
+            self._on_error_set()
         self._condition.notify_all()
         return True
 
@@ -506,12 +507,13 @@ class InterleavedLoop:
 
         Override to provide a more informative error message.
         """
-        alive = self._num_tasks - len(self._tasks_done)
-        self._error = SchedulerTimeoutError(
-            f"Deadlock: all {alive} alive tasks are waiting but none can proceed "
-            f"(task {task_id!r} at marker {marker!r})"
-        )
-        self._on_error_set()
+        if self._error is None:
+            alive = self._num_tasks - len(self._tasks_done)
+            self._error = SchedulerTimeoutError(
+                f"Deadlock: all {alive} alive tasks are waiting but none can proceed "
+                f"(task {task_id!r} at marker {marker!r})"
+            )
+            self._on_error_set()
         self._condition.notify_all()
 
     # ------------------------------------------------------------------
@@ -865,10 +867,11 @@ class _AsyncSchedulerBase(InterleavedLoop):
                     try:
                         await frontrun_wait_for(self._condition.wait(), timeout=self.deadlock_timeout)
                     except TimeoutError:
-                        self._error = SchedulerTimeoutError(
-                            f"{self._deadlock_prefix}: task {task_id} woke from {reason} but was never scheduled"
-                        )
-                        self._on_error_set()
+                        if self._error is None:
+                            self._error = SchedulerTimeoutError(
+                                f"{self._deadlock_prefix}: task {task_id} woke from {reason} but was never scheduled"
+                            )
+                            self._on_error_set()
                         self._condition.notify_all()
                         return
                 if not (self._finished or self._error):

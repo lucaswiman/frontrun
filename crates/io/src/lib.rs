@@ -60,6 +60,11 @@ static PIPE_READ_FD: AtomicI32 = AtomicI32::new(-1);
 /// so Python can safely `os.close(write_fd)` without a TOCTOU fd-reuse race.
 static ACTIVE_PIPE_WRITERS: AtomicUsize = AtomicUsize::new(0);
 
+/// Serializes writes to the event pipe so lines exceeding `PIPE_BUF` (4096 B on
+/// Linux, 512 B on macOS) or split across partial `write()` calls never
+/// interleave mid-record.
+static PIPE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Fast-path indicator for whether `FD_MAP` holds any entries. Lets `close()`
 /// and `dup2()` skip locking `FD_MAP` altogether when inactive and empty.
 static FD_MAP_NONEMPTY: AtomicBool = AtomicBool::new(false);
@@ -565,21 +570,31 @@ static FD_MAP: LazyLock<Mutex<FdMap>> = LazyLock::new(|| Mutex::new(FdMap::new()
 /// Pass `-1` to disable pipe transport. When disabling, waits for any in-flight
 /// `write_to_fd` calls to finish so Python can safely close the write fd without
 /// racing a concurrent writer into a reused fd number.
+fn wait_for_active_pipe_writers() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while ACTIVE_PIPE_WRITERS.load(Ordering::Acquire) > 0 {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::yield_now();
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn frontrun_io_set_pipe_fd(fd: c_int) {
     if fd >= 0 {
+        // Disable any prior fd and wait for in-flight writers before switching.
+        PIPE_FD.store(-1, Ordering::Release);
+        wait_for_active_pipe_writers();
         // Clear any stale negative/positive entries cached before enabling.
         if let Some(_guard) = ReentrancyGuard::enter() {
-            if let Ok(mut map) = FD_MAP.lock() {
-                map.clear();
-            }
+            let mut map = FD_MAP.lock().unwrap_or_else(|e| e.into_inner());
+            map.clear();
         }
         PIPE_FD.store(fd, Ordering::Release);
     } else {
         PIPE_FD.store(-1, Ordering::Release);
-        while ACTIVE_PIPE_WRITERS.load(Ordering::Acquire) > 0 {
-            std::thread::yield_now();
-        }
+        wait_for_active_pipe_writers();
     }
 }
 
@@ -613,6 +628,7 @@ unsafe fn write_one(fd: c_int, buf: &[u8]) -> ssize_t {
 }
 
 fn write_to_fd(fd: c_int, buf: &[u8]) {
+    let _write_guard = PIPE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut written: usize = 0;
     while written < buf.len() {
         let n = unsafe { write_one(fd, &buf[written..]) };
@@ -643,7 +659,7 @@ fn get_or_map_fd(fd: c_int) -> Option<String> {
         return None;
     }
     let expected_gen = {
-        let map = FD_MAP.lock().ok()?;
+        let map = FD_MAP.lock().unwrap_or_else(|e| e.into_inner());
         match map.get(fd) {
             Some(FdEntry::Tracked(r)) => return Some(r.clone()),
             Some(FdEntry::Ignored) => return None,
@@ -652,7 +668,8 @@ fn get_or_map_fd(fd: c_int) -> Option<String> {
     };
 
     let resolved = fd_to_resource_via_getpeername(fd).or_else(|| fd_to_file_resource(fd));
-    if let Ok(mut map) = FD_MAP.lock() {
+    {
+        let mut map = FD_MAP.lock().unwrap_or_else(|e| e.into_inner());
         match &resolved {
             Some(resource) => map.insert_if_gen(fd, expected_gen, FdEntry::Tracked(resource.clone())),
             None => map.insert_if_gen(fd, expected_gen, FdEntry::Ignored),
@@ -689,11 +706,13 @@ unsafe fn report_send_buf(fd: c_int, buf: *const c_void, len: size_t) {
     };
     let _errno = ErrnoGuard::save();
 
-    if !buf.is_null() && len > 0 && len <= isize::MAX as usize {
-        let inspect_len = len.min(MAX_PG_INSPECT_BYTES);
-        let buf_slice = std::slice::from_raw_parts(buf as *const u8, inspect_len);
-        if let Some(sql) = sql_extract::extract_pg_query(buf_slice) {
-            log_event("sql_write", sql, fd);
+    if !buf.is_null() && len > 0 && len <= MAX_PG_INSPECT_BYTES {
+        let buf_slice = std::slice::from_raw_parts(buf as *const u8, len);
+        let queries = sql_extract::extract_pg_queries(buf_slice);
+        if !queries.is_empty() {
+            for sql in queries {
+                log_event("sql_write", sql, fd);
+            }
             return;
         }
     }
@@ -820,13 +839,16 @@ fn sockaddr_to_resource(addr: *const sockaddr, addrlen: socklen_t) -> Option<Str
             ))
         } else if family == AF_UNIX {
             let sun_path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
-            if len < sun_path_offset {
+            if len <= sun_path_offset {
                 return None;
             }
             let max_sun_path = std::mem::size_of::<libc::sockaddr_un>() - sun_path_offset;
             let path_len = (len - sun_path_offset).min(max_sun_path);
             let path_ptr = (addr as *const u8).add(sun_path_offset);
             let path_bytes = std::slice::from_raw_parts(path_ptr, path_len);
+            if path_bytes.is_empty() {
+                return None;
+            }
             Some(unix_socket_resource(path_bytes))
         } else {
             None
@@ -909,18 +931,80 @@ fn fd_to_file_resource(fd: c_int) -> Option<String> {
 // Shared instrumentation helpers for hooks
 // ---------------------------------------------------------------------------
 
-fn handle_connect_result(fd: c_int, addr: *const sockaddr, addrlen: socklen_t, result: c_int, saved_errno: c_int) {
+fn snapshot_fd_gen(fd: c_int) -> Option<u64> {
+    if !interception_active() || fd < 0 {
+        return None;
+    }
+    let _guard = ReentrancyGuard::enter()?;
+    let map = FD_MAP.lock().unwrap_or_else(|e| e.into_inner());
+    Some(map.generation(fd))
+}
+
+fn handle_connect_result(
+    fd: c_int,
+    expected_gen: Option<u64>,
+    addr: *const sockaddr,
+    addrlen: socklen_t,
+    result: c_int,
+    saved_errno: c_int,
+) {
     if !interception_active() {
         return;
     }
     if result == 0 || saved_errno == libc::EINPROGRESS {
         if let Some(_guard) = ReentrancyGuard::enter() {
             if let Some(resource) = sockaddr_to_resource(addr, addrlen) {
-                if let Ok(mut map) = FD_MAP.lock() {
-                    map.insert(fd, FdEntry::Tracked(resource.clone()));
+                {
+                    let mut map = FD_MAP.lock().unwrap_or_else(|e| e.into_inner());
+                    match expected_gen {
+                        Some(g) => map.insert_if_gen(fd, g, FdEntry::Tracked(resource.clone())),
+                        None => map.insert(fd, FdEntry::Tracked(resource.clone())),
+                    }
                 }
                 log_event("connect", &resource, fd);
             }
+        }
+    }
+}
+
+fn handle_sendmsg_pre(fd: c_int, msg: *const msghdr) {
+    if !interception_active() {
+        return;
+    }
+    if let Some(_guard) = ReentrancyGuard::enter() {
+        let _errno = ErrnoGuard::save();
+        if !msg.is_null() {
+            let (name, namelen) = unsafe { ((*msg).msg_name as *const sockaddr, (*msg).msg_namelen) };
+            if !name.is_null() && namelen > 0 {
+                if let Some(resource) = sockaddr_to_resource(name, namelen) {
+                    log_event("write", &resource, fd);
+                    return;
+                }
+            }
+        }
+        if let Some(resource) = get_or_map_fd(fd) {
+            log_event("write", &resource, fd);
+        }
+    }
+}
+
+fn handle_recvmsg_post(fd: c_int, result: ssize_t, msg: *mut msghdr) {
+    if !interception_active() || result < 0 {
+        return;
+    }
+    if let Some(_guard) = ReentrancyGuard::enter() {
+        let _errno = ErrnoGuard::save();
+        if result > 0 && !msg.is_null() {
+            let (name, namelen) = unsafe { ((*msg).msg_name as *const sockaddr, (*msg).msg_namelen) };
+            if !name.is_null() && namelen > 0 {
+                if let Some(resource) = sockaddr_to_resource(name, namelen) {
+                    log_event("read", &resource, fd);
+                    return;
+                }
+            }
+        }
+        if let Some(resource) = get_or_map_fd(fd) {
+            log_event("read", &resource, fd);
         }
     }
 }
@@ -949,7 +1033,7 @@ fn handle_recvfrom_post(fd: c_int, result: ssize_t, src_addr: *mut sockaddr, add
     }
     if let Some(_guard) = ReentrancyGuard::enter() {
         let _errno = ErrnoGuard::save();
-        if !src_addr.is_null() && !addrlen.is_null() {
+        if result > 0 && !src_addr.is_null() && !addrlen.is_null() {
             let len = unsafe { *addrlen };
             if let Some(resource) = sockaddr_to_resource(src_addr as *const sockaddr, len) {
                 log_event("read", &resource, fd);
@@ -963,12 +1047,11 @@ fn handle_recvfrom_post(fd: c_int, result: ssize_t, src_addr: *mut sockaddr, add
 }
 
 fn forget_fd(fd: c_int) {
-    if fd > 2 && !is_pipe_fd(fd) && should_maintain_fd_map() {
+    if fd >= 0 && !is_pipe_fd(fd) && should_maintain_fd_map() {
         if let Some(_guard) = ReentrancyGuard::enter() {
             let _errno = ErrnoGuard::save();
-            if let Ok(mut map) = FD_MAP.lock() {
-                map.remove(fd);
-            }
+            let mut map = FD_MAP.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(fd);
         }
     }
 }
@@ -991,9 +1074,10 @@ mod linux_intercept {
             }
         };
 
+        let expected_gen = snapshot_fd_gen(fd);
         let result = real(fd, addr, addrlen);
         let saved_errno = get_errno();
-        handle_connect_result(fd, addr, addrlen, result, saved_errno);
+        handle_connect_result(fd, expected_gen, addr, addrlen, result, saved_errno);
         set_errno(saved_errno);
         result
     }
@@ -1008,10 +1092,13 @@ mod linux_intercept {
             }
         };
 
-        if interception_active() {
-            report_send_buf(fd, buf, len);
+        let result = real(fd, buf, len, flags);
+        if result >= 0 && interception_active() {
+            let saved_errno = get_errno();
+            report_send_buf(fd, buf, result as usize);
+            set_errno(saved_errno);
         }
-        real(fd, buf, len, flags)
+        result
     }
 
     #[no_mangle]
@@ -1045,9 +1132,7 @@ mod linux_intercept {
             }
         };
 
-        if interception_active() {
-            report_fd_io(fd, "write");
-        }
+        handle_sendmsg_pre(fd, msg);
         real(fd, msg, flags)
     }
 
@@ -1138,10 +1223,9 @@ mod linux_intercept {
             }
         };
 
-        if interception_active() {
-            report_fd_io(fd, "read");
-        }
-        real(fd, msg, flags)
+        let result = real(fd, msg, flags);
+        handle_recvmsg_post(fd, result, msg);
+        result
     }
 
     #[no_mangle]
@@ -1186,8 +1270,11 @@ mod linux_intercept {
             }
         };
 
+        let result = real(fd);
+        let saved_errno = get_errno();
         forget_fd(fd);
-        real(fd)
+        set_errno(saved_errno);
+        result
     }
 
     #[no_mangle]
@@ -1204,9 +1291,8 @@ mod linux_intercept {
         if result == 0 && (flags & libc::CLOSE_RANGE_CLOEXEC as c_int) == 0 && should_maintain_fd_map() {
             if let Some(_guard) = ReentrancyGuard::enter() {
                 let _errno = ErrnoGuard::save();
-                if let Ok(mut map) = FD_MAP.lock() {
-                    map.remove_range(first, last);
-                }
+                let mut map = FD_MAP.lock().unwrap_or_else(|e| e.into_inner());
+                map.remove_range(first, last);
             }
         }
         result
@@ -1261,12 +1347,17 @@ mod macos_intercept {
         addr: *const sockaddr,
         addrlen: socklen_t,
     ) -> c_int {
+        let expected_gen = if READY.load(Ordering::Acquire) {
+            snapshot_fd_gen(fd)
+        } else {
+            None
+        };
         let result = raw_syscall::connect(fd, addr, addrlen);
         if !READY.load(Ordering::Acquire) {
             return result;
         }
         let saved_errno = get_errno();
-        handle_connect_result(fd, addr, addrlen, result, saved_errno);
+        handle_connect_result(fd, expected_gen, addr, addrlen, result, saved_errno);
         set_errno(saved_errno);
         result
     }
@@ -1278,10 +1369,13 @@ mod macos_intercept {
         len: size_t,
         flags: c_int,
     ) -> ssize_t {
-        if interception_active() {
-            report_send_buf(fd, buf, len);
+        let result = raw_syscall::send(fd, buf, len, flags);
+        if result >= 0 && interception_active() {
+            let saved_errno = get_errno();
+            report_send_buf(fd, buf, result as usize);
+            set_errno(saved_errno);
         }
-        raw_syscall::send(fd, buf, len, flags)
+        result
     }
 
     #[no_mangle]
@@ -1299,9 +1393,7 @@ mod macos_intercept {
 
     #[no_mangle]
     pub unsafe extern "C" fn frontrun_sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> ssize_t {
-        if interception_active() {
-            report_fd_io(fd, "write");
-        }
+        handle_sendmsg_pre(fd, msg);
         raw_syscall::sendmsg(fd, msg, flags)
     }
 
@@ -1356,10 +1448,9 @@ mod macos_intercept {
 
     #[no_mangle]
     pub unsafe extern "C" fn frontrun_recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t {
-        if interception_active() {
-            report_fd_io(fd, "read");
-        }
-        raw_syscall::recvmsg(fd, msg, flags)
+        let result = raw_syscall::recvmsg(fd, msg, flags);
+        handle_recvmsg_post(fd, result, msg);
+        result
     }
 
     #[no_mangle]
@@ -1380,8 +1471,11 @@ mod macos_intercept {
 
     #[no_mangle]
     pub unsafe extern "C" fn frontrun_close(fd: c_int) -> c_int {
+        let result = raw_syscall::close(fd);
+        let saved_errno = get_errno();
         forget_fd(fd);
-        raw_syscall::close(fd)
+        set_errno(saved_errno);
+        result
     }
 
     #[no_mangle]

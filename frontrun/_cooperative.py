@@ -455,8 +455,44 @@ class CooperativeLock:
 
     def __init__(self) -> None:
         self._lock = real_lock()
+        # Serialises lock acquisition/release with DPOR happens-before reporting
+        # so free-threaded builds cannot report lock_acquire before the prior
+        # holder's lock_release, nor wake a waiter before self._lock is released.
+        self._hb_lock = real_lock()
         self._object_id = id(self)
         self._owner_thread_id: int | None = None  # frontrun thread_id, not OS tid
+
+    def _try_acquire_and_report(
+        self,
+        *,
+        is_trylock: bool = False,
+        graph: Any = None,
+        thread_id: int | None = None,
+        record_holding: bool = False,
+    ) -> bool:
+        with self._hb_lock:
+            acquired = self._lock.acquire(blocking=False)
+            if acquired:
+                if graph is not None and thread_id is not None:
+                    graph.remove_waiting(thread_id, self._object_id)
+                if record_holding and thread_id is not None:
+                    _record_holding(thread_id, self._object_id)
+                    self._owner_thread_id = thread_id
+                    self._report("lock_acquire")
+                else:
+                    self._set_owner_and_report("lock_acquire")
+                if is_trylock:
+                    # Mark this acquire as a trylock so the DPOR engine's
+                    # release backtracking explores the ordering where the
+                    # attempt lands while the lock is still held (and fails).
+                    self._report("lock_attempt_ok")
+                return True
+            if is_trylock:
+                # A failed trylock is observable behavior (the caller takes
+                # a different branch); report it so DPOR can explore the
+                # orderings a real C-level lock would admit.
+                self._report("lock_attempt_fail")
+            return False
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
         _validate_lock_timeout(blocking, timeout)
@@ -468,28 +504,16 @@ class CooperativeLock:
             return result
 
         if not blocking or timeout == 0:
-            result = self._lock.acquire(blocking=False)
-            if result:
-                self._set_owner_and_report("lock_acquire")
-                # Mark this acquire as a trylock so the DPOR engine's
-                # release backtracking explores the ordering where the
-                # attempt lands while the lock is still held (and fails).
-                self._report("lock_attempt_ok")
-            else:
-                # A failed trylock is observable behavior (the caller takes
-                # a different branch); report it so DPOR can explore the
-                # orderings a real C-level lock would admit.
-                self._report("lock_attempt_fail")
-            return result
+            return self._try_acquire_and_report(is_trylock=True)
 
         ctx = get_context()
         if ctx is None:
-            if self._lock.acquire(blocking=False):
-                self._set_owner_and_report("lock_acquire")
+            if self._try_acquire_and_report():
                 return True
             result = self._lock.acquire(blocking=blocking, timeout=timeout)
             if result:
-                self._set_owner_and_report("lock_acquire")
+                with self._hb_lock:
+                    self._set_owner_and_report("lock_acquire")
             return result
 
         scheduler, thread_id = ctx
@@ -507,21 +531,26 @@ class CooperativeLock:
             assert after_sync_retry is not None
             if before_sync_retry(thread_id):
                 acquired = False
+                expired = False
                 try:
-                    acquired = self._lock.acquire(blocking=False)
-                    if acquired:
-                        self._set_owner_and_report("lock_acquire")
+                    if _timed_acquire_expired(deadline, clock):
+                        expired = True
+                    else:
+                        acquired = self._try_acquire_and_report(graph=graph, thread_id=thread_id)
                 finally:
                     after_sync_retry(thread_id)
+                if expired:
+                    _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=True)
+                    return False
                 if acquired:
-                    if graph is not None:
-                        graph.remove_waiting(thread_id, self._object_id)
                     _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                     return True
-        elif self._lock.acquire(blocking=False):
-            self._set_owner_and_report("lock_acquire")
-            if graph is not None:
-                graph.remove_waiting(thread_id, self._object_id)
+            elif scheduler._error:
+                if graph is not None:
+                    graph.remove_waiting(thread_id, self._object_id)
+                _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+                raise SchedulerAbort("scheduler aborted")
+        elif self._try_acquire_and_report(graph=graph, thread_id=thread_id):
             _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
             return True
 
@@ -539,14 +568,20 @@ class CooperativeLock:
                         if graph is not None:
                             graph.remove_waiting(thread_id, self._object_id)
                         _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+                        if scheduler._error:
+                            raise SchedulerAbort("scheduler aborted")
                         result = self._lock.acquire(blocking=blocking, timeout=1.0)
                         if result:
-                            self._set_owner_and_report("lock_acquire")
+                            with self._hb_lock:
+                                self._set_owner_and_report("lock_acquire")
                         return result
                     holding_sync_turn = True
-                    acquired = self._lock.acquire(blocking=False)
-                    if acquired:
-                        break
+                    if _timed_acquire_expired(deadline, clock):
+                        _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=True)
+                        return False
+                    if self._try_acquire_and_report(graph=graph, thread_id=thread_id, record_holding=True):
+                        _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+                        return True
                     try:
                         self._report("lock_wait")
                     finally:
@@ -554,15 +589,18 @@ class CooperativeLock:
                         after_sync_retry(thread_id)
                 else:
                     self._report("lock_wait")
-                    if scheduler._finished or scheduler._error:
+                    if scheduler._error:
+                        raise SchedulerAbort("scheduler aborted")
+                    if scheduler._finished:
                         if graph is not None:
                             graph.remove_waiting(thread_id, self._object_id)
-                        if not scheduler._error and _finish_virtual_timed_wait(scheduler, thread_id, deadline, clock):
+                        if _finish_virtual_timed_wait(scheduler, thread_id, deadline, clock):
                             return False
                         _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                         result = self._lock.acquire(blocking=blocking, timeout=1.0)
                         if result:
-                            self._set_owner_and_report("lock_acquire")
+                            with self._hb_lock:
+                                self._set_owner_and_report("lock_acquire")
                         return result
                     if note_spin is not None:
                         # Flag the untimed spin for the virtual-clock autojump,
@@ -570,25 +608,17 @@ class CooperativeLock:
                         # the lock was released just before we flagged.
                         note_spin(thread_id, self._object_id, True)
                         spin_flagged = True
-                        if self._lock.acquire(blocking=False):
-                            break
+                        if self._try_acquire_and_report(graph=graph, thread_id=thread_id, record_holding=True):
+                            _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+                            return True
                     scheduler.wait_for_turn(thread_id)
-                    if self._lock.acquire(blocking=False):
-                        break
+                    if self._try_acquire_and_report(graph=graph, thread_id=thread_id, record_holding=True):
+                        _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+                        return True
                     if clock is None and deadline is not None:
                         remaining = deadline - _real_monotonic()
                         if remaining > 0:
                             _real_time_sleep(min(0.0005, remaining))
-
-            # Acquired — update graph: remove waiting edge, add holding edge
-            if graph is not None:
-                graph.remove_waiting(thread_id, self._object_id)
-            _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
-            _record_holding(thread_id, self._object_id)
-
-            self._owner_thread_id = thread_id
-            self._report("lock_acquire")
-            return True
         except BaseException:
             if graph is not None:
                 graph.remove_waiting(thread_id, self._object_id)
@@ -632,16 +662,17 @@ class CooperativeLock:
 
         owner = self._owner_thread_id
         try:
-            self._owner_thread_id = None
-            # Remove holding edge BEFORE releasing the underlying lock so a
-            # newly woken acquirer cannot observe a stale holding edge and
-            # fabricate a deadlock cycle.
-            if owner is not None:
-                graph = get_wait_for_graph()
-                if graph is not None:
-                    graph.remove_holding(owner, self._object_id)
-            self._lock.release()
-            self._report("lock_release")
+            with self._hb_lock:
+                self._owner_thread_id = None
+                # Remove holding edge BEFORE releasing the underlying lock so a
+                # newly woken acquirer cannot observe a stale holding edge and
+                # fabricate a deadlock cycle.
+                if owner is not None:
+                    graph = get_wait_for_graph()
+                    if graph is not None:
+                        graph.remove_holding(owner, self._object_id)
+                self._lock.release()
+                self._report("lock_release")
             _note_spin_release(self._object_id)
         finally:
             if reserved_turn:
@@ -691,11 +722,41 @@ class CooperativeRLock:
 
     def __init__(self) -> None:
         self._lock = real_lock()
+        self._hb_lock = real_lock()
         self._owner: int | None = None
         self._count = 0
         self._object_id = id(self)
         self._owner_thread_id: int | None = None  # frontrun thread_id
         self._acquired_during_dpor_machinery = False
+
+    def _try_acquire_and_report(
+        self,
+        me: int,
+        *,
+        is_trylock: bool = False,
+        graph: Any = None,
+        thread_id: int | None = None,
+        record_holding: bool = False,
+    ) -> bool:
+        with self._hb_lock:
+            acquired = self._lock.acquire(blocking=False)
+            if acquired:
+                self._owner = me
+                self._count = 1
+                if graph is not None and thread_id is not None:
+                    graph.remove_waiting(thread_id, self._object_id)
+                if record_holding and thread_id is not None:
+                    _record_holding(thread_id, self._object_id)
+                    self._owner_thread_id = thread_id
+                    self._report("lock_acquire")
+                else:
+                    self._set_owner_and_report("lock_acquire")
+                if is_trylock:
+                    self._report("lock_attempt_ok")
+                return True
+            if is_trylock:
+                self._report("lock_attempt_fail")
+            return False
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
         _validate_lock_timeout(blocking, timeout)
@@ -717,27 +778,18 @@ class CooperativeRLock:
             return result
 
         if not blocking or timeout == 0:
-            if self._lock.acquire(blocking=False):
-                self._owner = me
-                self._count = 1
-                self._set_owner_and_report("lock_acquire")
-                self._report("lock_attempt_ok")
-                return True
-            self._report("lock_attempt_fail")
-            return False
+            return self._try_acquire_and_report(me, is_trylock=True)
 
         ctx = get_context()
         if ctx is None:
-            if self._lock.acquire(blocking=False):
-                self._owner = me
-                self._count = 1
-                self._set_owner_and_report("lock_acquire")
+            if self._try_acquire_and_report(me):
                 return True
             result = self._lock.acquire(blocking=blocking, timeout=timeout)
             if result:
-                self._owner = me
-                self._count = 1
-                self._set_owner_and_report("lock_acquire")
+                with self._hb_lock:
+                    self._owner = me
+                    self._count = 1
+                    self._set_owner_and_report("lock_acquire")
             return result
 
         scheduler, thread_id = ctx
@@ -754,25 +806,26 @@ class CooperativeRLock:
             assert after_sync_retry is not None
             if before_sync_retry(thread_id):
                 acquired = False
+                expired = False
                 try:
-                    acquired = self._lock.acquire(blocking=False)
-                    if acquired:
-                        self._owner = me
-                        self._count = 1
-                        self._set_owner_and_report("lock_acquire")
+                    if _timed_acquire_expired(deadline, clock):
+                        expired = True
+                    else:
+                        acquired = self._try_acquire_and_report(me, graph=graph, thread_id=thread_id)
                 finally:
                     after_sync_retry(thread_id)
+                if expired:
+                    _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=True)
+                    return False
                 if acquired:
-                    if graph is not None:
-                        graph.remove_waiting(thread_id, self._object_id)
                     _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                     return True
-        elif self._lock.acquire(blocking=False):
-            self._owner = me
-            self._count = 1
-            self._set_owner_and_report("lock_acquire")
-            if graph is not None:
-                graph.remove_waiting(thread_id, self._object_id)
+            elif scheduler._error:
+                if graph is not None:
+                    graph.remove_waiting(thread_id, self._object_id)
+                _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+                raise SchedulerAbort("scheduler aborted")
+        elif self._try_acquire_and_report(me, graph=graph, thread_id=thread_id):
             _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
             return True
 
@@ -790,16 +843,22 @@ class CooperativeRLock:
                         if graph is not None:
                             graph.remove_waiting(thread_id, self._object_id)
                         _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+                        if scheduler._error:
+                            raise SchedulerAbort("scheduler aborted")
                         result = self._lock.acquire(blocking=blocking, timeout=1.0)
                         if result:
-                            self._owner = me
-                            self._count = 1
-                            self._set_owner_and_report("lock_acquire")
+                            with self._hb_lock:
+                                self._owner = me
+                                self._count = 1
+                                self._set_owner_and_report("lock_acquire")
                         return result
                     holding_sync_turn = True
-                    acquired = self._lock.acquire(blocking=False)
-                    if acquired:
-                        break
+                    if _timed_acquire_expired(deadline, clock):
+                        _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=True)
+                        return False
+                    if self._try_acquire_and_report(me, graph=graph, thread_id=thread_id, record_holding=True):
+                        _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+                        return True
                     try:
                         self._report("lock_wait")
                     finally:
@@ -807,44 +866,37 @@ class CooperativeRLock:
                         after_sync_retry(thread_id)
                 else:
                     self._report("lock_wait")
-                    if scheduler._finished or scheduler._error:
+                    if scheduler._error:
+                        raise SchedulerAbort("scheduler aborted")
+                    if scheduler._finished:
                         if graph is not None:
                             graph.remove_waiting(thread_id, self._object_id)
-                        if not scheduler._error and _finish_virtual_timed_wait(scheduler, thread_id, deadline, clock):
+                        if _finish_virtual_timed_wait(scheduler, thread_id, deadline, clock):
                             return False
                         _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                         result = self._lock.acquire(blocking=blocking, timeout=1.0)
                         if result:
-                            self._owner = me
-                            self._count = 1
-                            self._set_owner_and_report("lock_acquire")
+                            with self._hb_lock:
+                                self._owner = me
+                                self._count = 1
+                                self._set_owner_and_report("lock_acquire")
                         return result
                     if note_spin is not None:
                         # See CooperativeLock.acquire: flag the untimed spin
                         # for the virtual-clock autojump, then re-probe.
                         note_spin(thread_id, self._object_id, True)
                         spin_flagged = True
-                        if self._lock.acquire(blocking=False):
-                            break
+                        if self._try_acquire_and_report(me, graph=graph, thread_id=thread_id, record_holding=True):
+                            _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+                            return True
                     scheduler.wait_for_turn(thread_id)
-                    if self._lock.acquire(blocking=False):
-                        break
+                    if self._try_acquire_and_report(me, graph=graph, thread_id=thread_id, record_holding=True):
+                        _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+                        return True
                     if clock is None and deadline is not None:
                         remaining = deadline - _real_monotonic()
                         if remaining > 0:
                             _real_time_sleep(min(0.0005, remaining))
-
-            # Acquired — update graph
-            if graph is not None:
-                graph.remove_waiting(thread_id, self._object_id)
-            _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
-            _record_holding(thread_id, self._object_id)
-
-            self._owner = me
-            self._owner_thread_id = thread_id
-            self._count = 1
-            self._report("lock_acquire")
-            return True
         except BaseException:
             if graph is not None:
                 graph.remove_waiting(thread_id, self._object_id)
@@ -894,18 +946,19 @@ class CooperativeRLock:
                 reserved_turn = before_sync_retry(thread_id)
 
             try:
-                self._owner = None
-                self._owner_thread_id = None
-                self._acquired_during_dpor_machinery = False
-                if owner_tid is not None:
-                    graph = get_wait_for_graph()
-                    if graph is not None:
-                        graph.remove_holding(owner_tid, self._object_id)
-                self._lock.release()
-                if acquired_during_dpor_machinery:
-                    return
-                self._report("lock_release")
-                _note_spin_release(self._object_id)
+                with self._hb_lock:
+                    self._owner = None
+                    self._owner_thread_id = None
+                    self._acquired_during_dpor_machinery = False
+                    if owner_tid is not None:
+                        graph = get_wait_for_graph()
+                        if graph is not None:
+                            graph.remove_holding(owner_tid, self._object_id)
+                    self._lock.release()
+                    if not acquired_during_dpor_machinery:
+                        self._report("lock_release")
+                if not acquired_during_dpor_machinery:
+                    _note_spin_release(self._object_id)
             finally:
                 if reserved_turn:
                     assert after_sync_retry is not None
@@ -967,29 +1020,39 @@ class CooperativeSemaphore:
         self._object_id = id(self)
 
     def _report(self, event: str) -> None:
-        _report_sync_event(self, event)
+        if not _in_dpor_machinery():
+            _report_sync_event(self, event)
 
     def _try_acquire(self) -> bool:
         """Attempt a non-blocking decrement; return True on success."""
-        self._lock.acquire()
-        try:
+        with self._lock:
             if self._value > 0:
                 self._value -= 1
                 return True
             return False
-        finally:
-            self._lock.release()
+
+    def _try_acquire_and_report(self, *, is_trylock: bool = False) -> bool:
+        """Atomically decrement and publish DPOR happens-before under ``_lock``."""
+        with self._lock:
+            if self._value > 0:
+                self._value -= 1
+                self._report("lock_acquire")
+                if is_trylock:
+                    self._report("lock_attempt_ok")
+                return True
+            if is_trylock:
+                self._report("lock_attempt_fail")
+            return False
 
     def _drain_until(self, deadline: float) -> bool:
-        """Spin on ``_try_acquire`` until *deadline*; report on success.
+        """Spin on ``_try_acquire_and_report`` until *deadline*.
 
         Must use the *real* sleep: this runs after the scheduler finished, when
         the patched ``time.sleep`` is an instant no-op for managed threads —
         the 1 s drain window would otherwise busy-spin a full CPU core.
         """
         while _real_monotonic() < deadline:
-            if self._try_acquire():
-                self._report("lock_acquire")
+            if self._try_acquire_and_report():
                 return True
             _real_time_sleep(0.001)
         return False
@@ -997,20 +1060,25 @@ class CooperativeSemaphore:
     def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
         if not blocking and timeout is not None:
             raise ValueError("can't specify timeout for non-blocking acquire")
+        if _in_dpor_machinery():
+            if self._try_acquire():
+                return True
+            if not blocking or timeout == 0:
+                return False
+            deadline_re = _real_monotonic() + timeout if timeout is not None else math.inf
+            while True:
+                if self._try_acquire():
+                    return True
+                if _real_monotonic() >= deadline_re:
+                    return False
+                _real_time_sleep(0.001)
+
         # Fast path: try to decrement counter
         is_trylock = (not blocking) or timeout == 0
-        if self._try_acquire():
-            self._report("lock_acquire")
-            if is_trylock:
-                # Mark as a trylock so DPOR release backtracking explores
-                # the ordering where the attempt fails (see CooperativeLock).
-                self._report("lock_attempt_ok")
+        if self._try_acquire_and_report(is_trylock=is_trylock):
             return True
 
         if is_trylock:
-            # A failed trylock is observable behavior; make it visible to
-            # the DPOR engine (see CooperativeLock.acquire).
-            self._report("lock_attempt_fail")
             return False
 
         ctx = get_context()
@@ -1019,8 +1087,7 @@ class CooperativeSemaphore:
             # both timeout and no-timeout via a sentinel (math.inf) deadline.
             deadline = _real_monotonic() + timeout if timeout is not None else math.inf
             while True:
-                if self._try_acquire():
-                    self._report("lock_acquire")
+                if self._try_acquire_and_report():
                     return True
                 if _real_monotonic() >= deadline:
                     return False
@@ -1054,11 +1121,15 @@ class CooperativeSemaphore:
                         return self._drain_until(_real_monotonic() + 1.0)
                     if not before_sync_retry(thread_id):
                         _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+                        if scheduler._error:
+                            raise SchedulerAbort("scheduler aborted")
                         return False
                     try:
-                        if self._try_acquire():
+                        if _timed_acquire_expired(deadline, clock):
+                            _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=True)
+                            return False
+                        if self._try_acquire_and_report():
                             _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
-                            self._report("lock_acquire")
                             return True
                         self._report("lock_wait")
                     finally:
@@ -1078,9 +1149,8 @@ class CooperativeSemaphore:
                     return False
                 if scheduler._error:
                     raise SchedulerAbort("scheduler aborted")
-                if self._try_acquire():
+                if self._try_acquire_and_report():
                     _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
-                    self._report("lock_acquire")
                     return True
                 if scheduler._finished:
                     if _finish_virtual_timed_wait(scheduler, thread_id, deadline, clock):
@@ -1091,9 +1161,8 @@ class CooperativeSemaphore:
                     # See CooperativeLock.acquire: flag the spin for the
                     # virtual-clock autojump, then re-probe.
                     note_spin(thread_id, self._object_id, True)
-                    if self._try_acquire():
+                    if self._try_acquire_and_report():
                         _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
-                        self._report("lock_acquire")
                         return True
                 scheduler.wait_for_turn(thread_id)
         finally:
@@ -1104,10 +1173,13 @@ class CooperativeSemaphore:
     def release(self, n: int = 1) -> None:
         if n < 1:
             raise ValueError("n must be one or more")
-        self._lock.acquire()
-        self._value += n
-        self._lock.release()
-        self._report("lock_release")
+        if _in_dpor_machinery():
+            with self._lock:
+                self._value += n
+            return
+        with self._lock:
+            self._value += n
+            self._report("lock_release")
         _note_spin_release(self._object_id)
 
     def __enter__(self) -> "CooperativeSemaphore":
@@ -1147,13 +1219,17 @@ class CooperativeBoundedSemaphore(CooperativeSemaphore):
     def release(self, n: int = 1) -> None:
         if n < 1:
             raise ValueError("n must be one or more")
-        self._lock.acquire()
-        if self._value + n > self._initial_value:
-            self._lock.release()
-            raise ValueError("Semaphore released too many times")
-        self._value += n
-        self._lock.release()
-        self._report("lock_release")
+        if _in_dpor_machinery():
+            with self._lock:
+                if self._value + n > self._initial_value:
+                    raise ValueError("Semaphore released too many times")
+                self._value += n
+            return
+        with self._lock:
+            if self._value + n > self._initial_value:
+                raise ValueError("Semaphore released too many times")
+            self._value += n
+            self._report("lock_release")
         _note_spin_release(self._object_id)
 
     def __repr__(self) -> str:
@@ -1242,6 +1318,8 @@ class CooperativeEvent:
                     if scheduler._finished:
                         return self._event.wait(timeout=1.0)
                     if not before_sync_retry(thread_id):
+                        if scheduler._error:
+                            raise SchedulerAbort("scheduler aborted")
                         return self._event.wait(timeout=1.0)
                     try:
                         if self._event.is_set():
@@ -1393,24 +1471,29 @@ class CooperativeCondition:
         self._object_id = id(self)
         # Fallback real condition for non-managed threads (no scheduler)
         self._real_cond = real_condition(real_lock())
-        # Thread IDs that exited wait() without re-acquiring self._lock (e.g.
-        # SchedulerAbort unwind) so their paired release() / __exit__() becomes
-        # a no-op instead of raising RuntimeError or releasing another thread's lock.
-        self._unreacquired_tids: set[int] = set()
+        # Thread ID -> remaining unreacquired lock nesting depth when exiting
+        # wait() without re-acquiring self._lock (e.g. SchedulerAbort unwind),
+        # so paired release() / __exit__() calls become no-ops instead of
+        # raising RuntimeError or releasing another thread's lock.
+        self._unreacquired_counts: dict[int, int] = {}
         self._unreacquired_lock = real_lock()
 
     def acquire(self, *args: Any, **kwargs: Any) -> bool:
-        if self._unreacquired_tids:
+        if self._unreacquired_counts:
             with self._unreacquired_lock:
-                self._unreacquired_tids.discard(threading.get_ident())
+                self._unreacquired_counts.pop(threading.get_ident(), None)
         return self._lock.acquire(*args, **kwargs)  # type: ignore[arg-type]
 
     def release(self) -> None:
-        if self._unreacquired_tids:
+        if self._unreacquired_counts:
             tid = threading.get_ident()
             with self._unreacquired_lock:
-                if tid in self._unreacquired_tids:
-                    self._unreacquired_tids.discard(tid)
+                count = self._unreacquired_counts.get(tid, 0)
+                if count > 0:
+                    if count == 1:
+                        self._unreacquired_counts.pop(tid, None)
+                    else:
+                        self._unreacquired_counts[tid] = count - 1
                     return
         self._lock.release()
 
@@ -1468,7 +1551,11 @@ class CooperativeCondition:
             while True:
                 if scheduler._error:
                     raise SchedulerAbort("scheduler aborted")
-                if scheduler._finished or not before_sync_retry(thread_id):
+                if scheduler._finished:
+                    return self._poll_served_after_finish(my_ticket, 1.0)
+                if not before_sync_retry(thread_id):
+                    if scheduler._error:
+                        raise SchedulerAbort("scheduler aborted")
                     return self._poll_served_after_finish(my_ticket, 1.0)
                 try:
                     if self._ticket_served(my_ticket):
@@ -1557,18 +1644,24 @@ class CooperativeCondition:
             self._real_cond_tickets.add(my_ticket)
         else:
             self._managed_tickets[ctx[1]] = my_ticket
-        # Fully release a reentrant lock (all recursion levels) so a notifier
-        # on another thread can acquire it.  Releasing only one level would
-        # leave count >= 1 and guarantee a stall (finding 9c).
-        saved = self._release_save()
+        saved = 0
         served = False
         reacquired = False
         try:
             if ctx is None:
-                # Not in a managed thread — fall back to real condition
+                # Acquire _real_cond BEFORE releasing self._lock (matching
+                # notify()'s self._lock -> _real_cond lock order) so a
+                # concurrent notify() cannot slip between _release_save() and
+                # _real_cond.wait() and cause a lost wakeup.
                 with self._real_cond:
+                    saved = self._release_save()
                     served = self._real_cond.wait(timeout=timeout)
                     return served
+
+            # Fully release a reentrant lock (all recursion levels) so a notifier
+            # on another thread can acquire it.  Releasing only one level would
+            # leave count >= 1 and guarantee a stall (finding 9c).
+            saved = self._release_save()
 
             scheduler, thread_id = ctx
             if timeout == 0:
@@ -1633,40 +1726,42 @@ class CooperativeCondition:
             served = True
             return True
         finally:
-            try:
-                if ctx is not None and ctx[0]._error is not None:
-                    self._managed_tickets.pop(ctx[1], None)
-                elif self._acquire_restore(saved):
-                    reacquired = True
-                    self._waiters -= 1
-                    if ctx is None:
-                        self._real_cond_tickets.discard(my_ticket)
-                    else:
+            if saved > 0:
+                try:
+                    if ctx is not None and ctx[0]._error is not None:
                         self._managed_tickets.pop(ctx[1], None)
-                    # Reconcile the ticket: if we are leaving WITHOUT having observed a
-                    # wakeup, either the ticket is still un-served (cancel it so it does
-                    # not absorb a future notify), or it was served between our timeout
-                    # decision and re-acquiring the lock (the notification is wasted —
-                    # pass it on to another live waiter).
-                    if not served:
-                        if my_ticket >= self._served:
-                            self._cancel_ticket(my_ticket)
+                    elif self._acquire_restore(saved):
+                        reacquired = True
+                        self._waiters -= 1
+                        if ctx is None:
+                            self._real_cond_tickets.discard(my_ticket)
                         else:
-                            # Already served but we are abandoning the wakeup; hand it
-                            # to the next live waiter so no notification is lost.
-                            self.notify()
-                elif ctx is not None:
-                    self._managed_tickets.pop(ctx[1], None)
-            finally:
-                if not reacquired:
-                    if ctx is not None:
+                            self._managed_tickets.pop(ctx[1], None)
+                        # Reconcile the ticket: if we are leaving WITHOUT having observed a
+                        # wakeup, either the ticket is still un-served (cancel it so it does
+                        # not absorb a future notify), or it was served between our timeout
+                        # decision and re-acquiring the lock (the notification is wasted —
+                        # pass it on to another live waiter).
+                        if not served:
+                            if my_ticket >= self._served:
+                                self._cancel_ticket(my_ticket)
+                            else:
+                                # Already served but we are abandoning the wakeup; hand it
+                                # to the next live waiter so no notification is lost.
+                                self.notify()
+                    elif ctx is not None:
                         self._managed_tickets.pop(ctx[1], None)
-                    with self._unreacquired_lock:
-                        self._unreacquired_tids.add(threading.get_ident())
+                finally:
+                    if not reacquired:
+                        if ctx is not None:
+                            self._managed_tickets.pop(ctx[1], None)
+                        tid = threading.get_ident()
+                        with self._unreacquired_lock:
+                            self._unreacquired_counts[tid] = self._unreacquired_counts.get(tid, 0) + saved
 
     def wait_for(self, predicate: Callable[[], bool], timeout: float | None = None) -> bool:
         result = predicate()
-        if result or timeout == 0:
+        if result or timeout == 0 or (timeout is not None and math.isnan(timeout)):
             return result
         if timeout is not None:
             deadline = time.monotonic() + timeout
@@ -1741,6 +1836,14 @@ class CooperativeQueue:
 
     _queue_factory = staticmethod(make_real_queue)
     _queue: Any
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> "CooperativeQueue":
+        if (
+            cls in (CooperativeQueue, CooperativeLifoQueue, CooperativePriorityQueue)
+            and _rt.is_bypassing_cooperative_primitives()
+        ):
+            return cls._queue_factory(*args, **kwargs)  # type: ignore[return-value]
+        return super().__new__(cls)
 
     @classmethod
     def __class_getitem__(cls, item: Any) -> type:
@@ -1940,7 +2043,12 @@ class CooperativeQueue:
                 while True:
                     if scheduler._error:
                         raise SchedulerAbort("scheduler aborted")
-                    if scheduler._finished or not before_sync_retry(thread_id):
+                    if scheduler._finished:
+                        self._queue.join()
+                        return
+                    if not before_sync_retry(thread_id):
+                        if scheduler._error:
+                            raise SchedulerAbort("scheduler aborted")
                         self._queue.join()
                         return
                     try:

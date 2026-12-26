@@ -193,9 +193,12 @@ def get_active_trace_filter() -> TraceFilter:
 @contextmanager
 def trace_filter_scope(trace_packages: Sequence[str] | None) -> Generator[None, None, None]:
     """Temporarily override the process-wide filter, preserving its caller's filter."""
-    previous = get_active_trace_filter()
-    if trace_packages is not None:
-        set_active_trace_filter(TraceFilter(trace_packages))
+    if trace_packages is None:
+        yield
+        return
+    with _active_filter_lock:
+        previous = _active_filter
+    set_active_trace_filter(TraceFilter(trace_packages))
     try:
         yield
     finally:

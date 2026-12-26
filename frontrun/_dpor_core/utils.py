@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -10,6 +12,12 @@ from frontrun._virtual_clock import real_monotonic
 
 if TYPE_CHECKING:
     from frontrun._opcode_observer import StableObjectIds
+
+
+@functools.lru_cache(maxsize=4096)
+def stable_str_key(value: str) -> int:
+    """Return a deterministic u64 key for *value* independent of PYTHONHASHSEED."""
+    return int.from_bytes(hashlib.blake2b(value.encode("utf-8"), digest_size=8).digest(), "little")
 
 
 def group_schedule_runs(schedule: list[int]) -> list[tuple[int, int]]:

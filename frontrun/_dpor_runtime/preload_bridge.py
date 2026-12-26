@@ -4,9 +4,11 @@ from typing import Any
 
 __all__ = ["_PreloadBridge"]
 
-from frontrun._opcode_observer import _make_object_key
+from frontrun import _sql_parsing
+from frontrun._dpor_core.utils import stable_str_key
 from frontrun._real_threading import lock as real_lock
 from frontrun._redis_client import is_redis_endpoint_suppressed, is_redis_tid_suppressed
+from frontrun._sql_db_scope import _normalize_table_identity
 from frontrun._sql_endpoint_suppression import (
     _clear_active_sql_io_context,
     _clear_all_active_sql_io_contexts,
@@ -17,30 +19,42 @@ from frontrun._sql_endpoint_suppression import (
 )
 
 
-def _sql_write_to_dpor_accesses(raw_sql: str) -> list[tuple[str, str]]:
+def _sql_write_to_dpor_accesses(raw_sql: str, *, db_scope: str | None = None) -> list[tuple[str, str]]:
     """Map an unsuppressed raw PostgreSQL wire SQL statement to sound DPOR accesses.
 
     Hashing raw SQL text directly under-merges: two distinct queries touching the
     same table (e.g. ``UPDATE accounts SET balance = balance - 10`` vs ``- 20``)
     would get disjoint keys and DPOR would silently prune their race.
 
-    Instead, parse the SQL into table-level read/write resources (``sql:<table>``).
-    Unparseable or opaque statements fall back conservatively to a database-wide
-    write (``sql:__database__``) per the over-merge soundness invariant.
+    Matches ``_sql_cursor.py`` resource identities: normalizes table names,
+    attaches ``:db=<db_scope>`` when known, emits ``sql:__database__`` as a
+    ``"read"`` intent lock for normal table statements, and emits
+    ``sql:__database__`` as a conservative ``"write"`` whenever the statement is
+    opaque or unparseable (even alongside parsed tables or compound TX control).
     """
-    from frontrun._sql_parsing import parse_sql_access
+    access = _sql_parsing.parse_sql_access(raw_sql)
+    scope_suffix = f":db={db_scope}" if db_scope else ""
+    db_resource = f"sql:__database__{scope_suffix}"
 
-    access = parse_sql_access(raw_sql)
-    pairs: list[tuple[str, str]] = [(f"sql:{table}", "write") for table in sorted(access.write_tables)]
-    pairs.extend((f"sql:{table}", "read") for table in sorted(access.read_tables - access.write_tables))
-    if pairs:
+    write_tables = sorted({_normalize_table_identity(t) for t in access.write_tables})
+    write_set = set(write_tables)
+    read_tables = sorted({_normalize_table_identity(t) for t in access.read_tables} - write_set)
+
+    pairs: list[tuple[str, str]] = [(f"sql:{table}{scope_suffix}", "write") for table in write_tables]
+    pairs.extend((f"sql:{table}{scope_suffix}", "read") for table in read_tables)
+
+    if access.opaque:
+        pairs.append((db_resource, "write"))
         return pairs
-    # Transaction control statements (BEGIN/COMMIT/ROLLBACK) have no table
-    # accesses of their own; everything else (e.g. CALL proc(), DDL, parse
-    # failures) is conservatively treated as a database-wide write.
+    if pairs:
+        pairs.append((db_resource, "read"))
+        return pairs
+    # Pure transaction control statements (BEGIN/COMMIT/ROLLBACK) with opaque=False
+    # have no table accesses of their own; everything else fails closed to a
+    # database-wide write.
     if access.tx_op is not None:
         return []
-    return [("sql:__database__", "write")]
+    return [(db_resource, "write")]
 
 
 class _PreloadBridge:
@@ -93,7 +107,9 @@ class _PreloadBridge:
         if event.kind == "close":
             return
         is_socket = event.resource_id.startswith("socket:")
-        if is_sql_endpoint_suppressed(event.resource_id) or is_redis_endpoint_suppressed(event.resource_id):
+        if is_socket and (
+            is_sql_endpoint_suppressed(event.resource_id) or is_redis_endpoint_suppressed(event.resource_id)
+        ):
             return
         if event.kind == "sql_write" and is_sql_write_suppressed(event.resource_id):
             return
@@ -116,7 +132,7 @@ class _PreloadBridge:
                     return
                 bucket = self._pending.setdefault(dpor_id, [])
                 for res_id, kind in mapped:
-                    obj_key = _make_object_key(hash(res_id), res_id)
+                    obj_key = stable_str_key(res_id)
                     bucket.append((obj_key, kind, res_id, detail, call_chain))
             return
 
@@ -125,7 +141,7 @@ class _PreloadBridge:
             if dpor_id is None:
                 return
             kind = "write" if event.kind == "write" else "read"
-            obj_key = _make_object_key(hash(event.resource_id), event.resource_id)
+            obj_key = stable_str_key(event.resource_id)
             # Only attach SQL trace context to socket I/O (not unrelated file I/O).
             detail, call_chain = get_active_sql_io_context(event.tid) if is_socket else (None, None)
             self._pending.setdefault(dpor_id, []).append((obj_key, kind, event.resource_id, detail, call_chain))

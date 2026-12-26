@@ -6,6 +6,7 @@ from contextlib import contextmanager
 
 from frontrun._cooperative import patch_sleep as _patch_sleep
 from frontrun._dpor_core import event_wake_sync_id as _event_wake_sync_id
+from frontrun._dpor_core.utils import stable_str_key as _stable_str_key
 from frontrun._dpor_core.worker import WorkerTarget
 from frontrun._opcode_observer import (
     OpcodeTraceHandle,
@@ -415,7 +416,7 @@ class DporBytecodeRunner:
             _registered_groups: set[int] = set()
 
             def _io_reporter(resource_id: str, kind: str) -> None:
-                object_key = _make_object_key(hash(resource_id), resource_id)
+                object_key = _stable_str_key(resource_id)
                 with scheduler._condition:
                     pending: list[tuple[int, str, bool]] = _dpor_tls.pending_io
                     pending.append((object_key, kind, True))  # synced=True: Python-level I/O respects locks
@@ -426,7 +427,7 @@ class DporBytecodeRunner:
                 if resource_id.startswith("sql:"):
                     parts = resource_id.split(":")
                     table_group = f"sql:{parts[1]}" if len(parts) >= 2 else resource_id
-                    group_key = hash(table_group) & 0xFFFFFFFFFFFFFFFF
+                    group_key = _stable_str_key(table_group)
                     if object_key not in _registered_groups:
                         with engine_lock:
                             engine.register_resource_group(object_key, group_key)
@@ -494,14 +495,16 @@ class DporBytecodeRunner:
 
     @contextmanager
     def _thread_runtime(self, thread_id: int):
-        self._setup_dpor_tls(thread_id)
         handle = self._opcode_handle
-        if handle is not None:
-            install_thread_opcode_trace(handle)
+        trace_installed = False
         try:
+            self._setup_dpor_tls(thread_id)
+            if handle is not None:
+                install_thread_opcode_trace(handle)
+                trace_installed = True
             yield
         finally:
-            if handle is not None:
+            if trace_installed and handle is not None:
                 uninstall_thread_opcode_trace(handle)
             self._teardown_dpor_tls()
             self.scheduler.mark_done(thread_id)

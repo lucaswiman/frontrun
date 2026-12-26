@@ -42,6 +42,7 @@ from frontrun._opcode_observer import (
     set_object_key_reverse_map,
 )
 from frontrun._redis_client import (
+    is_redis_endpoint_suppressed,
     is_redis_tid_suppressed,
     patch_redis,
     unpatch_redis,

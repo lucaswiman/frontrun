@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import asyncio.locks
 import functools
+import inspect
 import types
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
@@ -113,6 +114,8 @@ _async_wait_graph: WaitForGraph | None = None
 # Reverse map: task_id → set of lock objects held by that task.
 # Used to force-release locks when a task finishes without calling release().
 _async_task_held_locks: dict[int, set[Any]] = {}
+# Reverse map: task_id → set of binary semaphores held by that task.
+_async_task_held_semaphores: dict[int, set[_CooperativeAsyncSemaphore]] = {}
 
 
 def _in_virtual_timed_wait(scheduler: Any, task_id: int) -> bool:
@@ -184,7 +187,7 @@ def _active_dpor_context() -> _AsyncDporContext | None:
     never patches these primitives, so it never reaches this code.
     """
     scheduler = _scheduler_var.get()
-    if scheduler is None:
+    if scheduler is None or getattr(scheduler, "_finished", False):
         return None
     engine = getattr(scheduler, "engine", None)
     if engine is None:
@@ -359,6 +362,7 @@ def _reset_async_lock_state() -> None:
     if _async_wait_graph is not None:
         _async_wait_graph.clear()
     _async_task_held_locks.clear()
+    _async_task_held_semaphores.clear()
     _async_parked_events.clear()
     _async_parked_queues.clear()
     _async_parked_conditions.clear()
@@ -517,8 +521,32 @@ class _CooperativeAsyncLock:
             # lock_acquire and entering the critical section (skipped when
             # called nested inside Condition.wait's elevated pause, which runs
             # its own wait_until_scheduled_after_block).
+            #
+            # Record ownership immediately once the physical lock is acquired
+            # so deadlock detection and cleanup see the real holder even if
+            # waiting to be rescheduled is cancelled.
+            self._owner = task_id
+            _async_task_held_locks.setdefault(task_id, set()).add(self)
+            graph.add_holding(task_id, graph_lock_id)
             if scheduler is not None and scheduler._error is None and _in_scheduler_pause.get() == 0:
-                await scheduler.wait_until_scheduled_after_block(task_id, "lock acquire")
+                try:
+                    await scheduler.wait_until_scheduled_after_block(task_id, "lock acquire")
+                except BaseException:
+                    if self._owner == task_id:
+                        self._owner = None
+                    held = _async_task_held_locks.get(task_id)
+                    if held is not None:
+                        held.discard(self)
+                    graph.remove_holding(task_id, graph_lock_id)
+                    if self._lock.locked():
+                        self._lock.release()
+                    self._wake_next_waiter(scheduler, task_id)
+                    raise
+            if scheduler is not None:
+                stable_id = _stable_obj_id(scheduler, self)
+                scheduler.report_task_sync(task_id, "lock_acquire", stable_id)
+                _report_state_access(self, "__lock_state__", "weak_write")
+            return result
         else:
             result = await self._lock.acquire()
 
@@ -536,10 +564,33 @@ class _CooperativeAsyncLock:
 
         return result
 
+    def _wake_next_waiter(self, scheduler: Any, prev_owner: int | None) -> None:
+        """Synchronously unblock the waiter woken by ``self._lock.release()``."""
+        if not self._waiters or scheduler is None:
+            return
+        next_waiter = self._waiters[0]
+        next_idx = 0
+        real_waiters = getattr(self._lock, "_waiters", None)
+        if real_waiters is not None and len(real_waiters) == len(self._waiters):
+            for idx, (waiter_tid, waiter_fut) in enumerate(zip(self._waiters, real_waiters, strict=True)):
+                if not waiter_fut.cancelled():
+                    next_waiter = waiter_tid
+                    next_idx = idx
+                    break
+        _unblock_primitive_waiter(scheduler, next_waiter)
+        lock_blocked = getattr(scheduler, "_lock_blocked", None)
+        if lock_blocked is not None:
+            lock_blocked.pop(next_waiter, None)
+            if prev_owner is not None:
+                for other_waiter in self._waiters[next_idx + 1 :]:
+                    if lock_blocked.get(other_waiter) == prev_owner:
+                        lock_blocked[other_waiter] = next_waiter
+
     def release(self) -> None:
         graph = _async_wait_graph
-        if self._owner is not None:
-            owner_task_id = self._owner
+        owner_task_id = self._owner
+        scheduler = _scheduler_var.get()
+        if owner_task_id is not None:
             caller_task_id = _task_id_var.get()
             sync_task_id = caller_task_id if caller_task_id is not None else owner_task_id
             graph_lock_id = id(self)
@@ -548,13 +599,13 @@ class _CooperativeAsyncLock:
             held = _async_task_held_locks.get(owner_task_id)
             if held is not None:
                 held.discard(self)
-            scheduler = _scheduler_var.get()
             if scheduler is not None:
                 stable_id = _stable_obj_id(scheduler, self)
                 scheduler.report_task_sync(sync_task_id, "lock_release", stable_id)
                 _report_state_access(self, "__lock_state__", "weak_write")
             self._owner = None
         self._lock.release()
+        self._wake_next_waiter(scheduler, owner_task_id)
 
     async def __aenter__(self) -> bool:
         return await self.acquire()
@@ -570,17 +621,30 @@ def _release_task_async_locks(task_id: int) -> None:
     explicitly releasing its locks.  Cleans up both the WaitForGraph
     holding edges and the underlying real asyncio.Lock objects.
     """
+    graph = _async_wait_graph
+    scheduler = _scheduler_var.get()
+    held_sems = _async_task_held_semaphores.pop(task_id, None)
+    if held_sems:
+        for sem_obj in list(held_sems):
+            if graph is not None:
+                graph.remove_holding(task_id, id(sem_obj))
+            sem_obj._holder_counts.pop(task_id, None)
     held = _async_task_held_locks.pop(task_id, None)
     if not held:
         return
-    graph = _async_wait_graph
     for lock_obj in list(held):
         lock_id = id(lock_obj)
         if graph is not None:
             graph.remove_holding(task_id, lock_id)
+        if scheduler is not None:
+            stable_id = _stable_obj_id(scheduler, lock_obj)
+            report_sync = getattr(scheduler, "report_task_sync", None)
+            if report_sync is not None:
+                report_sync(task_id, "lock_release", stable_id)
         lock_obj._owner = None
         if lock_obj._lock.locked():
             lock_obj._lock.release()
+            lock_obj._wake_next_waiter(scheduler, task_id)
 
 
 def _patch_asyncio_lock() -> None:
@@ -736,7 +800,7 @@ class _CooperativeAsyncEvent:
         self._event.set()
 
     def __repr__(self) -> str:
-        return f"<_CooperativeAsyncEvent set={self.is_set()}>"
+        return f"<_CooperativeAsyncEvent set={self._event.is_set()}>"
 
 
 def _patch_asyncio_event() -> None:
@@ -775,7 +839,7 @@ class _AsyncWaiters(OrderedDict[asyncio.Future[None], int]):
     def discard(self, fut: asyncio.Future[None]) -> None:
         self.pop(fut, None)
 
-    def wake_one(self, ctx: _AsyncDporContext | None, owner: Any) -> bool:
+    def wake_one_future(self, ctx: _AsyncDporContext | None, owner: Any) -> asyncio.Future[None] | None:
         while self:
             fut, task_id = self.popitem(last=False)
             if fut.done():
@@ -784,10 +848,16 @@ class _AsyncWaiters(OrderedDict[asyncio.Future[None], int]):
                 ctx.scheduler.report_task_sync(
                     ctx.task_id, "lock_release", _async_wake_sync_id(ctx.scheduler, owner, task_id)
                 )
+                lock_blocked = getattr(ctx.scheduler, "_lock_blocked", None)
+                if lock_blocked is not None:
+                    lock_blocked.pop(task_id, None)
                 _unblock_primitive_waiter(ctx.scheduler, task_id)
             fut.set_result(None)
-            return True
-        return False
+            return fut
+        return None
+
+    def wake_one(self, ctx: _AsyncDporContext | None, owner: Any) -> bool:
+        return self.wake_one_future(ctx, owner) is not None
 
 
 class _CooperativeAsyncQueue(_real_asyncio_queue):  # type: ignore[misc,valid-type]
@@ -1183,8 +1253,15 @@ class _CooperativeAsyncSemaphore:
     def __init__(self, value: int = 1) -> None:
         if value < 0:
             raise ValueError("Semaphore initial value must be >= 0")
+        self._initial_value = value
         self._value = value
         self._waiters = _AsyncWaiters()
+        # Futures that received a directly handed-off permit from release() so
+        # newcomers cannot steal the permit before the woken FIFO waiter runs.
+        self._granted: set[asyncio.Future[None]] = set()
+        # Track active holders for WaitForGraph deadlock detection on binary
+        # semaphores (initial value == 1).
+        self._holder_counts: dict[int, int] = {}
         self._real_semaphore = _real_asyncio_semaphore(value)
 
     def locked(self) -> bool:
@@ -1196,6 +1273,48 @@ class _CooperativeAsyncSemaphore:
             if not fut.done():
                 fut.set_result(None)
 
+    def _record_holder(self, task_id: int) -> None:
+        if self._initial_value != 1:
+            return
+        graph = _async_wait_graph
+        if graph is None:
+            return
+        self._holder_counts[task_id] = self._holder_counts.get(task_id, 0) + 1
+        _async_task_held_semaphores.setdefault(task_id, set()).add(self)
+        graph.add_holding(task_id, id(self))
+
+    def _release_holder(self, task_id: int | None) -> None:
+        if not self._holder_counts:
+            return
+        graph = _async_wait_graph
+        target_tid: int | None = None
+        if task_id is not None and task_id in self._holder_counts:
+            target_tid = task_id
+        elif self._initial_value == 1 and len(self._holder_counts) == 1:
+            target_tid = next(iter(self._holder_counts))
+        if target_tid is None:
+            return
+        remaining = self._holder_counts.get(target_tid, 0) - 1
+        if remaining <= 0:
+            self._holder_counts.pop(target_tid, None)
+            held = _async_task_held_semaphores.get(target_tid)
+            if held is not None:
+                held.discard(self)
+            if graph is not None:
+                graph.remove_holding(target_tid, id(self))
+        else:
+            self._holder_counts[target_tid] = remaining
+
+    def _handoff_or_increment(self, active_ctx: _AsyncDporContext | None) -> None:
+        """Reserve a released permit for the oldest queued waiter, or increment ``_value``."""
+        woken_fut = self._waiters.wake_one_future(active_ctx, self)
+        if woken_fut is not None:
+            self._granted.add(woken_fut)
+        else:
+            self._value += 1
+        if not self._waiters:
+            _async_parked_semaphores.discard(self)
+
     async def acquire(self) -> bool:
         ctx = _active_dpor_context()
         if ctx is None:
@@ -1204,29 +1323,70 @@ class _CooperativeAsyncSemaphore:
         task_id = ctx.task_id
         if _in_scheduler_pause.get() == 0:
             await _advance_and_pause(scheduler, task_id, ("sem_acquire", _stable_obj_id(scheduler, self)))
-        while self._value <= 0:
+        graph = _async_wait_graph
+        graph_sem_id = id(self)
+        granted = False
+        while self._value <= 0 or self._waiters:
             if ctx.errored:
                 raise SchedulerTimeoutError("semaphore acquire aborted by scheduler")
+            timed_wait = _in_virtual_timed_wait(scheduler, task_id)
+            use_graph = graph is not None and self._initial_value == 1 and not timed_wait
+            if use_graph and graph is not None:
+                cycle = graph.add_waiting(task_id, graph_sem_id)
+                if cycle is not None:
+                    graph.remove_waiting(task_id, graph_sem_id)
+                    desc = format_cycle(cycle)
+                    error = DeadlockError(f"Async lock deadlock detected: {desc}", desc)
+                    await scheduler._report_error(error)
+                    raise error
+            lock_blocked = getattr(scheduler, "_lock_blocked", None)
+            if lock_blocked is not None and self._initial_value == 1 and len(self._holder_counts) == 1:
+                holder = next(iter(self._holder_counts))
+                if holder != task_id:
+                    lock_blocked[task_id] = holder
             fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             self._waiters.add(task_id, fut)
 
-            def _cleanup(fut: asyncio.Future[None] = fut) -> None:
+            def _cleanup(
+                fut: asyncio.Future[None] = fut,
+                use_graph: bool = use_graph,
+                lock_blocked: Any = lock_blocked,
+            ) -> None:
                 self._waiters.discard(fut)
+                if use_graph and graph is not None:
+                    graph.remove_waiting(task_id, graph_sem_id)
+                if lock_blocked is not None:
+                    lock_blocked.pop(task_id, None)
                 if not self._waiters:
                     _async_parked_semaphores.discard(self)
 
-            await _engine_parked_wait(
-                scheduler,
-                task_id,
-                fut,
-                parked_set=_async_parked_semaphores,
-                obj=self,
-                reason="semaphore acquire",
-                cleanup=_cleanup,
-            )
+            try:
+                await _engine_parked_wait(
+                    scheduler,
+                    task_id,
+                    fut,
+                    parked_set=_async_parked_semaphores,
+                    obj=self,
+                    reason="semaphore acquire",
+                    cleanup=_cleanup,
+                )
+            except BaseException:
+                if fut in self._granted:
+                    self._granted.discard(fut)
+                    self._handoff_or_increment(ctx if not ctx.errored else None)
+                raise
+            if fut in self._granted:
+                self._granted.discard(fut)
+                if ctx.errored:
+                    self._handoff_or_increment(None)
+                    raise SchedulerTimeoutError("semaphore acquire aborted by scheduler")
+                granted = True
+                break
             if ctx.errored:
                 raise SchedulerTimeoutError("semaphore acquire aborted by scheduler")
-        self._value -= 1
+        if not granted:
+            self._value -= 1
+        self._record_holder(task_id)
         if not ctx.errored:
             scheduler.report_task_sync(task_id, "lock_acquire", _stable_obj_id(scheduler, self))
             _report_state_access(self, "__sem_state__", "write")
@@ -1237,16 +1397,14 @@ class _CooperativeAsyncSemaphore:
         if ctx is None:
             self._real_semaphore.release()
             return
-        self._value += 1
+        self._release_holder(ctx.task_id)
         active_ctx = ctx if not ctx.errored else None
         if active_ctx is not None:
             active_ctx.scheduler.report_task_sync(
                 active_ctx.task_id, "lock_release", _stable_obj_id(active_ctx.scheduler, self)
             )
             _report_state_access(self, "__sem_state__", "write")
-        self._waiters.wake_one(active_ctx, self)
-        if not self._waiters:
-            _async_parked_semaphores.discard(self)
+        self._handoff_or_increment(active_ctx)
 
     async def __aenter__(self) -> None:
         await self.acquire()
@@ -1273,16 +1431,28 @@ class _CooperativeAsyncBoundedSemaphore(_CooperativeAsyncSemaphore):
         super().release()
 
 
+class _BarrierGeneration:
+    """Per-generation state so reset/abort/cancel only affect their own generation."""
+
+    __slots__ = ("broken", "count", "reset", "waiters")
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.broken = False
+        self.reset = False
+        self.waiters = _AsyncWaiters()
+
+
 class _CooperativeAsyncBarrier:
     """Drop-in ``asyncio.Barrier`` replacement whose waits are engine-visible."""
 
-    def __init__(self, parties: int) -> None:
+    def __init__(self, parties: int, action: Callable[[], Any] | None = None) -> None:
         if parties < 1:
             raise ValueError("parties must be >= 1")
         self._parties = parties
-        self._state = 0  # 0=filling, 1=draining, -1=resetting, -2=broken
-        self._count = 0
-        self._waiters = _AsyncWaiters()
+        self._action = action
+        self._broken = False
+        self._generation = _BarrierGeneration()
         self._real_barrier = _real_asyncio_barrier(parties)
 
     @property
@@ -1291,24 +1461,25 @@ class _CooperativeAsyncBarrier:
 
     @property
     def n_waiting(self) -> int:
-        if self._state == 0:
-            return self._count
-        return 0
+        if self._broken:
+            return 0
+        return self._generation.count
 
     @property
     def broken(self) -> bool:
-        return self._state == -2
+        return self._broken
 
     def _wake_all_for_abort(self) -> None:
-        for fut in self._waiters:
+        for fut in self._generation.waiters:
             if not fut.done():
                 fut.set_result(None)
 
-    def _release_waiters(self, ctx: _AsyncDporContext | None) -> None:
+    def _release_generation(self, gen: _BarrierGeneration, ctx: _AsyncDporContext | None) -> None:
         active_ctx = ctx if ctx is not None and not ctx.errored else None
-        while self._waiters:
-            self._waiters.wake_one(active_ctx, self)
-        _async_parked_barriers.discard(self)
+        while gen.waiters:
+            gen.waiters.wake_one(active_ctx, self)
+        if not self._generation.waiters:
+            _async_parked_barriers.discard(self)
 
     async def wait(self) -> int:
         ctx = _active_dpor_context()
@@ -1318,27 +1489,38 @@ class _CooperativeAsyncBarrier:
         task_id = ctx.task_id
         if _in_scheduler_pause.get() == 0:
             await _advance_and_pause(scheduler, task_id, ("barrier_wait", _stable_obj_id(scheduler, self)))
-        if self._state < 0:
+        if self._broken:
             raise asyncio.BrokenBarrierError("Barrier is broken")
         _report_state_access(self, "__barrier_state__", "write")
-        index = self._count
-        self._count += 1
+        gen = self._generation
+        index = gen.count
+        gen.count += 1
         if index + 1 == self._parties:
-            # Last party releases all waiters for this generation.
-            self._count = 0
+            # Last party completes this generation and starts a fresh one.
+            self._generation = _BarrierGeneration()
+            if self._action is not None:
+                try:
+                    action_result = self._action()
+                    if inspect.isawaitable(action_result):
+                        await action_result
+                except BaseException:
+                    gen.broken = True
+                    self._broken = True
+                    self._release_generation(gen, ctx)
+                    raise
             if not ctx.errored:
                 _publish_peer_sync_edges(scheduler, task_id, self)
-            self._release_waiters(ctx)
+            self._release_generation(gen, ctx)
             return index
-        # Park until the last party arrives or the barrier breaks/resets.
+        # Park until the last party arrives or this generation breaks/resets.
         fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._waiters.add(task_id, fut)
+        gen.waiters.add(task_id, fut)
         if not ctx.errored:
             _publish_peer_sync_edges(scheduler, task_id, self)
 
-        def _cleanup(fut: asyncio.Future[None] = fut) -> None:
-            self._waiters.discard(fut)
-            if not self._waiters:
+        def _cleanup(fut: asyncio.Future[None] = fut, gen: _BarrierGeneration = gen) -> None:
+            gen.waiters.discard(fut)
+            if not self._generation.waiters:
                 _async_parked_barriers.discard(self)
 
         try:
@@ -1352,12 +1534,12 @@ class _CooperativeAsyncBarrier:
                 cleanup=_cleanup,
             )
         except BaseException:
-            if self._state == 0 and self._count > 0:
-                self._count -= 1
+            if gen is self._generation and not gen.broken and not gen.reset and gen.count > 0:
+                gen.count -= 1
             raise
         if ctx.errored:
             raise SchedulerTimeoutError("barrier wait aborted by scheduler")
-        if self._state < 0:
+        if gen.broken or gen.reset:
             raise asyncio.BrokenBarrierError("Barrier is broken")
         return index
 
@@ -1366,20 +1548,38 @@ class _CooperativeAsyncBarrier:
         if ctx is None:
             await self._real_barrier.reset()
             return
-        if self._count > 0:
-            self._state = -1
-            self._count = 0
-            self._release_waiters(ctx)
-        self._state = 0
+        scheduler = ctx.scheduler
+        task_id = ctx.task_id
+        if _in_scheduler_pause.get() == 0:
+            await _advance_and_pause(scheduler, task_id, ("barrier_reset", _stable_obj_id(scheduler, self)))
+        _report_state_access(self, "__barrier_state__", "write")
+        old_gen = self._generation
+        self._generation = _BarrierGeneration()
+        self._broken = False
+        if old_gen.count > 0 or old_gen.waiters:
+            old_gen.reset = True
+            old_gen.count = 0
+            if not ctx.errored:
+                _publish_peer_sync_edges(scheduler, task_id, self)
+            self._release_generation(old_gen, ctx)
 
     async def abort(self) -> None:
         ctx = _active_dpor_context()
         if ctx is None:
             await self._real_barrier.abort()
             return
-        self._state = -2
-        self._count = 0
-        self._release_waiters(ctx)
+        scheduler = ctx.scheduler
+        task_id = ctx.task_id
+        if _in_scheduler_pause.get() == 0:
+            await _advance_and_pause(scheduler, task_id, ("barrier_abort", _stable_obj_id(scheduler, self)))
+        _report_state_access(self, "__barrier_state__", "write")
+        old_gen = self._generation
+        self._broken = True
+        old_gen.broken = True
+        old_gen.count = 0
+        if not ctx.errored:
+            _publish_peer_sync_edges(scheduler, task_id, self)
+        self._release_generation(old_gen, ctx)
 
     async def __aenter__(self) -> int:
         return await self.wait()

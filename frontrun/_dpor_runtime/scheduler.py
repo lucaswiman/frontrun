@@ -190,12 +190,8 @@ class DporScheduler:
         # alias dicts into this namespace so the rest of the class is unchanged.
         self._row_lock_registry = RowLockRegistry()
         self._active_row_locks: dict[str, int] = self._row_lock_registry._active_row_locks
-        # Reverse index: thread_id → set of resource_ids held by that thread.
-        # Avoids O(n) scan in _release_row_locks_unlocked.
-        self._task_row_locks: dict[int, set[str]] = self._row_lock_registry._task_row_locks
-
         # Stable integer IDs for row-lock resources (for WaitForGraph nodes).
-        # Managed by self._row_lock_registry._row_lock_int_id(); no direct access needed.
+        # Managed by self._row_lock_registry._row_lock_int_id(); exposed for tests.
         self._row_lock_ids: dict[str, int] = self._row_lock_registry._row_lock_ids
 
         # Threads currently blocked waiting for a DPOR row lock.
@@ -675,6 +671,10 @@ class DporScheduler:
                         self._flush_pending_io_for_unlocked(thread_id)
                         self._pin_sync_events_to_current_step()
                         next_thread = self._schedule_next()
+                        if self._finished or self._truncated or self._error is not None:
+                            self._current_thread = next_thread
+                            self._condition.notify_all()
+                            return False
                         self._active_sync_thread = thread_id
                         self._next_thread_after_sync = next_thread
                         self._current_thread = thread_id
@@ -816,6 +816,7 @@ class DporScheduler:
                             ev
                             for ev in _preload_events
                             if not is_sql_endpoint_suppressed(ev[2])
+                            and not is_redis_endpoint_suppressed(ev[2])
                             and not (_is_suppressed_socket_tid and ev[2].startswith("socket:"))
                         ]
                     if _preload_events:
@@ -951,6 +952,8 @@ class DporScheduler:
                 while True:
                     if self._finished or self._error:
                         return False
+                    if self._reschedule_done_current_unlocked():
+                        continue
 
                     if self._active_io_thread is not None and self._active_io_thread != thread_id:
                         pass
@@ -973,6 +976,10 @@ class DporScheduler:
                         self._flush_pending_io_for_unlocked(thread_id)
                         self._pin_sync_events_to_current_step()
                         next_thread = self._schedule_next()
+                        if self._finished or self._truncated or self._error is not None:
+                            self._current_thread = next_thread
+                            self._condition.notify_all()
+                            return False
                         self._active_io_thread = thread_id
                         self._next_thread_after_io = next_thread
                         self._current_thread = thread_id
@@ -1491,11 +1498,19 @@ class DporScheduler:
                     if self._active_sync_thread == thread_id:
                         self._active_sync_thread = None
                         self._next_thread_after_sync = None
-                    # Yield scheduling to the holder so it can run and
-                    # either release the lock or block on one of ours
-                    # (triggering WaitForGraph cycle detection).
+                    # Yield scheduling to the holder if it is runnable; otherwise
+                    # ask the engine for another runnable thread so we don't stall
+                    # handing the turn to a done/blocked/sleeping holder.
                     if self._current_thread == thread_id:
-                        self._current_thread = holder
+                        with self._engine_lock:
+                            holder_waiting_lock = any(holder in waiters for waiters in self._lock_waiters.values())
+                        holder_runnable = (
+                            holder not in self._threads_done
+                            and holder not in self._row_lock_blocked
+                            and not self._deadlines.is_sleeping(holder)
+                            and not holder_waiting_lock
+                        )
+                        self._current_thread = holder if holder_runnable else self._schedule_next()
                         self._condition.notify_all()
                     # Wait until the holder actually releases the row lock (looping
                     # over spurious notifications from unrelated scheduler steps so
@@ -1912,14 +1927,19 @@ class _IOAnchoredReplayScheduler(DporScheduler):
         exp_parts = expected.split("\x1f")
         got_parts = got.split("\x1f")
         if expected == got:
-            # Record an identity binding for exact redis-anchor matches so
-            # a deterministic key (e.g. "counter") can never later become
-            # the image of a *different* recorded key.
+            # Enforce and record an identity binding for exact redis-anchor
+            # matches so a deterministic key (e.g. "counter") can never
+            # violate an existing bijection or later become the image of a
+            # different recorded key.
             if len(exp_parts) == 4 and exp_parts[0] == "redis":
                 key = exp_parts[2]
-                if key not in self._anchor_key_bindings and key not in self._anchor_bound_keys:
-                    self._anchor_key_bindings[key] = key
-                    self._anchor_bound_keys.add(key)
+                bound = self._anchor_key_bindings.get(key)
+                if bound is not None:
+                    return bound == key
+                if key in self._anchor_bound_keys:
+                    return False
+                self._anchor_key_bindings[key] = key
+                self._anchor_bound_keys.add(key)
             return True
         if len(exp_parts) != 4 or len(got_parts) != 4:
             return False

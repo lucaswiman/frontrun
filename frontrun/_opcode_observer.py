@@ -159,7 +159,9 @@ def _parse_exception_table(code: Any) -> dict[int, tuple[int, bool]]:
     return handlers
 
 
-def _populate_code_caches(code: Any) -> tuple[dict[int, dis.Instruction], dict[int, _FastInstr]]:
+def _populate_code_caches(
+    code: Any,
+) -> tuple[dict[int, dis.Instruction], dict[int, _FastInstr], dict[int, tuple[int, bool]]]:
     mapping: dict[int, dis.Instruction] = {}
     fast: dict[int, _FastInstr] = {}
     for instr in dis.get_instructions(code):
@@ -179,7 +181,7 @@ def _populate_code_caches(code: Any) -> tuple[dict[int, dis.Instruction], dict[i
     _INSTR_CACHE[code] = mapping
     _FAST_INSTR_CACHE[code] = fast
     _EXC_HANDLER_CACHE[code] = handlers
-    return mapping, fast
+    return mapping, fast, handlers
 
 
 def _get_instructions(code: Any) -> dict[int, dis.Instruction]:
@@ -191,7 +193,7 @@ def _get_instructions(code: Any) -> dict[int, dis.Instruction]:
         cached = _INSTR_CACHE.get(code)
         if cached is not None:
             return cached
-        mapping, _ = _populate_code_caches(code)
+        mapping, _, _ = _populate_code_caches(code)
         return mapping
 
 
@@ -204,7 +206,7 @@ def _get_fast_instructions(code: Any) -> dict[int, _FastInstr]:
         cached = _FAST_INSTR_CACHE.get(code)
         if cached is not None:
             return cached
-        _, fast = _populate_code_caches(code)
+        _, fast, _ = _populate_code_caches(code)
         return fast
 
 
@@ -217,8 +219,8 @@ def _get_exc_handlers(code: Any) -> dict[int, tuple[int, bool]]:
         cached = _EXC_HANDLER_CACHE.get(code)
         if cached is not None:
             return cached
-        _populate_code_caches(code)
-        return _EXC_HANDLER_CACHE.get(code, {})
+        _, _, handlers = _populate_code_caches(code)
+        return handlers
 
 
 def unwind_shadow_stack_for_exception(code: Any, offset: int, frame: Any, scheduler: Any) -> None:
@@ -271,7 +273,13 @@ _BUILTIN_METHOD_TYPE = type(len)  # builtin_function_or_method
 _WRAPPER_DESCRIPTOR_TYPE = type(object.__setattr__)  # wrapper_descriptor
 _METHOD_WRAPPER_TYPE = type("".__str__)  # method-wrapper
 
-_IMMUTABLE_TYPES = (str, bytes, int, float, bool, complex, tuple, frozenset, range, type(None), types.ModuleType)
+# Pure immutable value types.  types.ModuleType is intentionally excluded:
+# module attributes are mutable (e.g. setattr(mod, "x", 1) vs mod.x = 2).
+# For bound C functions whose __self__ is a module (e.g. math.sqrt, builtins.int),
+# Strategy 2 uses _C_METHOD_SKIP_SELF_TYPES so calling module-level C functions
+# does not report spurious writes on the module itself.
+_IMMUTABLE_TYPES = (str, bytes, int, float, bool, complex, tuple, frozenset, range, type(None))
+_C_METHOD_SKIP_SELF_TYPES = _IMMUTABLE_TYPES + (types.ModuleType,)
 
 # File-backed I/O types whose conflicts are tracked by the I/O detection layer
 # (LD_PRELOAD + _traced_open) keyed by file path.  DPOR skips Python-level
@@ -419,11 +427,19 @@ def _register_passthrough(fn: Any, kind: str, obj_idx: int, name_idx: int | None
     _PASSTHROUGH_BUILTINS[id(fn)] = (kind, obj_idx, name_idx)
 
 
-# Attribute writers: setattr(obj, name, val), delattr(obj, name)
+# Attribute writers/readers: setattr(obj, name, val), getattr(obj, name), delattr(obj, name), hasattr(obj, name)
 _register_passthrough(_builtins_mod.setattr, "write", 0, 1)
 _register_passthrough(_builtins_mod.getattr, "read", 0, 1)
 _register_passthrough(_builtins_mod.delattr, "write", 0, 1)
 _register_passthrough(_builtins_mod.hasattr, "read", 0, 1)
+_ATTR_PASSTHROUGH_IDS: frozenset[int] = frozenset(
+    {
+        id(_builtins_mod.setattr),
+        id(_builtins_mod.getattr),
+        id(_builtins_mod.delattr),
+        id(_builtins_mod.hasattr),
+    }
+)
 # operator module item access: operator.setitem(d, k, v), etc.
 _register_passthrough(_operator_mod.setitem, "write", 0, 1)
 _register_passthrough(_operator_mod.getitem, "read", 0, 1)
@@ -448,20 +464,25 @@ _register_passthrough(_functools_mod.reduce, "read", 1, None)
 # ---------------------------------------------------------------------------
 
 
+_SAFE_NONDATA_DESCRIPTORS = (
+    types.FunctionType,
+    types.MethodDescriptorType,
+    types.WrapperDescriptorType,
+    types.ClassMethodDescriptorType,
+    staticmethod,
+    classmethod,
+)
+
+
 def _safe_getattr(obj: Any, attr: str) -> Any:
-    """Get an attribute without triggering property descriptors.
+    """Get an attribute without triggering property descriptors or ``__getattr__``.
 
-    Uses the instance ``__dict__`` to bypass the descriptor protocol,
-    preventing property getters from firing.  This is critical because
-    ``_process_opcode`` runs inside ``DporScheduler._report_and_wait``'s
-    locked section — a property getter that accesses the DB would call
-    back into ``report_and_wait``, causing a recursive lock deadlock.
-
-    For class-level attributes (methods, class variables), falls back to
-    ``getattr`` only if the attribute is NOT a data descriptor (property,
-    etc.).
+    Uses the instance ``__dict__`` and class MRO dictionaries directly so
+    neither data descriptors (properties, ORM descriptors), custom non-data
+    descriptors (``cached_property``), nor ``__getattribute__`` / ``__getattr__``
+    can run user code inside ``DporScheduler._report_and_wait``'s locked section.
     """
-    # 1. Try instance __dict__ first — bypasses all descriptors
+    # 1. Try instance __dict__ first — bypasses all descriptors and __getattribute__
     try:
         inst_dict = object.__getattribute__(obj, "__dict__")
         if attr in inst_dict:
@@ -469,35 +490,52 @@ def _safe_getattr(obj: Any, attr: str) -> Any:
     except (AttributeError, TypeError):
         pass
 
-    # 2. For class-level attributes, check if it's a data descriptor
-    #    (property, cached_property, etc.) and skip to avoid side effects.
-    for cls in type(obj).__mro__:
+    # 2. If *obj* is itself a class, walk its MRO before checking its metaclass.
+    if isinstance(obj, type):
+        for cls in obj.__mro__:
+            cls_dict = cls.__dict__
+            if attr in cls_dict:
+                candidate: Any = cls_dict[attr]
+                if hasattr(candidate, "__set__") or hasattr(candidate, "__delete__"):
+                    return None
+                if isinstance(candidate, _SAFE_NONDATA_DESCRIPTORS):
+                    try:
+                        return candidate.__get__(None, obj)
+                    except Exception:
+                        return None
+                if hasattr(candidate, "__get__"):
+                    return None
+                return candidate
+
+    # 3. Walk type(obj).__mro__ directly, binding only known side-effect-free
+    #    descriptors (slots, namedtuple getters, pure functions/methods).
+    obj_type: type[Any] = type(obj)
+    for cls in obj_type.__mro__:
         cls_dict = cls.__dict__
         if attr in cls_dict:
             candidate = cls_dict[attr]
-            # Data descriptors have __set__ or __delete__ in addition to __get__.
-            # These include property, cached_property, and ORM descriptors.
-            # Skip them to avoid triggering side-effectful getters, EXCEPT for
-            # side-effect-free C slot descriptors (``__slots__``) and
-            # ``collections.namedtuple`` field getters.
             if hasattr(candidate, "__set__") or hasattr(candidate, "__delete__"):
                 if isinstance(candidate, types.MemberDescriptorType) or (
                     _TUPLEGETTER_TYPE is not None and isinstance(candidate, _TUPLEGETTER_TYPE)
                 ):
                     try:
-                        return candidate.__get__(obj, type(obj))
+                        return candidate.__get__(obj, obj_type)
                     except AttributeError:
                         return None
                 return None
-            # Non-data descriptors (regular methods, staticmethod, classmethod)
-            # are safe to invoke via getattr.
-            return getattr(obj, attr)
+            if isinstance(candidate, _SAFE_NONDATA_DESCRIPTORS):
+                try:
+                    return candidate.__get__(obj, obj_type)
+                except Exception:
+                    return None
+            if hasattr(candidate, "__get__"):
+                return None
+            return candidate
 
-    # 3. Fallback for dynamic attributes (__getattr__ etc.)
-    try:
-        return getattr(obj, attr)
-    except Exception:
-        return None
+    # Do NOT fall back to getattr(obj, attr): custom __getattr__ / __getattribute__
+    # could execute arbitrary user code (locks, DB queries, scheduler re-entry)
+    # while DporScheduler._condition is held.
+    return None
 
 
 def _make_object_key(obj_id: int, name: Any) -> int:
@@ -613,7 +651,15 @@ class StableObjectIds:
         except AttributeError:
             obj_dict = None
         if isinstance(obj_dict, dict):
-            queue.extend(obj_dict[key] for key in sorted(obj_dict))
+            try:
+                keys: list[Any] = sorted(obj_dict)
+            except TypeError:
+
+                def _mixed_key_sort_key(k: Any) -> tuple[str, str]:
+                    return (type(k).__qualname__, repr(k))
+
+                keys = sorted(obj_dict, key=_mixed_key_sort_key)
+            queue.extend(obj_dict[key] for key in keys)
         obj_type = type(obj)
         slot_descriptors: dict[str, types.MemberDescriptorType] = {}
         for cls in obj_type.__mro__:
@@ -626,7 +672,7 @@ class StableObjectIds:
                     queue.append(slot_descriptors[name].__get__(obj, obj_type))
                 except AttributeError:
                     pass
-        if isinstance(obj, (list, tuple)):
+        if isinstance(obj, (list, tuple, deque)):
             queue.extend(obj)
         elif isinstance(obj, dict):
             queue.extend(obj.values())
@@ -636,6 +682,14 @@ class StableObjectIds:
         with self._lock:
             stable_id = self._map.get(id(obj))
             return stable_id is not None and stable_id in self._preregistered
+
+    def get_if_preregistered(self, obj: object) -> int | None:
+        """Return *obj*'s stable ID if it was pre-registered, else ``None``."""
+        with self._lock:
+            stable_id = self._map.get(id(obj))
+            if stable_id is not None and stable_id in self._preregistered:
+                return stable_id
+            return None
 
     def reset_for_execution(self) -> None:
         """Clear the mapping at the start of each execution."""
@@ -709,8 +763,10 @@ def anchor_label(obj: Any, name: Any, stable_ids: StableObjectIds | None = None)
     name_str = str(name) if name is not None else ""
     if not name_str.isidentifier() or name_str.startswith("__"):
         return None
-    if stable_ids is not None and stable_ids.is_preregistered(obj):
-        return f"{type_name}.{name_str}#{stable_ids.get(obj)}"
+    if stable_ids is not None:
+        prereg_id = stable_ids.get_if_preregistered(obj)
+        if prereg_id is not None:
+            return f"{type_name}.{name_str}#{prereg_id}"
     return f"{type_name}.{name_str}"
 
 
@@ -770,6 +826,39 @@ def _report_access(
         sink(thread_id, obj, name, kind_str, key)
     with lock:
         getattr(engine, method_name)(execution, thread_id, key, kind_str)
+
+
+def _report_attr_access(
+    engine: Any,
+    execution: Any,
+    thread_id: int,
+    obj: Any,
+    attr: Any,
+    lock: threading.Lock,
+    stable_ids: StableObjectIds,
+    kind: Literal["read", "write"],
+) -> None:
+    """Report a named attribute access plus a weak ``__attrs__`` summary.
+
+    The weak summary on ``(obj, "__attrs__")`` does not conflict between
+    disjoint named attributes (``weak_read`` / ``weak_write`` are mutually
+    independent), while guaranteeing a conflict whenever another thread runs
+    ``setattr``/``getattr``/``delattr``/``hasattr`` with a computed (unknown)
+    attribute name (which reports strong ``write``/``read`` on ``__attrs__``).
+    """
+    if obj is None:
+        return
+    sid = stable_ids.get(obj)
+    key = _make_object_key(sid, attr)
+    attrs_key = _make_object_key(sid, "__attrs__")
+    _register_object_key(key, obj, attr)
+    sink = _get_access_sink()
+    if sink is not None:
+        sink(thread_id, obj, attr, kind, key)
+    weak_kind = "weak_read" if kind == "read" else "weak_write"
+    with lock:
+        engine.report_access(execution, thread_id, key, kind)
+        engine.report_access(execution, thread_id, attrs_key, weak_kind)
 
 
 def _normalize_subscr_key(container: Any, key: Any) -> Any:
@@ -958,7 +1047,7 @@ def _call_might_report_access(shadow: ShadowStack, argc: int, opname: str = "CAL
         if item_type is _BUILTIN_METHOD_TYPE or item_type is _METHOD_WRAPPER_TYPE:
             self_obj = getattr(item, "__self__", None)
             if self_obj is not None:
-                if not isinstance(self_obj, _IMMUTABLE_TYPES):
+                if not isinstance(self_obj, _C_METHOD_SKIP_SELF_TYPES):
                     return True
                 method_name = getattr(item, "__name__", None)
                 if method_name in _IMMUTABLE_SELF_ARG_READERS:
@@ -1187,9 +1276,9 @@ def _process_opcode(
         obj = shadow.pop()
         attr = instr_argval
         if obj is None:
-            _report_access(engine, execution, thread_id, _UNKNOWN_OBJECT_SENTINEL, attr, elock, sids, "read")
+            _report_attr_access(engine, execution, thread_id, _UNKNOWN_OBJECT_SENTINEL, attr, elock, sids, "read")
         elif not isinstance(obj, _SUPPRESSED_IO_TYPES):
-            _report_access(engine, execution, thread_id, obj, attr, elock, sids, "read")
+            _report_attr_access(engine, execution, thread_id, obj, attr, elock, sids, "read")
         if getattr(scheduler, "_track_dunder_dict_accesses", False) and obj is not None:
             try:
                 _obj_dict = object.__getattribute__(obj, "__dict__")
@@ -1220,9 +1309,11 @@ def _process_opcode(
         obj = shadow.pop()  # TOS = object
         _val = shadow.pop()  # TOS1 = value
         if obj is None:
-            _report_access(engine, execution, thread_id, _UNKNOWN_OBJECT_SENTINEL, instr_argval, elock, sids, "write")
+            _report_attr_access(
+                engine, execution, thread_id, _UNKNOWN_OBJECT_SENTINEL, instr_argval, elock, sids, "write"
+            )
         elif not isinstance(obj, _SUPPRESSED_IO_TYPES):
-            _report_access(engine, execution, thread_id, obj, instr_argval, elock, sids, "write")
+            _report_attr_access(engine, execution, thread_id, obj, instr_argval, elock, sids, "write")
         if getattr(scheduler, "_track_dunder_dict_accesses", False) and obj is not None:
             try:
                 _obj_dict = object.__getattribute__(obj, "__dict__")
@@ -1235,7 +1326,7 @@ def _process_opcode(
     elif op == "LOAD_METHOD":
         obj = shadow.pop()
         attr = instr_argval
-        _report_access(
+        _report_attr_access(
             engine,
             execution,
             thread_id,
@@ -1262,7 +1353,7 @@ def _process_opcode(
         _cls = shadow.pop()
         _super_fn = shadow.pop()
         attr = instr_argval
-        _report_access(
+        _report_attr_access(
             engine,
             execution,
             thread_id,
@@ -1280,7 +1371,7 @@ def _process_opcode(
 
     elif op == "DELETE_ATTR":
         obj = shadow.pop()
-        _report_access(
+        _report_attr_access(
             engine,
             execution,
             thread_id,
@@ -1297,7 +1388,7 @@ def _process_opcode(
         attr = _SPECIAL_NAMES.get(instr_arg, f"__special_{instr_arg}__")
         obj = shadow.pop()
         if obj is not None and not isinstance(obj, _SUPPRESSED_IO_TYPES):
-            _report_access(engine, execution, thread_id, obj, attr, elock, sids, "read")
+            _report_attr_access(engine, execution, thread_id, obj, attr, elock, sids, "read")
         if obj is not None:
             try:
                 val = _safe_getattr(obj, attr)
@@ -1331,7 +1422,10 @@ def _process_opcode(
         _target = container if container is not None else _UNKNOWN_OBJECT_SENTINEL
         _report_access(engine, execution, thread_id, _target, _kname, elock, sids, "write")
         if container is not None and not isinstance(container, _IMMUTABLE_TYPES):
-            _cm_kind: _AccessKind = "write" if isinstance(key, slice) else "weak_write"
+            # When key is None (shadow stack lost a computed key like d[str("a")] = 1
+            # or lst[int(0)] = 1) or a slice, upgrade container-level "__cmethods__"
+            # to a strong write so it conflicts with other STORE_SUBSCR writes.
+            _cm_kind: _AccessKind = "write" if (key is None or isinstance(key, slice)) else "weak_write"
             _report_access(engine, execution, thread_id, container, "__cmethods__", elock, sids, _cm_kind)
         if recorder is not None and container is not None:
             recorder.record(thread_id, frame, opcode=op, access_type="write", attr_name=str(_kname), obj=container)
@@ -1528,6 +1622,12 @@ def _process_opcode(
 
     # === Build instructions ===
 
+    elif op == "BUILD_TUPLE":
+        argc = instr_arg or 0
+        tuple_items: list[Any] = [shadow.pop() for _ in range(argc)]
+        tuple_items.reverse()
+        shadow.push(tuple(tuple_items))
+
     elif op == "BUILD_SLICE":
         argc = instr_arg or 2
         items: list[Any] = [shadow.pop() for _ in range(argc)]
@@ -1601,34 +1701,93 @@ def _process_opcode(
         _constructor_source: Any = None
         _slen = len(shadow.stack)
 
+        # For CALL_FUNCTION_EX, positional args are unpacked from the iterable
+        # at shadow.stack[-arg_top_offset] (true across Python 3.11-3.15+).
+        _ex_args: tuple[Any, ...] | list[Any] | None = None
+        _ex_unknown = False
+        if op == "CALL_FUNCTION_EX":
+            _star = shadow.stack[-arg_top_offset] if 0 < arg_top_offset <= _slen else None
+            if isinstance(_star, (tuple, list)):
+                _ex_args = _star
+            else:
+                _ex_unknown = True
+
+        def _get_call_pos_arg(arg_idx: int) -> tuple[bool, Any]:
+            if _ex_args is not None:
+                if arg_idx < len(_ex_args):
+                    return True, _ex_args[arg_idx]
+                return False, None
+            if eff_argc >= arg_idx + 1:
+                depth = eff_argc - arg_idx + arg_top_offset
+                if arg_top_offset < depth <= _slen:
+                    return True, shadow.stack[-depth]
+            return False, None
+
         for item in _iter_call_callable_candidates(shadow, op, instr_arg):
             item_type = type(item)
 
             # --- Strategy 1: Passthrough builtins ---
             _pt = _PASSTHROUGH_BUILTINS.get(id(item))
             if _pt is not None:
-                _pt_kind, _pt_obj_idx, _pt_name_idx = _pt
-                _obj_depth = eff_argc - _pt_obj_idx + arg_top_offset
-                if eff_argc >= _pt_obj_idx + 1 and arg_top_offset < _obj_depth <= _slen:
-                    _pt_target = shadow.stack[-_obj_depth]
-                    _pt_attr: Any = "__cmethods__"
-                    if _pt_name_idx is not None and eff_argc >= _pt_name_idx + 1:
-                        _name_depth = eff_argc - _pt_name_idx + arg_top_offset
-                        if arg_top_offset < _name_depth <= _slen:
-                            _raw = shadow.stack[-_name_depth]
-                            if isinstance(_raw, str):
-                                _pt_attr = _raw
-                    if _pt_target is not None and not isinstance(_pt_target, _IMMUTABLE_TYPES):
-                        if _pt_kind == "read":
-                            _report_access(engine, execution, thread_id, _pt_target, _pt_attr, elock, sids, "read")
+                _pt_kind_str, _pt_obj_idx, _pt_name_idx = _pt
+                _pt_rw: Literal["read", "write"] = "read" if _pt_kind_str == "read" else "write"
+                _is_attr_pt = id(item) in _ATTR_PASSTHROUGH_IDS
+                if _ex_unknown:
+                    _report_access(
+                        engine,
+                        execution,
+                        thread_id,
+                        _UNKNOWN_OBJECT_SENTINEL,
+                        "__attrs__" if _is_attr_pt else "__cmethods__",
+                        elock,
+                        sids,
+                        _pt_rw,
+                    )
+                    break
+                _has_obj, _pt_target = _get_call_pos_arg(_pt_obj_idx)
+                if _has_obj:
+                    _raw: Any = None
+                    if _pt_name_idx is not None:
+                        _, _raw = _get_call_pos_arg(_pt_name_idx)
+                    if _pt_target is None:
+                        if _is_attr_pt and isinstance(_raw, str):
+                            _report_attr_access(
+                                engine, execution, thread_id, _UNKNOWN_OBJECT_SENTINEL, _raw, elock, sids, _pt_rw
+                            )
                         else:
-                            _report_access(engine, execution, thread_id, _pt_target, _pt_attr, elock, sids, "write")
+                            _fallback_key = (
+                                _raw if isinstance(_raw, str) else ("__attrs__" if _is_attr_pt else "__cmethods__")
+                            )
+                            _report_access(
+                                engine,
+                                execution,
+                                thread_id,
+                                _UNKNOWN_OBJECT_SENTINEL,
+                                _fallback_key,
+                                elock,
+                                sids,
+                                _pt_rw,
+                            )
+                    elif not isinstance(_pt_target, _IMMUTABLE_TYPES):
+                        if _is_attr_pt:
+                            if isinstance(_raw, str):
+                                _report_attr_access(engine, execution, thread_id, _pt_target, _raw, elock, sids, _pt_rw)
+                            else:
+                                # Computed attribute name: report strong read/write on
+                                # (target, "__attrs__") so it conflicts with every named
+                                # LOAD_ATTR / STORE_ATTR / DELETE_ATTR on target.
+                                _report_access(
+                                    engine, execution, thread_id, _pt_target, "__attrs__", elock, sids, _pt_rw
+                                )
+                        else:
+                            _pt_attr: Any = _raw if isinstance(_raw, str) else "__cmethods__"
+                            _report_access(engine, execution, thread_id, _pt_target, _pt_attr, elock, sids, _pt_rw)
                 break
 
             # --- Strategy 2: Bound C methods ---
             if item_type is _BUILTIN_METHOD_TYPE or item_type is _METHOD_WRAPPER_TYPE:
                 self_obj = getattr(item, "__self__", None)
-                if self_obj is not None and not isinstance(self_obj, _IMMUTABLE_TYPES):
+                if self_obj is not None and not isinstance(self_obj, _C_METHOD_SKIP_SELF_TYPES):
                     if isinstance(self_obj, _SUPPRESSED_IO_TYPES):
                         if not isinstance(self_obj, _DB_CURSOR_TYPES):
                             break
@@ -1642,10 +1801,21 @@ def _process_opcode(
                     break
                 if self_obj is not None:
                     method_name = getattr(item, "__name__", None)
-                    _first_arg_depth = eff_argc + arg_top_offset
-                    if method_name in _IMMUTABLE_SELF_ARG_READERS and eff_argc >= 1 and _first_arg_depth <= _slen:
-                        _arg_target = shadow.stack[-_first_arg_depth]
-                        if _arg_target is not None and not isinstance(_arg_target, _IMMUTABLE_TYPES):
+                    if method_name in _IMMUTABLE_SELF_ARG_READERS:
+                        if _ex_unknown:
+                            _report_access(
+                                engine,
+                                execution,
+                                thread_id,
+                                _UNKNOWN_OBJECT_SENTINEL,
+                                "__cmethods__",
+                                elock,
+                                sids,
+                                "read",
+                            )
+                            break
+                        _has_arg, _arg_target = _get_call_pos_arg(0)
+                        if _has_arg and _arg_target is not None and not isinstance(_arg_target, _IMMUTABLE_TYPES):
                             _report_access(
                                 engine, execution, thread_id, _arg_target, "__cmethods__", elock, sids, "read"
                             )
@@ -1653,12 +1823,15 @@ def _process_opcode(
 
             # --- Strategy 2b: Type constructors that iterate arguments ---
             if item_type is type and item in _CONTAINER_CONSTRUCTORS:
-                for _ci in range(eff_argc):
-                    _c_depth = eff_argc - _ci + arg_top_offset
-                    if _c_depth <= arg_top_offset or _c_depth > _slen:
-                        continue
-                    _c_arg = shadow.stack[-_c_depth]
-                    if _c_arg is not None and not isinstance(_c_arg, _IMMUTABLE_TYPES):
+                if _ex_unknown:
+                    _report_access(
+                        engine, execution, thread_id, _UNKNOWN_OBJECT_SENTINEL, "__cmethods__", elock, sids, "read"
+                    )
+                    break
+                _arg_count = len(_ex_args) if _ex_args is not None else eff_argc
+                for _ci in range(_arg_count):
+                    _has_c_arg, _c_arg = _get_call_pos_arg(_ci)
+                    if _has_c_arg and _c_arg is not None and not isinstance(_c_arg, _IMMUTABLE_TYPES):
                         _report_access(engine, execution, thread_id, _c_arg, "__cmethods__", elock, sids, "read")
                         if _constructor_source is None:
                             _constructor_source = _c_arg
@@ -1668,19 +1841,23 @@ def _process_opcode(
             if item_type is _WRAPPER_DESCRIPTOR_TYPE:
                 objclass = getattr(item, "__objclass__", None)
                 if objclass is not None and not issubclass(objclass, _IMMUTABLE_TYPES):
-                    _first_arg_depth = eff_argc + arg_top_offset
-                    if eff_argc >= 1 and _first_arg_depth <= _slen:
-                        _wd_target = shadow.stack[-_first_arg_depth]
-                        if _wd_target is not None and not isinstance(_wd_target, _IMMUTABLE_TYPES):
-                            method_name = getattr(item, "__name__", None)
-                            if method_name in _C_METHOD_READ_ONLY:
-                                _report_access(
-                                    engine, execution, thread_id, _wd_target, "__cmethods__", elock, sids, "read"
-                                )
-                            else:
-                                _report_access(
-                                    engine, execution, thread_id, _wd_target, "__cmethods__", elock, sids, "write"
-                                )
+                    method_name = getattr(item, "__name__", None)
+                    _wd_kind: _AccessKind = "read" if method_name in _C_METHOD_READ_ONLY else "write"
+                    if _ex_unknown:
+                        _report_access(
+                            engine,
+                            execution,
+                            thread_id,
+                            _UNKNOWN_OBJECT_SENTINEL,
+                            "__cmethods__",
+                            elock,
+                            sids,
+                            _wd_kind,
+                        )
+                        break
+                    _has_wd, _wd_target = _get_call_pos_arg(0)
+                    if _has_wd and _wd_target is not None and not isinstance(_wd_target, _IMMUTABLE_TYPES):
+                        _report_access(engine, execution, thread_id, _wd_target, "__cmethods__", elock, sids, _wd_kind)
                 break
 
         if precomputed_effect is not None:
@@ -2193,6 +2370,14 @@ def start_opcode_trace(
             def _handle_exc(code: Any, instruction_offset: int, exc: Any) -> Any:
                 if not _should_trace_file(code.co_filename):
                     return None
+                if _is_dynamic_code(code.co_filename):
+                    frame = sys._getframe(1)
+                    if not _is_cmdline_user_code(code.co_filename, frame.f_globals):
+                        if detect_io:
+                            return None
+                        caller = frame.f_back
+                        if caller is None or not _should_trace_file(caller.f_code.co_filename):
+                            return None
                 thread_id = get_thread_id()
                 if thread_id is not None:
                     frame = sys._getframe(1)

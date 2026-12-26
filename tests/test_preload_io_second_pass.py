@@ -129,26 +129,11 @@ class TestIoDetectionSecondPass:
         orig_count = _io_detection._io_patch_count
         with (
             patch.object(_io_detection, "_io_patch_count", 0),
-            patch.object(_io_detection, "_io_patched", False),
-            patch("socket.socket", side_effect=AttributeError("boom")),
+            patch("frontrun._io_detection.socket.socket", object),
         ):
-            # Trigger failure inside patch_io by making a patch target fail.
-            with patch.object(_io_detection, "_orig_open", None):
-                pass
-
-        # Direct test: simulate AttributeError while setting socket method.
-        class _BrokenSock:
-            pass
-
-        with (
-            patch.object(_io_detection, "_io_patch_count", 0),
-            patch.object(_io_detection, "_io_patched", False),
-            patch("frontrun._io_detection.socket.socket", _BrokenSock),
-        ):
-            with pytest.raises(AttributeError):
+            with pytest.raises(TypeError):
                 _io_detection.patch_io()
             assert _io_detection._io_patch_count == 0
-            assert _io_detection._io_patched is False
         assert _io_detection._io_patch_count == orig_count
 
     def test_dev_null_is_ignored_matching_rust_preload(self) -> None:
@@ -163,7 +148,7 @@ class TestIoDetectionSecondPass:
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                with patch.object(_io_detection, "_orig_sock_connect_ex", return_value=errno.EINPROGRESS):
+                with patch.object(_io_detection, "_real_socket_connect_ex", return_value=errno.EINPROGRESS):
                     rc = s.connect_ex(("127.0.0.1", 59999))
                 assert rc == errno.EINPROGRESS
                 assert ("socket:127.0.0.1:59999", "write") in events

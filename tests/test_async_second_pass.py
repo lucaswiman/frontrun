@@ -759,13 +759,23 @@ def test_cooperative_semaphore_preserves_fifo_handoff() -> None:
                     order.append(2)
                     sem.release()
                 else:
-                    # Task 2 properly parked behind waiter 1; finish both.
-                    async def _finish_newcomer() -> None:
-                        await coro2
-                        order.append(2)
-                        sem.release()
+                    # Task 2 properly parked behind waiter 1 instead of stealing
+                    # the permit synchronously. Close the manually stepped
+                    # coroutine and drive task 2 normally as a task to verify
+                    # full FIFO completion order.
+                    coro2.close()
 
-                    await asyncio.wait_for(asyncio.gather(w1, _finish_newcomer()), timeout=0.5)
+                    async def _finish_newcomer() -> None:
+                        tok = _set_context(sched, 2)
+                        try:
+                            await sem.acquire()
+                            order.append(2)
+                            sem.release()
+                        finally:
+                            _reset_context(tok)
+
+                    w2 = asyncio.create_task(_finish_newcomer())
+                    await asyncio.wait_for(asyncio.gather(w1, w2), timeout=0.5)
                     assert order == [1, 2], f"permit stolen by newcomer: order={order}"
                     return
             finally:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import builtins
 import contextvars
+import errno
 import io
 import ipaddress
 import os
@@ -78,7 +79,7 @@ class EndpointIOSuppression:
                 with self.lock:
                     self._tid_depths[tid] = self._tid_depths.get(tid, 0) + 1
                     self.tids.add(tid)
-                tid_added = True
+                    tid_added = True
             yield
         finally:
             if tid_added:
@@ -252,7 +253,7 @@ def pop_task_dpor_context(
     tokens: list[tuple[contextvars.ContextVar[Any], contextvars.Token[Any]]] | None,
 ) -> None:
     """Restore task-local DPOR contextvars captured by ``push_task_dpor_context``."""
-    if not tokens:
+    if tokens is None:
         clear_dpor_scheduler_task()
         clear_dpor_thread_id_task()
         clear_io_reporter_task()
@@ -373,12 +374,17 @@ def _address_resource_id(addr: Any) -> str | None:
     return format_socket_peer_resource_id(addr)
 
 
-def _file_resource_id(path: str) -> str:
-    """Derive a resource ID from a file path."""
+_IGNORED_DEVICE_PATHS = frozenset({"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"})
+
+
+def _file_resource_id(path: str) -> str | None:
+    """Derive a resource ID from a file path, ignoring stateless device files."""
     try:
         resolved = os.path.realpath(path)
     except (OSError, ValueError):
         resolved = path
+    if resolved in _IGNORED_DEVICE_PATHS:
+        return None
     return f"file:{resolved}"
 
 
@@ -435,8 +441,28 @@ def _make_traced_socket_method(
     return traced
 
 
-_traced_connect = _make_traced_socket_method(_real_socket_connect, "write", report_after=True)
-_traced_connect_ex = _make_traced_socket_method(_real_socket_connect_ex, "write", report_after=True)
+def _traced_connect(self: socket.socket, *args: Any, **kwargs: Any) -> Any:
+    """Traced ``socket.connect`` — also reports non-blocking ``EINPROGRESS`` connects."""
+    try:
+        result = _real_socket_connect(self, *args, **kwargs)
+    except BlockingIOError:
+        res_id = _socket_resource_id(self) or (format_socket_peer_resource_id(args[0]) if args else None)
+        _emit_socket_io(res_id, "write")
+        raise
+    res_id = _socket_resource_id(self) or (format_socket_peer_resource_id(args[0]) if args else None)
+    _emit_socket_io(res_id, "write")
+    return result
+
+
+def _traced_connect_ex(self: socket.socket, *args: Any, **kwargs: Any) -> Any:
+    """Traced ``socket.connect_ex`` — reports both immediate and ``EINPROGRESS`` connects."""
+    result = _real_socket_connect_ex(self, *args, **kwargs)
+    if result in (0, errno.EINPROGRESS, errno.EWOULDBLOCK):
+        res_id = _socket_resource_id(self) or (format_socket_peer_resource_id(args[0]) if args else None)
+        _emit_socket_io(res_id, "write")
+    return result
+
+
 _traced_send = _make_traced_socket_method(_real_socket_send, "write")
 _traced_sendall = _make_traced_socket_method(_real_socket_sendall, "write")
 _traced_recv = _make_traced_socket_method(_real_socket_recv, "read")
@@ -497,11 +523,12 @@ def _make_traced_open(real_fn: Callable[..., Any]) -> Callable[..., Any]:
             if file_arg is not None and isinstance(file_arg, (str, bytes, os.PathLike)):
                 path = os.fsdecode(file_arg)
                 resource_id = _file_resource_id(path)
-                mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")
-                if isinstance(mode, str) and any(c in mode for c in "wax+"):
-                    reporter(resource_id, "write")
-                else:
-                    reporter(resource_id, "read")
+                if resource_id is not None:
+                    mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")
+                    if isinstance(mode, str) and any(c in mode for c in "wax+"):
+                        reporter(resource_id, "write")
+                    else:
+                        reporter(resource_id, "read")
         return real_fn(*args, **kwargs)
 
     return traced_open
@@ -519,30 +546,58 @@ _io_patch_lock = _rt.lock()
 _io_patch_count = 0
 
 
+def _restore_io_patches() -> None:
+    socket.socket.connect = _real_socket_connect  # type: ignore[assignment]
+    socket.socket.connect_ex = _real_socket_connect_ex  # type: ignore[assignment]
+    socket.socket.send = _real_socket_send  # type: ignore[assignment]
+    socket.socket.sendall = _real_socket_sendall  # type: ignore[assignment]
+    socket.socket.sendto = _real_socket_sendto  # type: ignore[assignment]
+    socket.socket.recv = _real_socket_recv  # type: ignore[assignment]
+    socket.socket.recv_into = _real_socket_recv_into  # type: ignore[assignment]
+    socket.socket.recvfrom = _real_socket_recvfrom  # type: ignore[assignment]
+    socket.socket.recvfrom_into = _real_socket_recvfrom_into  # type: ignore[assignment]
+    if _real_socket_sendmsg is not None:
+        socket.socket.sendmsg = _real_socket_sendmsg  # type: ignore[assignment]
+    if _real_socket_recvmsg is not None:
+        socket.socket.recvmsg = _real_socket_recvmsg  # type: ignore[assignment]
+    if _real_socket_recvmsg_into is not None:
+        socket.socket.recvmsg_into = _real_socket_recvmsg_into  # type: ignore[assignment]
+    builtins.open = _real_open
+    io.open = _real_io_open
+
+
 def patch_io() -> None:
     """Replace socket and open with traced versions (reference-counted)."""
     global _io_patch_count  # noqa: PLW0603
     with _io_patch_lock:
-        _io_patch_count += 1
-        if _io_patch_count > 1:
+        if _io_patch_count > 0:
+            _io_patch_count += 1
             return
-        socket.socket.connect = _traced_connect  # type: ignore[assignment]
-        socket.socket.connect_ex = _traced_connect_ex  # type: ignore[assignment]
-        socket.socket.send = _traced_send  # type: ignore[assignment]
-        socket.socket.sendall = _traced_sendall  # type: ignore[assignment]
-        socket.socket.sendto = _traced_sendto  # type: ignore[assignment]
-        socket.socket.recv = _traced_recv  # type: ignore[assignment]
-        socket.socket.recv_into = _traced_recv_into  # type: ignore[assignment]
-        socket.socket.recvfrom = _traced_recvfrom  # type: ignore[assignment]
-        socket.socket.recvfrom_into = _traced_recvfrom_into  # type: ignore[assignment]
-        if _traced_sendmsg is not None:
-            socket.socket.sendmsg = _traced_sendmsg  # type: ignore[assignment]
-        if _traced_recvmsg is not None:
-            socket.socket.recvmsg = _traced_recvmsg  # type: ignore[assignment]
-        if _traced_recvmsg_into is not None:
-            socket.socket.recvmsg_into = _traced_recvmsg_into  # type: ignore[assignment]
-        builtins.open = _traced_open  # type: ignore[assignment]
-        io.open = _traced_io_open  # type: ignore[assignment]
+        try:
+            socket.socket.connect = _traced_connect  # type: ignore[assignment]
+            socket.socket.connect_ex = _traced_connect_ex  # type: ignore[assignment]
+            socket.socket.send = _traced_send  # type: ignore[assignment]
+            socket.socket.sendall = _traced_sendall  # type: ignore[assignment]
+            socket.socket.sendto = _traced_sendto  # type: ignore[assignment]
+            socket.socket.recv = _traced_recv  # type: ignore[assignment]
+            socket.socket.recv_into = _traced_recv_into  # type: ignore[assignment]
+            socket.socket.recvfrom = _traced_recvfrom  # type: ignore[assignment]
+            socket.socket.recvfrom_into = _traced_recvfrom_into  # type: ignore[assignment]
+            if _traced_sendmsg is not None:
+                socket.socket.sendmsg = _traced_sendmsg  # type: ignore[assignment]
+            if _traced_recvmsg is not None:
+                socket.socket.recvmsg = _traced_recvmsg  # type: ignore[assignment]
+            if _traced_recvmsg_into is not None:
+                socket.socket.recvmsg_into = _traced_recvmsg_into  # type: ignore[assignment]
+            builtins.open = _traced_open  # type: ignore[assignment]
+            io.open = _traced_io_open  # type: ignore[assignment]
+        except Exception:
+            try:
+                _restore_io_patches()
+            except Exception:
+                pass
+            raise
+        _io_patch_count = 1
 
 
 def unpatch_io() -> None:
@@ -554,10 +609,7 @@ def unpatch_io() -> None:
         _io_patch_count -= 1
         if _io_patch_count > 0:
             return
-        socket.socket.connect = _real_socket_connect  # type: ignore[assignment]
-        socket.socket.connect_ex = _real_socket_connect_ex  # type: ignore[assignment]
-        socket.socket.send = _real_socket_send  # type: ignore[assignment]
-        socket.socket.sendall = _real_socket_sendall  # type: ignore[assignment]
+        _restore_io_patches()
         socket.socket.sendto = _real_socket_sendto  # type: ignore[assignment]
         socket.socket.recv = _real_socket_recv  # type: ignore[assignment]
         socket.socket.recv_into = _real_socket_recv_into  # type: ignore[assignment]

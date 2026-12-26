@@ -22,6 +22,8 @@ The scheduler is reached through ``_scheduler_var`` and its methods via
 from __future__ import annotations
 
 import asyncio
+import asyncio.tasks
+import asyncio.timeouts
 import contextlib
 import math
 from collections.abc import Awaitable, Callable
@@ -55,9 +57,13 @@ _real_asyncio_timeout_at = asyncio.timeout_at
 # pristine internal helpers used by scheduler machinery, where delegating to an
 # outer wrapper could recurse back through frontrun.
 _saved_asyncio_sleep = _real_asyncio_sleep
+_saved_asyncio_tasks_sleep = asyncio.tasks.sleep
 _saved_asyncio_wait_for = _real_asyncio_wait_for
+_saved_asyncio_tasks_wait_for = asyncio.tasks.wait_for
 _saved_asyncio_timeout = _real_asyncio_timeout
+_saved_asyncio_timeouts_timeout = asyncio.timeouts.timeout
 _saved_asyncio_timeout_at = _real_asyncio_timeout_at
+_saved_asyncio_timeouts_timeout_at = asyncio.timeouts.timeout_at
 _async_sleep_patch_count = 0
 _async_timeout_patch_count = 0
 _async_patch_lock = _rt.lock()
@@ -176,13 +182,15 @@ async def _cooperative_async_sleep(delay: float, result: Any = None) -> Any:  # 
 
 def _patch_asyncio_sleep() -> None:
     """Replace ``asyncio.sleep`` with a reference-counted cooperative shim."""
-    global _async_sleep_patch_count, _saved_asyncio_sleep  # noqa: PLW0603
+    global _async_sleep_patch_count, _saved_asyncio_sleep, _saved_asyncio_tasks_sleep  # noqa: PLW0603
     with _async_patch_lock:
         _async_sleep_patch_count += 1
         if _async_sleep_patch_count > 1:
             return
         _saved_asyncio_sleep = asyncio.sleep
+        _saved_asyncio_tasks_sleep = asyncio.tasks.sleep
         asyncio.sleep = _cooperative_async_sleep  # type: ignore[assignment]
+        asyncio.tasks.sleep = _cooperative_async_sleep  # type: ignore[assignment]
 
 
 def _unpatch_asyncio_sleep() -> None:
@@ -195,6 +203,7 @@ def _unpatch_asyncio_sleep() -> None:
         if _async_sleep_patch_count > 0:
             return
         asyncio.sleep = _saved_asyncio_sleep  # type: ignore[assignment]
+        asyncio.tasks.sleep = _saved_asyncio_tasks_sleep  # type: ignore[assignment]
 
 
 def _virtual_timeout_impl(value: float | None, *, at: bool) -> Any:
@@ -334,11 +343,19 @@ class _VirtualAsyncTimeoutContext:
 
         token = _VirtualAsyncTimeoutToken(on_fire=_on_fire)
         self._token = token
+        # Register even immediate (<= now) deadlines so _in_virtual_timed_wait
+        # remains True until the immediate callback fires or the context exits.
+        self._scheduler.add_timeout_deadline(self._task_id, deadline, token)
         clock = self._scheduler.virtual_clock
         if clock is not None and deadline <= clock.now():
-            self._immediate_handle = asyncio.get_running_loop().call_soon(token.fire)
+
+            def _fire_immediate() -> None:
+                self._scheduler.remove_timeout_deadline(self._task_id, token)
+                if not token.expired:
+                    token.fire()
+
+            self._immediate_handle = asyncio.get_running_loop().call_soon(_fire_immediate)
             return
-        self._scheduler.add_timeout_deadline(self._task_id, deadline, token)
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         try:
@@ -410,12 +427,24 @@ async def _virtual_asyncio_wait_for(awaitable: Awaitable[Any], timeout: float | 
     # cancels a *different* task mid-suspension (false counterexample).
     parked = engine_execution is None and not wraps_logical_task
 
+    def _cancel_inner() -> None:
+        if inner.done():
+            return
+        if inner is asyncio.current_task():
+            _in_scheduler_pause.set(max(_in_scheduler_pause.get(), depth + 1))
+        else:
+            get_context = getattr(inner, "get_context", None)
+            if get_context is not None:
+                inner_ctx = get_context()
+                inner_depth = inner_ctx.run(_in_scheduler_pause.get)
+                inner_ctx.run(_in_scheduler_pause.set, max(inner_depth, depth + 1))
+        inner.cancel()
+
     def _on_timeout_fire() -> None:
         # Cancel the guarded inner awaitable immediately when the virtual
         # deadline fires so it cannot run another step or mutate shared state
         # while the waiter is waiting to be rescheduled.
-        if not inner.done():
-            inner.cancel()
+        _cancel_inner()
         if parked:
             scheduler.unpark_timed_wait(task_id)
 
@@ -446,41 +475,49 @@ async def _virtual_asyncio_wait_for(awaitable: Awaitable[Any], timeout: float | 
         if token.future in done:
             if engine_execution is None and scheduler._error is None:
                 await scheduler.wait_until_scheduled_after_block(task_id, "virtual wait_for timeout")
-            if not inner.done():
-                inner.cancel()
+            _cancel_inner()
             try:
                 return await inner
             except asyncio.CancelledError as exc:
                 raise TimeoutError from exc
         return await inner
     finally:
-        _in_scheduler_pause.set(depth)
-        scheduler.remove_timeout_deadline(task_id, token)
-        if parked:
-            scheduler.unpark_timed_wait(task_id)
-        if engine_execution is not None and event_blocked is not None:
-            event_blocked.discard(task_id)
-        if engine_execution is not None and not unblocked:
-            engine_execution.unblock_thread(task_id)
-        if not inner.done():
-            inner.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await inner
+        try:
+            scheduler.remove_timeout_deadline(task_id, token)
+            if parked:
+                scheduler.unpark_timed_wait(task_id)
+            if engine_execution is not None and event_blocked is not None:
+                event_blocked.discard(task_id)
+            if engine_execution is not None and not unblocked:
+                engine_execution.unblock_thread(task_id)
+            if not inner.done():
+                _cancel_inner()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await inner
+        finally:
+            _in_scheduler_pause.set(depth)
 
 
 def _patch_asyncio_timeouts() -> None:
     global _async_timeout_patch_count  # noqa: PLW0603
     global _saved_asyncio_timeout, _saved_asyncio_timeout_at, _saved_asyncio_wait_for  # noqa: PLW0603
+    global _saved_asyncio_tasks_wait_for, _saved_asyncio_timeouts_timeout, _saved_asyncio_timeouts_timeout_at  # noqa: PLW0603
     with _async_patch_lock:
         _async_timeout_patch_count += 1
         if _async_timeout_patch_count > 1:
             return
         _saved_asyncio_wait_for = asyncio.wait_for
+        _saved_asyncio_tasks_wait_for = asyncio.tasks.wait_for
         _saved_asyncio_timeout = asyncio.timeout
+        _saved_asyncio_timeouts_timeout = asyncio.timeouts.timeout
         _saved_asyncio_timeout_at = asyncio.timeout_at
+        _saved_asyncio_timeouts_timeout_at = asyncio.timeouts.timeout_at
         asyncio.wait_for = _virtual_asyncio_wait_for  # type: ignore[assignment]
+        asyncio.tasks.wait_for = _virtual_asyncio_wait_for  # type: ignore[assignment]
         asyncio.timeout = _virtual_timeout_context  # type: ignore[assignment]
+        asyncio.timeouts.timeout = _virtual_timeout_context  # type: ignore[assignment]
         asyncio.timeout_at = _virtual_timeout_at_context  # type: ignore[assignment]
+        asyncio.timeouts.timeout_at = _virtual_timeout_at_context  # type: ignore[assignment]
 
 
 def _unpatch_asyncio_timeouts() -> None:
@@ -492,5 +529,8 @@ def _unpatch_asyncio_timeouts() -> None:
         if _async_timeout_patch_count > 0:
             return
         asyncio.wait_for = _saved_asyncio_wait_for  # type: ignore[assignment]
+        asyncio.tasks.wait_for = _saved_asyncio_tasks_wait_for  # type: ignore[assignment]
         asyncio.timeout = _saved_asyncio_timeout  # type: ignore[assignment]
+        asyncio.timeouts.timeout = _saved_asyncio_timeouts_timeout  # type: ignore[assignment]
         asyncio.timeout_at = _saved_asyncio_timeout_at  # type: ignore[assignment]
+        asyncio.timeouts.timeout_at = _saved_asyncio_timeouts_timeout_at  # type: ignore[assignment]

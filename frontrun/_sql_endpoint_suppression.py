@@ -56,9 +56,10 @@ _suppressed_sql_writes: set[str] = set()
 # Reference-counted connect-time native-TID suppression (nesting-safe).
 _permanently_suppressed_tid_depths: dict[int, int] = {}
 
-# Cache `(conn -> (fd, resource_id | None))` so repeated cursor.execute() calls
-# on the same open DB connection skip os.dup + socket + getpeername + os.close.
-_conn_endpoint_cache: weakref.WeakKeyDictionary[Any, tuple[int, str | None]] = weakref.WeakKeyDictionary()
+# Cache `(conn -> (fd, resource_id))` for resolved socket endpoints only (never
+# caches None so transient getpeername failures retry).
+_conn_endpoint_cache: weakref.WeakKeyDictionary[Any, tuple[int, str]] = weakref.WeakKeyDictionary()
+_MAX_SUPPRESSED_SQL_WRITES = 4096
 
 
 def _summarize_sql_for_trace(operation: Any, parameters: Any, paramstyle: str) -> str | None:
@@ -134,11 +135,8 @@ def _socket_resource_id_from_peer(peer: object) -> str | None:
     return format_socket_peer_resource_id(peer)
 
 
-def _socket_resource_id_from_fd(fd: int) -> str | None:
-    """Derive the LD_PRELOAD-style resource_id from a socket file descriptor.
-
-    Returns ``None`` if the fd is not a connected socket or cannot be duped.
-    """
+def _peer_from_fd(fd: int) -> object | None:
+    """Return ``getpeername()`` for a duped socket fd, or ``None``."""
     import socket as _socket
 
     try:
@@ -151,7 +149,7 @@ def _socket_resource_id_from_fd(fd: int) -> str | None:
         except OSError:
             return None
         try:
-            peer = sock.getpeername()
+            return sock.getpeername()
         except (OSError, ValueError):
             return None
         finally:
@@ -161,11 +159,23 @@ def _socket_resource_id_from_fd(fd: int) -> str | None:
             os.close(dup_fd)
         except OSError:
             pass
-    return _socket_resource_id_from_peer(peer)
 
 
-def _resource_id_from_connection(conn: Any) -> str | None:
-    """Extract the LD_PRELOAD-compatible socket resource_id from a DB connection."""
+def _socket_resource_id_from_fd(fd: int) -> str | None:
+    """Derive the LD_PRELOAD-style resource_id from a socket file descriptor.
+
+    Returns ``None`` if the fd is not a connected socket or cannot be duped.
+    """
+    peer = _peer_from_fd(fd)
+    return _socket_resource_id_from_peer(peer) if peer is not None else None
+
+
+def _resolve_conn_endpoint(conn: Any) -> str | None:
+    """Extract the LD_PRELOAD-compatible socket resource_id from a DB connection.
+
+    Caches only successfully resolved ``(fd, resource_id)`` pairs so transient
+    ``getpeername()`` failures are retried rather than permanently pinned.
+    """
     fileno_fn = getattr(conn, "fileno", None)
     if fileno_fn is None:
         return None
@@ -185,12 +195,18 @@ def _resource_id_from_connection(conn: Any) -> str | None:
             return cached[1]
 
     resource_id = _socket_resource_id_from_fd(fd)
-    with _suppress_lock:
-        try:
-            _conn_endpoint_cache[conn] = (fd, resource_id)
-        except TypeError:
-            pass
+    if resource_id is not None:
+        with _suppress_lock:
+            try:
+                _conn_endpoint_cache[conn] = (fd, resource_id)
+            except TypeError:
+                pass
     return resource_id
+
+
+def _resource_id_from_connection(conn: Any) -> str | None:
+    """Alias for :func:`_resolve_conn_endpoint`."""
+    return _resolve_conn_endpoint(conn)
 
 
 def suppress_sql_endpoint(conn: Any) -> None:
@@ -211,6 +227,8 @@ def suppress_sql_write(operation: Any, parameters: Any = None, paramstyle: str =
     except Exception:
         pass
     with _suppress_lock:
+        if len(_suppressed_sql_writes) >= _MAX_SUPPRESSED_SQL_WRITES:
+            _suppressed_sql_writes.clear()
         _suppressed_sql_writes.update(candidates)
 
 
@@ -247,10 +265,13 @@ def is_sql_write_suppressed(resource_id: str) -> bool:
 
 
 def clear_permanent_suppressions() -> None:
-    """Clear all permanent suppressions (between DPOR executions)."""
+    """Clear all permanent SQL and Redis suppressions (between DPOR executions)."""
     with _suppress_lock:
         _permanently_suppressed_tid_depths.clear()
         _suppressed_sql_endpoints.clear()
         _suppressed_sql_writes.clear()
         _ACTIVE_SQL_IO_CONTEXTS.clear()
         _conn_endpoint_cache.clear()
+    from frontrun._redis_client import clear_permanent_redis_suppressions
+
+    clear_permanent_redis_suppressions()

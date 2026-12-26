@@ -298,14 +298,18 @@ class IOEventDispatcher:
                     if self._record_events:
                         self._events.extend(events)
                     listeners = list(self._listeners)
-                for event in events:
-                    for listener in listeners:
-                        try:
-                            listener(event)
-                        except Exception:
-                            # Never let a listener error kill the daemon reader thread
-                            # and leave the blocking pipe undrained.
-                            pass
+            else:
+                listeners = []
+        # Dispatch listeners OUTSIDE `_pipe_lock` so slow SQL parsing or
+        # callbacks cannot stall other threads polling/draining the pipe.
+        for event in events:
+            for listener in listeners:
+                try:
+                    listener(event)
+                except Exception:
+                    # Never let a listener error kill the daemon reader thread
+                    # and leave the blocking pipe undrained.
+                    pass
         return events, got_data, eof
 
     def _reader_loop(self) -> None:

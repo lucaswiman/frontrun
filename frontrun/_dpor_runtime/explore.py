@@ -207,148 +207,150 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
     # IOEventDispatcher reads the pipe in a background thread and the
     # _PreloadBridge routes events to the correct DPOR thread for
     # conflict analysis.
-    preload_dispatcher = None
-    preload_bridge: _PreloadBridge | None = None
-    if detect_io:
-        from frontrun._preload_io import IOEventDispatcher
-
-        preload_dispatcher = IOEventDispatcher(record_events=False)
-        preload_bridge = _PreloadBridge(dispatcher=preload_dispatcher)
-        preload_dispatcher.add_listener(preload_bridge.listener)
-        preload_dispatcher.start()
-
-    clear_sql_metadata()
-
-    # Warm SQL parsers (sqlglot) BEFORE the first cooperative-lock patch.
-    # sqlglot creates a module-level _import_lock = threading.RLock() on
-    # first import.  If that import happens after cooperative lock patching replaces
-    # threading.RLock with CooperativeRLock, the lock becomes cooperative.
-    # If a worker thread is then killed while holding it (e.g. timeout),
-    # the underlying real lock stays locked forever, causing deadlocks in
-    # later phases (_reproduce_dpor_counterexample).  Warming here ensures
-    # the lock is a real RLock.
-    if detect_io:
-        from frontrun._sql_cursor import _warm_sql_parsers
-
-        _warm_sql_parsers()
-
-    # Inject SET lock_timeout on new PG connections (defect #6 workaround).
     from frontrun._sql_cursor import get_lock_timeout, set_lock_timeout
 
     prev_lock_timeout = get_lock_timeout()
-    if lock_timeout is not None:
-        set_lock_timeout(lock_timeout)
+    preload_dispatcher = None
+    preload_bridge: _PreloadBridge | None = None
+    try:
+        if detect_io:
+            from frontrun._preload_io import IOEventDispatcher
 
-    # Set up report collection if --frontrun-report is active
-    from frontrun._report import (
-        _MAX_RECORDED_EXECUTIONS,
-        ExecutionRecord,
-        ExplorationReport,
-        _global_report_path,
-        generate_html_report,
-    )
+            preload_dispatcher = IOEventDispatcher(record_events=False)
+            preload_bridge = _PreloadBridge(dispatcher=preload_dispatcher)
+            preload_dispatcher.add_listener(preload_bridge.listener)
+            preload_dispatcher.start()
 
-    def _build_race_info(raw_races: list[tuple[int, int, int, int | None]]) -> list[dict[str, Any]] | None:
-        if not raw_races:
-            return None
-        rmap = get_object_key_reverse_map() or {}
-        non_dict_keys: set[tuple[int, int, int]] = set()
-        for r in raw_races:
-            obj_name = rmap.get(r[3], f"object {r[3]}") if r[3] is not None else None
-            if not (obj_name and obj_name.startswith("dict.")):
-                non_dict_keys.add((r[0], r[1], r[2]))
-        result = []
-        for r in raw_races:
-            obj_name = rmap.get(r[3], f"object {r[3]}") if r[3] is not None else None
-            key = (r[0], r[1], r[2])
-            if obj_name and obj_name.startswith("dict.") and key in non_dict_keys:
-                continue
-            result.append(
-                {
-                    "prev_step": r[0],
-                    "current_step": r[1],
-                    "thread_id": r[2],
-                    "object": obj_name,
-                }
-            )
-        return result or None
+        clear_sql_metadata()
 
-    report_path = _global_report_path
-    report: ExplorationReport | None = None
-    if report_path is not None:
-        report = ExplorationReport(
-            num_threads=num_threads,
-            thread_names=[f"Thread {i}" for i in range(num_threads)],
+        # Warm SQL parsers (sqlglot) BEFORE the first cooperative-lock patch.
+        # sqlglot creates a module-level _import_lock = threading.RLock() on
+        # first import.  If that import happens after cooperative lock patching replaces
+        # threading.RLock with CooperativeRLock, the lock becomes cooperative.
+        # If a worker thread is then killed while holding it (e.g. timeout),
+        # the underlying real lock stays locked forever, causing deadlocks in
+        # later phases (_reproduce_dpor_counterexample).  Warming here ensures
+        # the lock is a real RLock.
+        if detect_io:
+            from frontrun._sql_cursor import _warm_sql_parsers
+
+            _warm_sql_parsers()
+
+        # Inject SET lock_timeout on new PG connections (defect #6 workaround).
+        if lock_timeout is not None:
+            set_lock_timeout(lock_timeout)
+
+        # Set up report collection if --frontrun-report is active
+        from frontrun._report import (
+            _MAX_RECORDED_EXECUTIONS,
+            ExecutionRecord,
+            ExplorationReport,
+            _global_report_path,
+            generate_html_report,
         )
-        set_object_key_reverse_map({})
 
-    def _record_execution(*, emit: bool = False) -> None:
-        """Record an execution, optionally emitting the report before an early return."""
-        if report is None or report_path is None:
-            return
-        if not _collecting_report:
+        def _build_race_info(raw_races: list[tuple[int, int, int, int | None]]) -> list[dict[str, Any]] | None:
+            if not raw_races:
+                return None
+            rmap = get_object_key_reverse_map() or {}
+            non_dict_keys: set[tuple[int, int, int]] = set()
+            for r in raw_races:
+                obj_name = rmap.get(r[3], f"object {r[3]}") if r[3] is not None else None
+                if not (obj_name and obj_name.startswith("dict.")):
+                    non_dict_keys.add((r[0], r[1], r[2]))
+            result = []
+            for r in raw_races:
+                obj_name = rmap.get(r[3], f"object {r[3]}") if r[3] is not None else None
+                key = (r[0], r[1], r[2])
+                if obj_name and obj_name.startswith("dict.") and key in non_dict_keys:
+                    continue
+                result.append(
+                    {
+                        "prev_step": r[0],
+                        "current_step": r[1],
+                        "thread_id": r[2],
+                        "object": obj_name,
+                    }
+                )
+            return result or None
+
+        report_path = _global_report_path
+        report: ExplorationReport | None = None
+        if report_path is not None:
+            report = ExplorationReport(
+                num_threads=num_threads,
+                thread_names=[f"Thread {i}" for i in range(num_threads)],
+            )
+            set_object_key_reverse_map({})
+
+        def _record_execution(*, emit: bool = False) -> None:
+            """Record an execution, optionally emitting the report before an early return."""
+            if report is None or report_path is None:
+                return
+            if not _collecting_report:
+                if emit:
+                    generate_html_report(report, report_path)
+                return
+            with engine_lock:
+                sched = list(execution.schedule_trace)
+                races = engine.pending_races()
+            was_deadlock = isinstance(scheduler._error, DeadlockError)
+            this_exec_failed = bool(result.failures and result.failures[-1][0] == result.num_explored)
+            report.executions.append(
+                ExecutionRecord(
+                    index=len(report.executions),
+                    schedule_trace=sched,
+                    switch_points=switch_points,
+                    invariant_held=not was_deadlock and not this_exec_failed,
+                    was_deadlock=was_deadlock,
+                    race_info=_build_race_info(races),
+                    step_events=scheduler._step_event_collector or {},
+                    lock_events=scheduler._lock_event_collector or [],
+                    deadlock_at=scheduler._deadlock_at,
+                    deadlock_cycle_description=getattr(scheduler._error, "cycle_description", None)
+                    if was_deadlock
+                    else None,
+                )
+            )
             if emit:
                 generate_html_report(report, report_path)
-            return
-        with engine_lock:
-            sched = list(execution.schedule_trace)
-            races = engine.pending_races()
-        was_deadlock = isinstance(scheduler._error, DeadlockError)
-        this_exec_failed = bool(result.failures and result.failures[-1][0] == result.num_explored)
-        report.executions.append(
-            ExecutionRecord(
-                index=len(report.executions),
-                schedule_trace=sched,
-                switch_points=switch_points,
-                invariant_held=not was_deadlock and not this_exec_failed,
-                was_deadlock=was_deadlock,
-                race_info=_build_race_info(races),
-                step_events=scheduler._step_event_collector or {},
-                lock_events=scheduler._lock_event_collector or [],
-                deadlock_at=scheduler._deadlock_at,
-                deadlock_cycle_description=getattr(scheduler._error, "cycle_description", None)
-                if was_deadlock
-                else None,
-            )
-        )
-        if emit:
-            generate_html_report(report, report_path)
 
-    def _record_reproduction(
-        schedule_list: list[int],
-        invariant_fn: Callable[[T], bool] | None,
-        access_schedule: list[tuple[int, str, str]] | None = None,
-    ) -> None:
-        result.reproduction_attempts, result.reproduction_successes = _reproduce_dpor_counterexample(
-            schedule_list=schedule_list,
-            setup=setup,
-            threads=threads,
-            timeout_per_run=timeout_per_run,
-            deadlock_timeout=deadlock_timeout,
-            reproduce_on_failure=reproduce_on_failure,
-            lock_timeout=lock_timeout,
-            invariant=invariant_fn,
-            detect_io=detect_io,
-            io_schedule=list(scheduler._io_trace) if detect_io and scheduler._io_trace else None,
-            patch_sleep=patch_sleep,
-            access_schedule=access_schedule,
-            clock=clock,
-        )
-        # Replay disables pipe writes; restore them for subsequent executions.
-        from frontrun._preload_io import _set_preload_pipe_fd
+        def _record_reproduction(
+            schedule_list: list[int],
+            invariant_fn: Callable[[T], bool] | None,
+            access_schedule: list[tuple[int, str, str]] | None = None,
+        ) -> None:
+            try:
+                result.reproduction_attempts, result.reproduction_successes = _reproduce_dpor_counterexample(
+                    schedule_list=schedule_list,
+                    setup=setup,
+                    threads=threads,
+                    timeout_per_run=timeout_per_run,
+                    deadlock_timeout=deadlock_timeout,
+                    reproduce_on_failure=reproduce_on_failure,
+                    lock_timeout=lock_timeout,
+                    invariant=invariant_fn,
+                    detect_io=detect_io,
+                    io_schedule=list(scheduler._io_trace) if detect_io and scheduler._io_trace else None,
+                    patch_sleep=patch_sleep,
+                    access_schedule=access_schedule,
+                    clock=clock,
+                )
+            finally:
+                # Replay disables pipe writes; restore them for subsequent executions.
+                from frontrun._preload_io import _set_preload_pipe_fd
 
-        if preload_dispatcher is not None and preload_dispatcher._write_fd is not None:
-            _set_preload_pipe_fd(preload_dispatcher._write_fd)
+                if preload_dispatcher is not None and preload_dispatcher._write_fd is not None:
+                    _set_preload_pipe_fd(preload_dispatcher._write_fd)
 
-    # Baseline threads are snapshotted ONCE for the whole exploration, not per
-    # execution: a helper thread spawned by a worker during execution N (e.g. a
-    # lazily-warmed pool) survives into execution N+1 and must still count as a
-    # live *external* thread there — a per-execution snapshot would classify it
-    # as inert baseline and break external-liveness reasoning (false exact
-    # deadlocks / stalls under a virtual clock).
-    baseline_threads = [t for t in threading.enumerate() if t.is_alive()]
-    with trace_filter_scope(trace_packages):
-        try:
+        # Baseline threads are snapshotted ONCE for the whole exploration, not per
+        # execution: a helper thread spawned by a worker during execution N (e.g. a
+        # lazily-warmed pool) survives into execution N+1 and must still count as a
+        # live *external* thread there — a per-execution snapshot would classify it
+        # as inert baseline and break external-liveness reasoning (false exact
+        # deadlocks / stalls under a virtual clock).
+        baseline_threads = [t for t in threading.enumerate() if t.is_alive()]
+        with trace_filter_scope(trace_packages):
             for step in dpor_exploration_iter(
                 engine=engine,
                 engine_lock=engine_lock,
@@ -598,12 +600,12 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                     # Collect report data before next_execution() consumes pending races
                     _record_execution()
 
-        finally:
-            clear_instr_cache()
-            set_lock_timeout(prev_lock_timeout)
-            if preload_dispatcher is not None:
-                preload_dispatcher.stop()
-            set_object_key_reverse_map(None)
+    finally:
+        clear_instr_cache()
+        set_lock_timeout(prev_lock_timeout)
+        if preload_dispatcher is not None:
+            preload_dispatcher.stop()
+        set_object_key_reverse_map(None)
 
     # Generate HTML report if requested
     if report is not None and report_path is not None:

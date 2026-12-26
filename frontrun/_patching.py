@@ -47,6 +47,6 @@ def patch_method(
 
 
 def restore_patches(patches: list[PatchRecord]) -> None:
-    """Restore a sequence of ``(target, attr_name, original)`` patches."""
-    for target, attr_name, original in patches:
+    """Restore a sequence of ``(target, attr_name, original)`` patches in LIFO order."""
+    for target, attr_name, original in reversed(patches):
         setattr(target, attr_name, original)

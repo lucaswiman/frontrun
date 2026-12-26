@@ -174,14 +174,18 @@ class VirtualClockPort:
 
     def note_spin_release(self, resource_id: int) -> None:
         """Wake every spin waiter registered against *resource_id*."""
+        woke = False
         with self._condition:
             with self._engine_lock:
                 for actor_id, res in list(self.spin_waiters.items()):
                     if res == resource_id:
                         del self.spin_waiters[actor_id]
                         self._unblock(actor_id)
-                self._sync()
-            self._condition.notify_all()
+                        woke = True
+                if woke:
+                    self._sync()
+            if woke:
+                self._condition.notify_all()
 
     # -- Core helpers (caller already holds the scheduler's serialising lock) --
 

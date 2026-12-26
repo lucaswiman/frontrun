@@ -109,7 +109,7 @@ class _ReplayAsyncScheduler(_AsyncSchedulerBase):
     def _blocked_tasks(self) -> set[int]:
         """Tasks unavailable on cooperative primitives or perpetual sleeps during replay."""
         perpetual = {tid for tid, deadline in self._sleepers.items() if deadline == math.inf}
-        return self._event_blocked | self._lock_blocked.keys() | perpetual
+        return self._event_blocked | self._naturally_timeout_blocked | self._lock_blocked.keys() | perpetual
 
     def _extend_schedule(self) -> bool:
         return extend_replay_schedule(
@@ -249,10 +249,11 @@ class _ReplayAsyncScheduler(_AsyncSchedulerBase):
                         try:
                             await frontrun_wait_for(self._condition.wait(), timeout=self.deadlock_timeout)
                         except TimeoutError:
-                            self._error = SchedulerTimeoutError(
-                                f"Replay deadlock: task {task_id} sleeping until t={deadline} was never woken"
-                            )
-                            self._on_error_set()
+                            if self._error is None:
+                                self._error = SchedulerTimeoutError(
+                                    f"Replay deadlock: task {task_id} sleeping until t={deadline} was never woken"
+                                )
+                                self._on_error_set()
                             self._condition.notify_all()
                             return
                     while not (self._finished or self._error) and self._current_task != task_id:
@@ -263,10 +264,11 @@ class _ReplayAsyncScheduler(_AsyncSchedulerBase):
                         try:
                             await frontrun_wait_for(self._condition.wait(), timeout=self.deadlock_timeout)
                         except TimeoutError:
-                            self._error = SchedulerTimeoutError(
-                                f"Replay deadlock: task {task_id} woke from sleep but was never scheduled"
-                            )
-                            self._on_error_set()
+                            if self._error is None:
+                                self._error = SchedulerTimeoutError(
+                                    f"Replay deadlock: task {task_id} woke from sleep but was never scheduled"
+                                )
+                                self._on_error_set()
                             self._condition.notify_all()
                             return
                     if not (self._finished or self._error):
@@ -390,6 +392,8 @@ class _ReplayAsyncScheduler(_AsyncSchedulerBase):
         """Mark a task as finished and update _current_task if needed."""
         async with self._condition:
             self._tasks_done.add(task_id)
+            if isinstance(task_id, int):
+                self._naturally_timeout_blocked.discard(task_id)
             if self._current_task == task_id:
                 # Advance to the next scheduled task so other tasks can proceed.
                 self._advance()
