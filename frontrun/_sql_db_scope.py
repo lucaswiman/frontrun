@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 import weakref
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -237,7 +238,16 @@ def _normalize_db_identity(kind: str, *args: Any, **kwargs: Any) -> str | None:
         asyncpg_params = getattr(conn, "_params", None)
         if asyncpg_params is not None and hasattr(asyncpg_params, "database"):
             addr = getattr(conn, "_addr", None)
-            apg_port = addr[1] if isinstance(addr, tuple) and len(addr) >= 2 else None
+            apg_port: Any = None
+            if isinstance(addr, tuple) and len(addr) >= 2:
+                apg_port = addr[1]
+            elif isinstance(addr, str):
+                marker = ".s.PGSQL."
+                idx = addr.rfind(marker)
+                if idx >= 0:
+                    suffix = addr[idx + len(marker) :]
+                    if suffix.isdigit():
+                        apg_port = suffix
             relevant = {"port": apg_port, "dbname": getattr(asyncpg_params, "database", None)}
             if (identity := _normalize_db_identity("mapping", "postgresql", relevant)) is not None:
                 return identity
@@ -248,9 +258,11 @@ def _normalize_db_identity(kind: str, *args: Any, **kwargs: Any) -> str | None:
             detected_driver = _detect_driver(conn)
         except ValueError:
             detected_driver = "dbapi"
+        if detected_driver == "dbapi" and getattr(info, "dbname", None):
+            detected_driver = "postgresql"
         relevant = {
             "host": getattr(conn, "host", None),
-            "port": getattr(conn, "port", None),
+            "port": getattr(conn, "port", None) or getattr(info, "port", None),
             "database": getattr(conn, "database", None),
             "db": getattr(conn, "db", None),
             "dbname": getattr(info, "dbname", None),
@@ -263,6 +275,22 @@ def _normalize_db_identity(kind: str, *args: Any, **kwargs: Any) -> str | None:
             # uncanonicalizable, return None (conservative merge) rather than
             # a raw DSN string that could under-merge equivalent connections.
             return _parse_dsn_identity(dsn, default_driver=detected_driver if detected_driver != "dbapi" else None)
+        if isinstance(conn, sqlite3.Connection):
+            # Recover the main database file path for unpatched sqlite3.Connection
+            # objects via C-level cursor (bypassing row_factory and any tracing).
+            try:
+                cur = sqlite3.Connection.cursor(conn)
+                try:
+                    cur.row_factory = None
+                    cur.execute("PRAGMA database_list")
+                    sqlite_path = next((p for _, name, p in cur if name == "main"), None)
+                finally:
+                    cur.close()
+            except sqlite3.Error:
+                sqlite_path = None
+            if sqlite_path:
+                return _normalize_db_identity("sqlite", sqlite_path)
+            return None
         path = getattr(conn, "filename", None)
         if isinstance(path, str) and path:
             return f"sqlite-path:{os.path.realpath(os.path.abspath(path))}"

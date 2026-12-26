@@ -131,6 +131,7 @@ class ExplorationReport:
                     seen.add(se.filename)
         for filename in sorted(seen):
             try:
+                linecache.checkcache(filename)
                 lines = linecache.getlines(filename)
                 self.source_files[filename] = [line.rstrip("\n") for line in lines]
             except Exception:
@@ -174,7 +175,7 @@ class ExplorationReport:
             "executions": exec_dicts,
             "source_files": self.source_files,
         }
-        return json.dumps(data, separators=(",", ":"))
+        return json.dumps(data, separators=(",", ":"), allow_nan=False)
 
 
 # ---------------------------------------------------------------------------

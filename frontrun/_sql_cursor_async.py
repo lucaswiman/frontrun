@@ -30,8 +30,6 @@ from frontrun._io_detection import external_operation_scope, tx_store
 from frontrun._io_detection import get_dpor_context as _get_dpor_context
 from frontrun._patching import patch_method, restore_patches, wrap_method_metadata
 from frontrun._sql_cursor import (
-    _RE_INSERT_TABLE,
-    _RE_UPDATE_TABLE,
     _capture_insert_id,
     _connection_for_db_object,
     _detect_autobegin,
@@ -44,9 +42,9 @@ from frontrun._sql_cursor import (
     get_lock_timeout,
     suppress_sql_write,
 )
-
-_RE_RETURNING = re.compile(r"\bRETURNING\b", re.I)
 from frontrun._sql_db_scope import _get_connection_db_scope, _normalize_db_identity, _register_connection_db_scope
+from frontrun._sql_params import _split_literal_segments
+from frontrun._sql_parsing import _extract_single_insert_table, _extract_single_update_table
 from frontrun._sql_sqlite_write_lock import (
     is_sqlite_write_lock,
     queue_sqlite_write_lock,
@@ -55,6 +53,16 @@ from frontrun._sql_sqlite_write_lock import (
     sqlite_write_lock_for,
 )
 from frontrun._sql_transactions import _apply_tx_op_after_success, reset_connection_state
+
+_RE_RETURNING = re.compile(r"\bRETURNING\b", re.I)
+
+
+def _has_returning_clause(operation: str) -> bool:
+    """Return True if *operation* contains a ``RETURNING`` keyword outside literals/comments."""
+    return any(
+        not is_lit and _RE_RETURNING.search(seg) is not None for seg, is_lit in _split_literal_segments(operation)
+    )
+
 
 # ---------------------------------------------------------------------------
 # Shared async DPOR scheduling + endpoint suppression
@@ -139,12 +147,17 @@ async def _dpor_schedule_and_suppress_async(
 
 
 async def _execute_and_finalize_tx_end(
-    execute: Callable[[], Awaitable[Any]], tx_op: Any | None, connection: Any = None
+    execute: Callable[[], Awaitable[Any]], tx_ops: Any, connection: Any = None
 ) -> Any:
     """Finalize modeled transaction state only after physical async I/O succeeds."""
     result = await execute()
-    if tx_op is not None:
-        _apply_tx_op_after_success(tx_op, _connection_for_db_object(connection))
+    if tx_ops:
+        conn_obj = _connection_for_db_object(connection)
+        if isinstance(tx_ops, list):
+            for op in tx_ops:
+                _apply_tx_op_after_success(op, conn_obj)
+        else:
+            _apply_tx_op_after_success(tx_ops, conn_obj)
     return result
 
 
@@ -171,7 +184,6 @@ async def _report_and_execute_sql_async(
         defer_tx_lock_release=True,
         deferred_tx_end=deferred_tx_end,
     )
-    deferred_tx_op = deferred_tx_end[0] if deferred_tx_end else None
     acquired: list[str] = [] if statement_row_locks is None else statement_row_locks
     native = sqlite_connection(db_obj)
     sqlite_write_lock = sqlite_write_lock_for(db_obj, query)
@@ -181,7 +193,7 @@ async def _report_and_execute_sql_async(
     async def execute() -> Any:
         ended = False
         try:
-            result = await _execute_and_finalize_tx_end(call_orig, deferred_tx_op, db_obj)
+            result = await _execute_and_finalize_tx_end(call_orig, deferred_tx_end, db_obj)
             if ends_transaction and native is not None and native.in_transaction:
                 ended = await db_obj._execute(getattr, native, "autocommit", None) is False
             return result
@@ -198,7 +210,7 @@ async def _report_and_execute_sql_async(
         reported,
         execute,
         acquired,
-        release_locks_on_error=deferred_tx_op is None if release_locks_on_error is None else release_locks_on_error,
+        release_locks_on_error=not deferred_tx_end if release_locks_on_error is None else release_locks_on_error,
     )
     return result, reported
 
@@ -267,8 +279,8 @@ async def _intercept_execute_async(
     Parses *operation*, reports table accesses via the shared
     ``_report_sql_access`` helper, then ``await``s the original async method.
     """
-    insert_match = _RE_INSERT_TABLE.match(operation) if isinstance(operation, str) else None
-    update_match = _RE_UPDATE_TABLE.match(operation) if isinstance(operation, str) else None
+    insert_table = _extract_single_insert_table(operation) if isinstance(operation, str) else None
+    update_table = _extract_single_update_table(operation) if isinstance(operation, str) else None
     # aiosqlite.Cursor._conn is its owning async Connection.
     db_obj = self if sqlite_connection(self) is not None else getattr(self, "_conn", self)
     if sqlite_connection(db_obj) is not None and _get_dpor_context() is not None:
@@ -310,17 +322,17 @@ async def _intercept_execute_async(
         call_orig=_execute,
         statement_row_locks=statement_row_locks,
     )
-    if update_match is not None and reported and statement_row_locks and _is_postgresql_db_object(self):
+    if update_table is not None and reported and statement_row_locks and _is_postgresql_db_object(self):
         if getattr(self, "rowcount", -1) == 0:
             _release_dpor_row_locks(statement_row_locks)
-    if insert_match is not None and reported:
+    if insert_table is not None and reported:
         if is_executemany:
-            _record_uncaptured_insert(self, insert_match.group(1))
+            _record_uncaptured_insert(self, insert_table)
         else:
             # aiosqlite.Connection.execute() returns a Cursor carrying lastrowid
             # (Connection itself has no lastrowid attribute).
             insert_source = result if hasattr(result, "lastrowid") else self
-            _capture_insert_id(insert_source, insert_match.group(1))
+            _capture_insert_id(insert_source, insert_table)
     return result
 
 
@@ -336,8 +348,8 @@ async def _intercept_asyncpg_execute(
 ) -> Any:
     """Intercept asyncpg connection methods (execute, fetch, fetchrow, fetchval)."""
     report_target = self if db_obj is None else db_obj
-    update_match = _RE_UPDATE_TABLE.match(operation) if isinstance(operation, str) else None
-    has_returning = bool(isinstance(operation, str) and _RE_RETURNING.search(operation))
+    update_table = _extract_single_update_table(operation) if isinstance(operation, str) else None
+    has_returning = bool(isinstance(operation, str) and _has_returning_clause(operation))
     statement_row_locks: list[str] = []
     result, reported = await _report_and_execute_sql_async(
         operation,
@@ -355,7 +367,7 @@ async def _intercept_asyncpg_execute(
         or (has_returning and method_name == "fetch" and result == [])
         or (has_returning and method_name == "fetchrow" and result is None)
     )
-    if update_match is not None and reported and statement_row_locks and zero_rows:
+    if update_table is not None and reported and statement_row_locks and zero_rows:
         _release_dpor_row_locks(statement_row_locks)
     return result
 
@@ -485,8 +497,8 @@ def _patch_psycopg_async() -> None:
         # resolution) — F7.
         async def _patched(self: Any, query: Any, params: Any = None, **kwargs: Any) -> Any:
             _detect_autobegin(self)
-            insert_match = _RE_INSERT_TABLE.match(query) if isinstance(query, str) else None
-            update_match = _RE_UPDATE_TABLE.match(query) if isinstance(query, str) else None
+            insert_table = _extract_single_insert_table(query) if isinstance(query, str) else None
+            update_table = _extract_single_update_table(query) if isinstance(query, str) else None
             statement_row_locks: list[str] = []
             result, reported = await _report_and_execute_sql_async(
                 query,
@@ -497,18 +509,45 @@ def _patch_psycopg_async() -> None:
                 call_orig=lambda: orig(self, query, params, **kwargs),
                 statement_row_locks=statement_row_locks,
             )
-            if update_match is not None and reported and statement_row_locks and getattr(self, "rowcount", -1) == 0:
+            if update_table is not None and reported and statement_row_locks and getattr(self, "rowcount", -1) == 0:
                 _release_dpor_row_locks(statement_row_locks)
-            if insert_match is not None and reported:
+            if insert_table is not None and reported:
                 if method_name == "executemany":
-                    _record_uncaptured_insert(self, insert_match.group(1))
+                    _record_uncaptured_insert(self, insert_table)
                 else:
-                    _capture_insert_id(self, insert_match.group(1))
+                    _capture_insert_id(self, insert_table)
             return result
 
         return wrap_method_metadata(_patched, orig, name=method_name)
 
     _patch_async_methods(cursor_cls, ("execute", "executemany"), _make_patched)
+
+    if connection_cls is not None and hasattr(connection_cls, "connect"):
+        orig_cls_connect = connection_cls.__dict__.get("connect")
+        if orig_cls_connect is not None:
+            orig_bound = connection_cls.connect
+            orig_cur_exec = _ASYNC_ORIGINAL_METHODS.get((cursor_cls, "execute"))
+
+            async def _cls_connect(_cls: Any, *a: Any, _fn: Any = orig_bound, **kw: Any) -> Any:
+                conn = await _fn(*a, **kw)
+                lock_timeout_ms = get_lock_timeout()
+                if lock_timeout_ms is not None:
+                    was_autocommit = conn.autocommit
+                    try:
+                        await conn.set_autocommit(True)
+                        lt_sql = f"SET lock_timeout = '{int(lock_timeout_ms)}ms'"
+                        suppress_sql_write(lt_sql)
+                        async with conn.cursor() as cur:
+                            if orig_cur_exec is not None:
+                                await orig_cur_exec(cur, lt_sql)
+                            else:
+                                await cur.execute(lt_sql)
+                    finally:
+                        await conn.set_autocommit(was_autocommit)
+                return conn
+
+            connection_cls.connect = classmethod(_cls_connect)
+            _ASYNC_PATCHES.append((connection_cls, "connect", orig_cls_connect))
 
 
 # ---------------------------------------------------------------------------
@@ -530,7 +569,7 @@ def _patch_aiomysql() -> None:
     def _make_patched(orig: Any, method_name: str) -> Any:
         async def _patched(self: Any, query: Any, args: Any = None, *extra: Any, **kwargs: Any) -> Any:
             _detect_autobegin(self)
-            insert_match = _RE_INSERT_TABLE.match(query) if isinstance(query, str) else None
+            insert_table = _extract_single_insert_table(query) if isinstance(query, str) else None
             result, reported = await _report_and_execute_sql_async(
                 query,
                 args,
@@ -539,11 +578,11 @@ def _patch_aiomysql() -> None:
                 paramstyle="pyformat",
                 call_orig=lambda: orig(self, query, args, *extra, **kwargs),
             )
-            if insert_match is not None and reported:
+            if insert_table is not None and reported:
                 if method_name == "executemany":
-                    _record_uncaptured_insert(self, insert_match.group(1))
+                    _record_uncaptured_insert(self, insert_table)
                 else:
-                    _capture_insert_id(self, insert_match.group(1))
+                    _capture_insert_id(self, insert_table)
             return result
 
         return wrap_method_metadata(_patched, orig, name=method_name)
@@ -583,7 +622,9 @@ def _patch_asyncpg() -> None:
                 conn = await orig(*args, **kwargs)
                 lock_timeout_ms = get_lock_timeout()
                 if lock_timeout_ms is not None:
-                    await orig_conn_execute(conn, f"SET lock_timeout = '{int(lock_timeout_ms)}ms'")
+                    lt_sql = f"SET lock_timeout = '{int(lock_timeout_ms)}ms'"
+                    suppress_sql_write(lt_sql)
+                    await orig_conn_execute(conn, lt_sql)
                 return conn
 
             return wrap_method_metadata(_patched_connect, orig, name="connect")
@@ -594,6 +635,34 @@ def _patch_asyncpg() -> None:
             originals=_ASYNC_ORIGINAL_METHODS,
             patches=_ASYNC_PATCHES,
             make_wrapper=_make_patched_connect,
+        )
+
+    if hasattr(asyncpg, "create_pool"):
+
+        def _make_patched_create_pool(orig: Any) -> Any:
+            def _patched_create_pool(*args: Any, **kwargs: Any) -> Any:
+                lock_timeout_ms = get_lock_timeout()
+                if lock_timeout_ms is not None:
+                    orig_init = kwargs.get("init")
+
+                    async def _wrapped_init(conn: Any) -> None:
+                        lt_sql = f"SET lock_timeout = '{int(lock_timeout_ms)}ms'"
+                        suppress_sql_write(lt_sql)
+                        await orig_conn_execute(conn, lt_sql)
+                        if orig_init is not None:
+                            await orig_init(conn)
+
+                    kwargs["init"] = _wrapped_init
+                return orig(*args, **kwargs)
+
+            return wrap_method_metadata(_patched_create_pool, orig, name="create_pool")
+
+        patch_method(
+            asyncpg,
+            "create_pool",
+            originals=_ASYNC_ORIGINAL_METHODS,
+            patches=_ASYNC_PATCHES,
+            make_wrapper=_make_patched_create_pool,
         )
 
     # asyncpg methods all take (query, *args) — no separate params arg.

@@ -235,6 +235,32 @@ def _parse_sort(cmd_args: tuple[object, ...]) -> RedisAccessResult:
     )
 
 
+def _parse_migrate(cmd_args: tuple[object, ...]) -> RedisAccessResult:
+    """Parse MIGRATE, skipping AUTH/AUTH2 credential arguments before locating KEYS."""
+    keys: list[str] = []
+    if len(cmd_args) >= 3:
+        first = _arg_str(cmd_args[2])
+        if first != "":
+            keys.append(first)
+    i = 5
+    n = len(cmd_args)
+    while i < n:
+        token = _arg_str(cmd_args[i]).upper()
+        if token == "AUTH":
+            i += 2
+        elif token == "AUTH2":
+            i += 3
+        elif token == "KEYS":
+            for k in cmd_args[i + 1 :]:
+                ks = _arg_str(k)
+                if ks != "":
+                    keys.append(ks)
+            break
+        else:
+            i += 1
+    return RedisAccessResult(read_keys=list(keys), write_keys=list(keys), is_transaction_control=False)
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -327,6 +353,8 @@ def _parse_redis_access_keys(upper: str, cmd_args: tuple[object, ...]) -> RedisA
     # indivisible) while reporting declared keys as one command-level access so
     # DPOR explores those orderings.  Read-only variants are known reads;
     # general scripts/functions may write, so classify them conservatively.
+    # Note: declared KEYS are trusted by contract (see test_redis_scope_completeness.py);
+    # undeclared dynamic key accesses inside Lua/functions are outside static parsing.
     if upper in _EVAL_CMDS:
         keys: list[str] = []
         if len(cmd_args) >= 2:
@@ -356,6 +384,11 @@ def _parse_redis_access_keys(upper: str, cmd_args: tuple[object, ...]) -> RedisA
     if upper in ("SORT", "SORT_RO"):
         return _parse_sort(cmd_args)
 
+    # MIGRATE — skip AUTH/AUTH2 values before matching the KEYS keyword so a
+    # password literally named "KEYS" is never extracted as a Redis key.
+    if upper == "MIGRATE":
+        return _parse_migrate(cmd_args)
+
     # Server/connection commands — no key-level conflicts.
     if upper in _NO_KEY_CMDS:
         return RedisAccessResult(read_keys=[], write_keys=[], is_transaction_control=False)
@@ -381,12 +414,5 @@ def _parse_redis_access_keys(upper: str, cmd_args: tuple[object, ...]) -> RedisA
             read_keys.extend(keys)
         if is_write:
             write_keys.extend(keys)
-
-    if upper == "MIGRATE":
-        # Redis allows an empty-string positional placeholder when the actual
-        # keys are supplied via the KEYS clause. That placeholder is not a
-        # real key and must not create false conflicts.
-        read_keys = [key for key in read_keys if key != ""]
-        write_keys = [key for key in write_keys if key != ""]
 
     return RedisAccessResult(read_keys=read_keys, write_keys=write_keys, is_transaction_control=False)

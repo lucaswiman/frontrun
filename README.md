@@ -254,7 +254,7 @@ def test_redis_counter_race(redis_port):
         invariant=lambda s: int(redis.Redis(port=redis_port).get("counter")) == 2,
         detect_io=True,   # default — activates Redis key-level patching
     )
-    assert not result.property_holds  # DPOR finds the lost-update race
+    assert result.property_holds is False  # DPOR finds the lost-update race
 ```
 
 **Async DPOR** — `detect_io=True` covers Redis in async too:
@@ -330,7 +330,7 @@ def test_counter_race(tmp_path):
         invariant=lambda state: read(state) == 2,
         execution="process",
     )
-    assert not result.property_holds  # lost-update race found across processes
+    assert result.property_holds is False  # lost-update race found across processes
 ```
 
 `execution="process"` accepts sync `strategy="dpor"` only; async workers and other strategies raise `ValueError`. SQLite needs nothing extra; Redis workers need the `redis` package and a running server.
@@ -386,7 +386,7 @@ result = frontrun.explore(
     invariant=lambda s: s.x == 100,
     clock="explored",
 )
-assert not result.property_holds  # found: the timer fired inside the RMW window
+assert result.property_holds is False  # found: the timer fired inside the RMW window
 ```
 
 Works for sync and async workers with both `strategy="dpor"` and `strategy="random"`. Raw event-loop timers stay on the wall clock, but `asyncio.wait_for`, `asyncio.timeout`, and `asyncio.timeout_at` inside explored tasks use virtual deadlines. Passing a `time.monotonic()`-derived absolute deadline into `loop.call_at` inside an explored task mixes virtual and loop time, so the callback may fire at the wrong wall-clock time or not during the run; see [Virtual clock](docs/virtual_clock.rst) for this and the other semantics and limitations.
@@ -559,7 +559,8 @@ confusing failures when the environment isn't properly set up.
 ### Prefer `assert_holds()` over manual asserts
 
 `InterleavingResult` exposes a convenience helper that raises `AssertionError`
-with the race explanation on failure and returns `None` silently on success:
+with the race explanation on failure, `InconclusiveExploration` when the verdict
+is inconclusive (`property_holds=None`), and returns `None` silently on success:
 
 ```python
 result = frontrun.explore(setup=setup, workers=[thread1, thread2], invariant=invariant)

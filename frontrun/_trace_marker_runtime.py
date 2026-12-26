@@ -58,8 +58,8 @@ def build_trace_function(
     include_previous_line: bool,
 ) -> Callable[[Any, str, Any], Any]:
     """Build a trace function that blocks execution when markers are reached."""
-    _last_current_line_marker: list[tuple[str, int] | None] = [None]
-    _last_prev_line_fired: list[tuple[str, int] | None] = [None]
+    _last_current_line_marker: dict[int, tuple[str, int]] = {}
+    _last_prev_line_fired: dict[int, tuple[str, int]] = {}
     # Last executed (filename, lineno) per frame id, so we can tell whether the
     # physically-preceding line actually ran (vs. was skipped) — see finding 8.
     _last_executed: dict[int, tuple[str, int]] = {}
@@ -72,7 +72,10 @@ def build_trace_function(
                 return trace_function
             if event == "return":
                 if include_previous_line:
-                    _last_executed.pop(id(frame), None)
+                    frame_id = id(frame)
+                    _last_executed.pop(frame_id, None)
+                    _last_current_line_marker.pop(frame_id, None)
+                    _last_prev_line_fired.pop(frame_id, None)
                 return None
             if event != "line":
                 return trace_function
@@ -81,23 +84,29 @@ def build_trace_function(
 
             filename = frame.f_code.co_filename
             lineno = frame.f_lineno
-            # _last_executed is only consulted by the prev-line marker branch
-            # below; skip the per-line bookkeeping entirely when that feature
-            # is off (this trace function runs on every traced line).
+            # _last_executed / per-frame marker state are only consulted by the
+            # prev-line marker branch below; skip the per-line bookkeeping
+            # entirely when that feature is off (this trace function runs on
+            # every traced line).
             prev_executed: tuple[str, int] | None = None
+            frame_id = id(frame)
             if include_previous_line:
-                frame_id = id(frame)
                 prev_executed = _last_executed.get(frame_id)
                 _last_executed[frame_id] = (filename, lineno)
 
             marker_name = marker_registry.get_marker(filename, lineno)
             if marker_name:
-                _last_current_line_marker[0] = (filename, lineno)
-                _last_prev_line_fired[0] = None
+                if include_previous_line:
+                    _last_current_line_marker[frame_id] = (filename, lineno)
+                    _last_prev_line_fired.pop(frame_id, None)
                 _wait_for_marker(coordinator, execution_name, marker_name)
                 return trace_function
 
-            if include_previous_line and lineno > 1 and _last_current_line_marker[0] != (filename, lineno - 1):
+            if (
+                include_previous_line
+                and lineno > 1
+                and _last_current_line_marker.get(frame_id) != (filename, lineno - 1)
+            ):
                 # Locate a standalone marker gating this executable line.
                 # Comment/blank lines emit no line event of their own, so a
                 # marker on one gates the next executable line even when
@@ -119,12 +128,14 @@ def build_trace_function(
                 elif prev_executed == (filename, lineno - 1):
                     prev_marker = marker_registry.get_marker(filename, lineno - 1)
 
-                if prev_marker is not None and _last_prev_line_fired[0] != (filename, lineno):
-                    _last_prev_line_fired[0] = (filename, lineno)
+                if prev_marker is not None and _last_prev_line_fired.get(frame_id) != (filename, lineno):
+                    _last_prev_line_fired[frame_id] = (filename, lineno)
                     _wait_for_marker(coordinator, execution_name, prev_marker)
 
-            if _last_prev_line_fired[0] is not None and _last_prev_line_fired[0] != (filename, lineno):
-                _last_prev_line_fired[0] = None
+            if include_previous_line:
+                last_prev = _last_prev_line_fired.get(frame_id)
+                if last_prev is not None and last_prev != (filename, lineno):
+                    _last_prev_line_fired.pop(frame_id, None)
 
             return trace_function
         except Exception as error:

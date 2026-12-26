@@ -96,6 +96,10 @@ class TestSchedulingCoarsening:
         )
 
         print(f"\nN=2 exhaustive: {result.num_explored} executions, failures={len(result.failures)}")
+        assert result.property_holds is False, "Deadlock should be found"
+        assert "deadlock" in (result.explanation or "").lower()
+        assert result.num_explored >= 1
+        assert len(result.failures) >= 1
 
     def test_lost_update_still_detected(self) -> None:
         """Scheduling coarsening must not hide real races.

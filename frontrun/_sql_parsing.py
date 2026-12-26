@@ -14,7 +14,6 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple
 
-_RE_LEADING_COMMENTS = re.compile(r"^(?:\s|--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)+")
 _RE_PYFORMAT_REWRITE = re.compile(r"%%|%(?:\([^)]+\))?s")
 _RE_LOCK_TABLE_ONLY = re.compile(r"^ONLY\s+", re.I)
 _RE_LOCK_TABLE_TRAILING_NOWAIT = re.compile(r"\s+NOWAIT\s*$", re.I)
@@ -82,7 +81,7 @@ class _CachedSqlAccessResult(NamedTuple):
     statements: tuple[_CachedSqlAccessResult, ...] | None = None
 
 
-_EMPTY_CACHED = _CachedSqlAccessResult(frozenset(), frozenset(), None, None, None, None, None, None, False, None)
+_OPAQUE_CACHED = _CachedSqlAccessResult(frozenset(), frozenset(), None, None, None, None, None, None, True, None)
 
 
 def _materialize_sql_access(entry: _CachedSqlAccessResult) -> SqlAccessResult:
@@ -99,11 +98,6 @@ def _materialize_sql_access(entry: _CachedSqlAccessResult) -> SqlAccessResult:
         entry.opaque,
         tuple(_materialize_sql_access(s) for s in entry.statements) if entry.statements is not None else None,
     )
-
-
-def _strip_leading_comments(sql: str) -> str:
-    """Strip leading whitespace and SQL comments (``-- ...`` and ``/* ... */``)."""
-    return _RE_LEADING_COMMENTS.sub("", sql)
 
 
 def _strip_quotes(name: str) -> str:
@@ -150,6 +144,175 @@ def _merge_lock_intent(a: LockIntent | None, b: LockIntent | None) -> LockIntent
     return None
 
 
+def _strip_sql_comments(sql: str) -> str:
+    """Strip SQL comments (``-- ...`` and ``/* ... */``) outside quotes/literals."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            if nl < 0:
+                break
+            out.append("\n")
+            i = nl + 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end_c = sql.find("*/", i + 2)
+            if end_c < 0:
+                break
+            out.append(" ")
+            i = end_c + 2
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = sql[i]
+                out.append(c)
+                if quote == "'" and c == "\\" and i + 1 < n and sql[i + 1] in ("'", "\\"):
+                    i += 1
+                    out.append(sql[i])
+                    i += 1
+                    continue
+                if c == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 1
+                        out.append(sql[i])
+                        i += 1
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "[":
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = sql[i]
+                out.append(c)
+                if c == "]":
+                    if i + 1 < n and sql[i + 1] == "]":
+                        i += 1
+                        out.append(sql[i])
+                        i += 1
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _advance_quoted(text: str, i: int) -> int:
+    """Given ``text[i]`` opening a double-quoted, backtick, or bracket identifier, return index past its close."""
+    n = len(text)
+    close_ch = "]" if text[i] == "[" else text[i]
+    i += 1
+    while i < n:
+        if text[i] == close_ch:
+            if i + 1 < n and text[i + 1] == close_ch:
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    return n
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    """Split *text* on commas outside double-quoted, backtick, or bracket identifiers."""
+    parts: list[str] = []
+    start = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "`", "["):
+            i = _advance_quoted(text, i)
+            continue
+        if ch == ",":
+            parts.append(text[start:i])
+            start = i + 1
+        i += 1
+    parts.append(text[start:])
+    return parts
+
+
+def _tokenize_outside_quotes(text: str) -> list[str]:
+    """Split *text* on whitespace outside quoted identifiers."""
+    tokens: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        while i < n and not text[i].isspace():
+            if text[i] in ('"', "`", "["):
+                i = _advance_quoted(text, i)
+            else:
+                i += 1
+        tokens.append(text[start:i])
+    return tokens
+
+
+def _find_keyword_outside_quotes(text: str, keyword: str) -> int:
+    """Return index of case-insensitive *keyword* outside quoted identifiers, or -1."""
+    upper_kw = keyword.upper()
+    kw_len = len(upper_kw)
+    i = 0
+    n = len(text)
+    while i <= n - kw_len:
+        ch = text[i]
+        if ch in ('"', "`", "["):
+            i = _advance_quoted(text, i)
+            continue
+        if text[i : i + kw_len].upper() == upper_kw:
+            return i
+        i += 1
+    return -1
+
+
+def _outer_alias_to_table(node: Any) -> dict[str, str]:
+    """Build alias -> physical table map using only *node*'s outer target/FROM/JOIN clauses.
+
+    Never descends into subqueries or CTE bodies so an inner alias (e.g.
+    ``FROM c AS b`` inside ``WHERE EXISTS (...)``) cannot shadow an outer table.
+    """
+    from sqlglot import exp  # type: ignore[import-untyped]
+
+    alias_to_table: dict[str, str] = {}
+
+    def _record(tbl: Any) -> None:
+        if isinstance(tbl, exp.Table):
+            if tbl.alias:
+                alias_to_table[tbl.alias] = tbl.name
+            alias_to_table.setdefault(tbl.name, tbl.name)
+        if hasattr(tbl, "args"):
+            for join in tbl.args.get("joins") or []:
+                join_target = getattr(join, "this", None)
+                if isinstance(join_target, exp.Table):
+                    _record(join_target)
+
+    _record(node.this)
+    from_clause = node.args.get("from_") or node.args.get("from")
+    if from_clause is not None:
+        _record(getattr(from_clause, "this", None))
+        for expr in from_clause.args.get("expressions") or []:
+            _record(expr)
+    for join in node.args.get("joins") or []:
+        join_target = getattr(join, "this", None)
+        if isinstance(join_target, exp.Table):
+            _record(join_target)
+    return alias_to_table
+
+
 def _update_write_tables(node: Any) -> set[str]:
     """Tables written by an UPDATE, including MySQL multi-table updates.
 
@@ -164,11 +327,7 @@ def _update_write_tables(node: Any) -> set[str]:
     if isinstance(node.this, exp.Table):
         tables.add(node.this.name)
     # Resolve SET-target column tables (aliases) back to physical table names.
-    alias_to_table: dict[str, str] = {}
-    for t in node.find_all(exp.Table):
-        if t.alias:
-            alias_to_table[t.alias] = t.name
-        alias_to_table.setdefault(t.name, t.name)
+    alias_to_table = _outer_alias_to_table(node)
     for assignment in node.args.get("expressions", []) or []:
         col = assignment.this if isinstance(assignment, exp.EQ) else None
         if isinstance(col, exp.Column) and col.table:
@@ -187,11 +346,7 @@ def _delete_write_tables(node: Any) -> set[str]:
     """
     from sqlglot import exp  # type: ignore[import-untyped]
 
-    alias_to_table: dict[str, str] = {}
-    for t in node.find_all(exp.Table):
-        if t.alias:
-            alias_to_table[t.alias] = t.name
-        alias_to_table.setdefault(t.name, t.name)
+    alias_to_table = _outer_alias_to_table(node)
 
     tables: set[str] = set()
     if isinstance(node.this, exp.Table):
@@ -286,7 +441,7 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
     # Pre-checks: constructs sqlglot cannot parse, handled via string operations.
     # Only applies to single-statement SQL (no interior semicolons).
     # ---------------------------------------------------------------------------
-    stripped = _strip_leading_comments(sql).strip().rstrip(";").strip()
+    stripped = _strip_sql_comments(sql).strip().rstrip(";").strip()
     if ";" not in stripped:
         upper = stripped.upper()
 
@@ -334,45 +489,54 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
             read_tables: set[str] = set()
             write_tables: set[str] = set()
             mysql_lock_intent: LockIntent = LockIntent.SHARE
-            for entry in rest.split(","):
-                tokens = entry.strip().split()
+            mysql_ambiguous = False
+            for entry in _split_top_level_commas(rest):
+                tokens = _tokenize_outside_quotes(entry.strip())
                 if not tokens:
                     continue
-                # Drop a trailing READ / WRITE / "LOW_PRIORITY WRITE" / "READ LOCAL".
+                upper_tokens = [t.upper() for t in tokens]
+                has_write = "WRITE" in upper_tokens
+                has_read = "READ" in upper_tokens
+                if not (has_write or has_read):
+                    mysql_ambiguous = True
+                    break
+                # Drop trailing READ / WRITE / "LOW_PRIORITY WRITE" / "READ LOCAL".
                 lock_words = {"READ", "WRITE", "LOCAL", "LOW_PRIORITY"}
                 name_tokens = [t for t in tokens if t.upper() not in lock_words]
-                # The table name is the first token; any "AS alias" tokens follow it.
-                tbl_name = _strip_quotes(name_tokens[0]) if name_tokens else None
-                if tbl_name is None:
-                    continue
-                if any(t.upper() == "WRITE" for t in tokens):
+                if not name_tokens:
+                    mysql_ambiguous = True
+                    break
+                tbl_name = _strip_quotes(name_tokens[0])
+                if not tbl_name:
+                    mysql_ambiguous = True
+                    break
+                if has_write:
                     write_tables.add(tbl_name)
                     mysql_lock_intent = LockIntent.UPDATE
                 else:
                     read_tables.add(tbl_name)
-            if read_tables or write_tables:
-                return _CachedSqlAccessResult(
-                    frozenset(read_tables), frozenset(write_tables), mysql_lock_intent, None, None
-                )
-            return _CachedSqlAccessResult(frozenset(), frozenset(), mysql_lock_intent, None, None, opaque=True)
+            if mysql_ambiguous or not (read_tables or write_tables):
+                return _CachedSqlAccessResult(frozenset(), frozenset(), mysql_lock_intent, None, None, opaque=True)
+            return _CachedSqlAccessResult(
+                frozenset(read_tables), frozenset(write_tables), mysql_lock_intent, None, None
+            )
 
         # LOCK TABLE [ONLY] <table> [*] [, ...] [IN <mode> MODE] [NOWAIT] — sqlglot ERROR
         if upper.startswith("LOCK TABLE "):
             rest = stripped[11:].strip()
-            in_idx = rest.upper().find(" IN ")
+            in_idx = _find_keyword_outside_quotes(rest, " IN ")
             tbl_raw = rest[:in_idx].strip() if in_idx > 0 else _RE_LOCK_TABLE_TRAILING_NOWAIT.sub("", rest).strip()
             tables: set[str] = set()
             ambiguous = False
-            for raw_item in tbl_raw.split(","):
+            for raw_item in _split_top_level_commas(tbl_raw):
                 cleaned = _RE_LOCK_TABLE_ONLY.sub("", raw_item.strip())
                 cleaned = _RE_LOCK_TABLE_TRAILING_STAR.sub("", cleaned).strip()
                 cleaned = _RE_LOCK_TABLE_TRAILING_NOWAIT.sub("", cleaned).strip()
-                if not cleaned or (
-                    not (cleaned[0] in ('"', "`", "[") and cleaned[-1] in ('"', "`", "]")) and " " in cleaned
-                ):
+                tokens = _tokenize_outside_quotes(cleaned)
+                if len(tokens) != 1:
                     ambiguous = True
                     break
-                tables.add(_strip_quotes(cleaned))
+                tables.add(_strip_quotes(tokens[0]))
             table_lock_intent: LockIntent = LockIntent.UPDATE
             if in_idx > 0:
                 mode_part = rest[in_idx + 4 :].upper()
@@ -425,27 +589,27 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
     if "`" in sql:
         try:
             expressions = sqlglot.parse(sql, read="mysql")
-        except sqlglot_errors.ParseError:
+        except (sqlglot_errors.ParseError, sqlglot_errors.TokenError):
             expressions = None
         if not expressions:
             try:
                 expressions = sqlglot.parse(sql)
-            except sqlglot_errors.ParseError:
+            except (sqlglot_errors.ParseError, sqlglot_errors.TokenError):
                 expressions = None
     else:
         try:
             expressions = sqlglot.parse(sql)
-        except sqlglot_errors.ParseError:
+        except (sqlglot_errors.ParseError, sqlglot_errors.TokenError):
             expressions = None
         if not expressions:
             try:
                 expressions = sqlglot.parse(sql, read="mysql")
-            except sqlglot_errors.ParseError:
+            except (sqlglot_errors.ParseError, sqlglot_errors.TokenError):
                 expressions = None
         if not expressions and "FOR SYSTEM_TIME" in sql.upper():
             try:
                 expressions = sqlglot.parse(sql, read="tsql")
-            except sqlglot_errors.ParseError:
+            except (sqlglot_errors.ParseError, sqlglot_errors.TokenError):
                 expressions = None
     if not expressions:
         return None  # unparseable → fall back to endpoint-level
@@ -559,6 +723,10 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
                     "pg_advisory_xact_lock",
                     "pg_advisory_lock_shared",
                     "pg_advisory_xact_lock_shared",
+                    "pg_try_advisory_lock",
+                    "pg_try_advisory_xact_lock",
+                    "pg_try_advisory_lock_shared",
+                    "pg_try_advisory_xact_lock_shared",
                     "get_lock",
                 ):
                     # Extract lock ID/name if it's a literal
@@ -569,10 +737,16 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
                         for arg in args_to_use:
                             if isinstance(arg, exp.Literal):
                                 lock_ids.append(str(arg.this))
+                            elif isinstance(arg, exp.Neg) and isinstance(arg.this, exp.Literal):
+                                lock_ids.append(f"-{arg.this.this}")
                             else:
                                 lock_ids.append("?")
                         lock_id_str = ":".join(lock_ids)
                         write.add(f"advisory_lock:{lock_id_str}")
+                        # Also emit a shared coarse advisory-lock resource so literal IDs
+                        # (e.g. pg_advisory_lock(42)) always conflict with dynamic expressions
+                        # (e.g. pg_advisory_lock(hashtext('foo')) or pg_advisory_lock(1 + 41)).
+                        write.add("advisory_lock:__any__")
                         if "shared" in name:
                             lock_intent = _merge_lock_intent(lock_intent, LockIntent.SHARE)
                         else:
@@ -729,7 +903,7 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
 @functools.lru_cache(maxsize=1024)
 def _parse_sql_access_cached(sql: str) -> _CachedSqlAccessResult:
     result = _sqlglot_parse(sql)
-    return result if result is not None else _EMPTY_CACHED
+    return result if result is not None else _OPAQUE_CACHED
 
 
 def parse_sql_access(sql: str) -> SqlAccessResult:
@@ -739,3 +913,47 @@ def parse_sql_access(sql: str) -> SqlAccessResult:
     can rely on ``isinstance(r, set)`` without mutating cached entries.
     """
     return _materialize_sql_access(_parse_sql_access_cached(sql))
+
+
+def _extract_single_insert_table(  # pyright: ignore[reportUnusedFunction]  # imported by SQL cursor modules
+    operation: str,
+) -> str | None:
+    """Return the target table name for a single-statement INSERT, or None.
+
+    Uses the cached sqlglot AST so leading comments, CTEs (``WITH ... INSERT``),
+    and quoted/hyphenated identifiers are handled accurately.
+    """
+    access = _parse_sql_access_cached(operation)
+    if access.statements is not None or access.ast is None or not access.insert_tables:
+        return None
+    if len(access.insert_tables) != 1:
+        return None
+    try:
+        from sqlglot import exp  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    if not isinstance(access.ast, exp.Insert):
+        return None
+    return next(iter(access.insert_tables))
+
+
+def _extract_single_update_table(  # pyright: ignore[reportUnusedFunction]  # imported by SQL cursor modules
+    operation: str,
+) -> str | None:
+    """Return the target table name for a single-statement UPDATE, or None.
+
+    Returns ``None`` for compound/multi-statement SQL so callers never release
+    locks on 0-row reports from a compound batch.
+    """
+    access = _parse_sql_access_cached(operation)
+    if access.statements is not None or access.ast is None or not access.write_tables:
+        return None
+    if len(access.write_tables) != 1:
+        return None
+    try:
+        from sqlglot import exp  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    if not isinstance(access.ast, exp.Update):
+        return None
+    return next(iter(access.write_tables))

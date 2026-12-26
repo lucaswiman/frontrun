@@ -48,10 +48,12 @@ function escapeHtml(value) {
 }
 
 // Parse a lock reference from a deadlock cycle description.
-// Handles both "lock <decimal>" and legacy "lock 0x<hex>".
+// Handles "lock <decimal>", "row_lock <decimal>", and legacy "0x<hex>" forms.
 function parseLockRef(lockStr) {
-  if (lockStr.startsWith('lock 0x')) return parseInt(lockStr.slice(7), 16);
-  if (lockStr.startsWith('lock '))   return parseInt(lockStr.slice(5), 10);
+  if (lockStr.startsWith('row_lock 0x')) return parseInt(lockStr.slice(11), 16);
+  if (lockStr.startsWith('row_lock '))   return parseInt(lockStr.slice(9), 10);
+  if (lockStr.startsWith('lock 0x'))     return parseInt(lockStr.slice(7), 16);
+  if (lockStr.startsWith('lock '))       return parseInt(lockStr.slice(5), 10);
   return NaN;
 }
 
@@ -196,7 +198,7 @@ class DporNav extends HTMLElement {
       // If current execution isn't in filtered list, select first filtered one
       const current = parseInt(this.getAttribute('current') || '0');
       const execs = DATA.executions;
-      if (this._showFailed && !this._isFail(execs[current])) {
+      if (this._showFailed && (!execs[current] || !this._isFail(execs[current]))) {
         const firstFailed = execs.findIndex(ex => this._isFail(ex));
         if (firstFailed >= 0) {
           this.dispatchEvent(new CustomEvent('select-execution', {
@@ -329,7 +331,10 @@ class DporTimeline extends HTMLElement {
     const deadlockedThreads = new Set();
     if (exec.was_deadlock && exec.deadlock_cycle_description) {
       for (const part of exec.deadlock_cycle_description.split(' -> ')) {
-        if (part.startsWith('thread ')) deadlockedThreads.add(parseInt(part.slice(7)));
+        if (part.startsWith('thread ')) {
+          const tid = parseInt(part.slice(7), 10);
+          if (!Number.isNaN(tid)) deadlockedThreads.add(tid);
+        }
       }
     }
 
@@ -454,10 +459,10 @@ class DporTimeline extends HTMLElement {
       for (let ci = 0; ci < cycleNodes.length - 1; ci += 2) {
         const waiterStr = cycleNodes[ci];
         const lockStr = cycleNodes[ci + 1];
-        if (!waiterStr.startsWith('thread ') || !lockStr.startsWith('lock ')) continue;
-        const waiterId = parseInt(waiterStr.slice(7));
+        if (!waiterStr.startsWith('thread ') || !(lockStr.startsWith('lock ') || lockStr.startsWith('row_lock '))) continue;
+        const waiterId = parseInt(waiterStr.slice(7), 10);
         const lockId = parseLockRef(lockStr);
-        if (isNaN(lockId)) continue;
+        if (Number.isNaN(waiterId) || Number.isNaN(lockId)) continue;
         if (!recordedWaits.has(`${waiterId}:${lockId}`)) {
           // Find the last schedule step in trace where this thread ran
           let lastIdx = trace.length - 1;
@@ -591,7 +596,7 @@ class DporTimeline extends HTMLElement {
       racesListHtml = `
         <div class="races-list">
           <span class="races-title">Races found during this execution (click to inspect):</span>
-          ${exec.race_info.map((r, ri) => `<div class="race-item" data-race-index="${ri}">Thread ${r.thread_id}: step ${r.current_step} vs ${r.prev_step}${r.object ? ' on ' + escapeHtml(r.object) : ''}</div>`).join('')}
+          ${exec.race_info.map((r, ri) => `<div class="race-item" data-race-index="${ri}">Thread ${escapeHtml(r.thread_id)}: step ${escapeHtml(r.current_step)} vs ${escapeHtml(r.prev_step)}${r.object ? ' on ' + escapeHtml(r.object) : ''}</div>`).join('')}
         </div>
       `;
     }
@@ -963,7 +968,7 @@ class DporModal extends HTMLElement {
           <div class="section-title">Races found during this execution <span class="dim">(click to inspect)</span></div>
           ${exec.race_info.map((r, ri) => `
             <div class="race-item" data-race-index="${ri}">
-              Thread ${r.thread_id}: step ${r.current_step} conflicts with step ${r.prev_step}
+              Thread ${escapeHtml(r.thread_id)}: step ${escapeHtml(r.current_step)} conflicts with step ${escapeHtml(r.prev_step)}
               ${r.object ? ` on <strong>${this._escapeHtml(r.object)}</strong>` : ''}
             </div>
           `).join('')}
@@ -1068,11 +1073,12 @@ class DporModal extends HTMLElement {
       const waiterStr = cycleNodes[i];       // "thread X"
       const lockStr   = cycleNodes[i + 1];   // "lock ID"
       const holderStr = cycleNodes[(i + 2) % cycleNodes.length]; // next thread (wraps)
-      if (!waiterStr.startsWith('thread ') || !lockStr.startsWith('lock ')) continue;
-      const waiterId = parseInt(waiterStr.slice(7));
+      if (!waiterStr.startsWith('thread ') || !(lockStr.startsWith('lock ') || lockStr.startsWith('row_lock '))) continue;
+      if (!holderStr || !holderStr.startsWith('thread ')) continue;
+      const waiterId = parseInt(waiterStr.slice(7), 10);
       const lockId   = parseLockRef(lockStr);
-      if (isNaN(lockId)) continue;
-      const holderId = parseInt(holderStr.slice(7));
+      const holderId = parseInt(holderStr.slice(7), 10);
+      if (Number.isNaN(waiterId) || Number.isNaN(lockId) || Number.isNaN(holderId)) continue;
       if (!waiting.has(lockId)) waiting.set(lockId, new Set());
       waiting.get(lockId).add(waiterId);
       if (!heldBy.has(lockId)) heldBy.set(lockId, holderId);
@@ -1372,13 +1378,14 @@ class DporReport extends HTMLElement {
     });
 
     // Re-render nav on resize so page size adapts (e.g. device rotation)
-    window.addEventListener('resize', () => {
+    this._resizeHandler = () => {
       const nav = this.shadowRoot.querySelector('dpor-nav');
       if (nav) nav.render();
-    });
+    };
+    window.addEventListener('resize', this._resizeHandler);
 
     // Keyboard navigation: arrows switch traces or navigate modal
-    document.addEventListener('keydown', (e) => {
+    this._keydownHandler = (e) => {
       const modal = this.shadowRoot.querySelector('dpor-modal');
       const modalVisible = modal && modal._visible;
 
@@ -1393,14 +1400,17 @@ class DporReport extends HTMLElement {
         }
         e.preventDefault();
       }
-    });
+    };
+    document.addEventListener('keydown', this._keydownHandler);
 
     // Touch swipe navigation
     let touchStartX = 0;
-    document.addEventListener('touchstart', (e) => {
+    this._touchStartHandler = (e) => {
+      if (!e.touches || e.touches.length === 0) return;
       touchStartX = e.touches[0].clientX;
-    }, { passive: true });
-    document.addEventListener('touchend', (e) => {
+    };
+    this._touchEndHandler = (e) => {
+      if (!e.changedTouches || e.changedTouches.length === 0) return;
       const dx = e.changedTouches[0].clientX - touchStartX;
       if (Math.abs(dx) < 50) return; // too short
       const dir = dx < 0 ? 1 : -1; // swipe left = next, right = prev
@@ -1412,7 +1422,28 @@ class DporReport extends HTMLElement {
         // Navigate respecting the active filter
         this._navigateFiltered(dir);
       }
-    }, { passive: true });
+    };
+    document.addEventListener('touchstart', this._touchStartHandler, { passive: true });
+    document.addEventListener('touchend', this._touchEndHandler, { passive: true });
+  }
+
+  disconnectedCallback() {
+    if (this._resizeHandler) {
+      window.removeEventListener('resize', this._resizeHandler);
+      this._resizeHandler = null;
+    }
+    if (this._keydownHandler) {
+      document.removeEventListener('keydown', this._keydownHandler);
+      this._keydownHandler = null;
+    }
+    if (this._touchStartHandler) {
+      document.removeEventListener('touchstart', this._touchStartHandler);
+      this._touchStartHandler = null;
+    }
+    if (this._touchEndHandler) {
+      document.removeEventListener('touchend', this._touchEndHandler);
+      this._touchEndHandler = null;
+    }
   }
 
   render() {

@@ -8,6 +8,8 @@ on:
       - 'frontrun/**'
       - 'crates/**'
       - 'tests/**'
+      - 'docs/conf.py'
+      - 'examples/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build_backend.py'
@@ -19,6 +21,8 @@ on:
       - 'frontrun/**'
       - 'crates/**'
       - 'tests/**'
+      - 'docs/conf.py'
+      - 'examples/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build_backend.py'
@@ -43,8 +47,23 @@ jobs:
       - name: Set up Python
         run: uv python install 3.14
 
+      - name: Install lint and type-check dependencies
+        run: |
+          uv venv .venv-3.14 --python 3.14
+          .venv-3.14/bin/python -c '
+          import pathlib, tomllib
+          data = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          deps = list(data["project"]["optional-dependencies"]["dev"])
+          deps.extend(data["build-system"]["requires"])
+          pathlib.Path("/tmp/lint-requirements.txt").write_text("\n".join(deps) + "\n", encoding="utf-8")
+          '
+          uv pip install --python .venv-3.14/bin/python -r /tmp/lint-requirements.txt
+
       - name: Run linting and type checks
-        run: make check
+        run: |
+          .venv-3.14/bin/ruff check frontrun tests build_backend.py scripts docs/conf.py
+          .venv-3.14/bin/ruff format --check frontrun tests build_backend.py scripts docs/conf.py
+          .venv-3.14/bin/pyright
 
   test:
     name: Tests (Python ${{ matrix.python }})
@@ -63,7 +82,9 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: .
+          workspaces: |
+            .
+            crates/io
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v10.0.1
@@ -87,7 +108,9 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: .
+          workspaces: |
+            .
+            crates/io
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v10.0.1
@@ -133,7 +156,9 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: .
+          workspaces: |
+            .
+            crates/io
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v10.0.1

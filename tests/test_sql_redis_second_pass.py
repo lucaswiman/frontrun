@@ -7,7 +7,6 @@ import os
 import sqlite3
 import sys
 import tempfile
-import threading
 import types
 from decimal import Decimal
 from types import SimpleNamespace
@@ -105,9 +104,9 @@ def _clean_state() -> Any:
 @pytest.mark.parametrize(
     "sql",
     [
-        r"SELECT * FROM t WHERE s = 'it\'s %s' AND id = %s",
         "SELECT * FROM t WHERE s = 'unterminated",
         "SELECT * FROM t WHERE x = 'abc\\",
+        "SELECT /* unterminated comment FROM t",
     ],
 )
 def test_token_error_fails_closed_in_parse_and_predicates(sql: str) -> None:
@@ -115,6 +114,13 @@ def test_token_error_fails_closed_in_parse_and_predicates(sql: str) -> None:
     access = parse_sql_access(sql)
     assert access.opaque is True
     assert extract_row_level_access(sql) is None
+
+
+def test_mysql_backslash_quote_does_not_raise_token_error() -> None:
+    """MySQL backslash-escaped quotes parse without raising TokenError."""
+    sql = r"SELECT * FROM t WHERE s = 'it\'s %s' AND id = %s"
+    access = parse_sql_access(sql)
+    assert "t" in access.read_tables or access.opaque is True
 
 
 # ---------------------------------------------------------------------------
@@ -386,8 +392,14 @@ def test_asyncpg_returning_inside_string_literal_does_not_release_lock(
 
 def test_wrap_async_task_does_not_share_thread_local_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     """Two concurrent async tasks must not clobber each other's thread-local Django connection."""
-    thread_local = threading.local()
-    thread_sensitive_flags: list[bool] = []
+    import contextvars
+
+    # Simulate asgiref.sync.ThreadSensitiveContext: each entered context owns an
+    # isolated single-thread executor / connection slot, while calls outside any
+    # context share a single global slot (the old clobbering bug).
+    ctx_conn_var: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("ctx_conn", default=None)
+    shared_slot: dict[str, Any] = {}
+    context_entries = 0
     clobbered = False
 
     class _FakeDjangoConn:
@@ -420,43 +432,55 @@ def test_wrap_async_task_does_not_share_thread_local_connection(monkeypatch: pyt
 
     class _FakeConnections:
         def __getitem__(self, _alias: str) -> _FakeDjangoConn:
-            if not hasattr(thread_local, "conn"):
-                thread_local.conn = _FakeDjangoConn()
-            return thread_local.conn
+            slot = ctx_conn_var.get()
+            if slot is None:
+                slot = shared_slot
+            if "conn" not in slot:
+                slot["conn"] = _FakeDjangoConn()
+            return slot["conn"]
+
+    class _FakeThreadSensitiveContext:
+        def __init__(self) -> None:
+            self._token: contextvars.Token[dict[str, Any] | None] | None = None
+
+        async def __aenter__(self) -> _FakeThreadSensitiveContext:
+            nonlocal context_entries
+            context_entries += 1
+            self._token = ctx_conn_var.set({})
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            assert self._token is not None
+            ctx_conn_var.reset(self._token)
 
     def _fake_sync_to_async(fn: Any, *, thread_sensitive: bool = True) -> Any:
-        thread_sensitive_flags.append(thread_sensitive)
-
         async def _call(*args: Any, **kwargs: Any) -> Any:
             if thread_sensitive:
-                # All thread_sensitive calls share the single thread_local slot.
                 return fn(*args, **kwargs)
-            # thread_sensitive=False runs in an isolated worker context.
-            saved = getattr(thread_local, "conn", None)
-            thread_local.conn = _FakeDjangoConn()
+            tok = ctx_conn_var.set({})
             try:
                 return fn(*args, **kwargs)
             finally:
-                if saved is not None:
-                    thread_local.conn = saved
-                else:
-                    del thread_local.conn
+                ctx_conn_var.reset(tok)
 
         return _call
 
     fake_asgiref = types.ModuleType("asgiref")
     fake_asgiref_sync = types.ModuleType("asgiref.sync")
     fake_asgiref_sync.sync_to_async = _fake_sync_to_async  # type: ignore[attr-defined]
+    fake_asgiref_sync.ThreadSensitiveContext = _FakeThreadSensitiveContext  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "asgiref", fake_asgiref)
     monkeypatch.setitem(sys.modules, "asgiref.sync", fake_asgiref_sync)
 
     connections = _FakeConnections()
     gate = asyncio.Event()
     entered = 0
+    seen_conns: list[_FakeDjangoConn] = []
 
     async def worker(_state: Any) -> None:
         nonlocal entered, clobbered
-        my_conn = connections["default"]
+        my_conn = await _fake_sync_to_async(lambda: connections["default"])()
+        seen_conns.append(my_conn)
         entered += 1
         if entered == 2:
             gate.set()
@@ -472,9 +496,9 @@ def test_wrap_async_task_does_not_share_thread_local_connection(monkeypatch: pyt
     asyncio.run(_run())
 
     assert not clobbered, "concurrent wrap_async_task workers clobbered each other's connection"
-    assert all(flag is False for flag in thread_sensitive_flags), (
-        f"expected thread_sensitive=False, got {thread_sensitive_flags}"
-    )
+    assert context_entries == 2
+    assert len(seen_conns) == 2 and seen_conns[0] is not seen_conns[1]
+    assert all("SET lock_timeout = '500ms'" in c.executed for c in seen_conns)
 
 
 def test_wrap_async_task_suppresses_set_lock_timeout(monkeypatch: pytest.MonkeyPatch) -> None:

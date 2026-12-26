@@ -140,7 +140,7 @@ ignore = [
 ]
 
 [tool.pyright]
-include = ["frontrun"]
+include = ["frontrun", "build_backend.py"]
 exclude = ["**/node_modules", "**/__pycache__"]
 typeCheckingMode = "strict"
 pythonVersion = "3.14"

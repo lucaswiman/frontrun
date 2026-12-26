@@ -274,11 +274,27 @@ class TraceExecutor:
                         return await res
 
                     wrapped_async[name] = _require_coro
-            self._mode = "async"
             if self._async is None:
                 from frontrun.async_trace_markers import AsyncTraceExecutor
 
-                self._async = AsyncTraceExecutor(self.schedule, deadlock_timeout=self.deadlock_timeout)
+                class _TrackedAsyncTraceExecutor(AsyncTraceExecutor):
+                    def __init__(self, schedule: Schedule, *, deadlock_timeout: float = 5.0) -> None:
+                        super().__init__(schedule, deadlock_timeout=deadlock_timeout)
+                        self.threads: list[threading.Thread] = []
+                        self._threads_lock = threading.Lock()
+
+                    def _thread_wrapper(self, execution_name: str, task_fn: Any) -> None:
+                        current = threading.current_thread()
+                        with self._threads_lock:
+                            self.threads.append(current)
+                        super()._thread_wrapper(execution_name, task_fn)
+
+                    def reset(self) -> None:
+                        super().reset()
+                        self.threads = []
+
+                self._async = _TrackedAsyncTraceExecutor(self.schedule, deadlock_timeout=self.deadlock_timeout)
+            self._mode = "async"
             self._async.run(wrapped_async, timeout=_DEFAULT_ASYNC_TIMEOUT if timeout is None else timeout)
             return
 
@@ -298,10 +314,14 @@ class TraceExecutor:
 
     @property
     def threads(self) -> list[threading.Thread]:
+        if self._mode == "async" and self._async is not None:
+            return self._async.threads
         return self._sync.threads
 
     @property
     def thread_errors(self) -> dict[str, BaseException]:
+        if self._mode == "async" and self._async is not None:
+            return self._async.task_errors
         return self._sync.thread_errors
 
     @property
@@ -544,6 +564,8 @@ def explore_marker_interleavings(
         field is a :class:`Schedule` (not a list of ints) when a violation is
         found.
     """
+    if not threads:
+        raise ValueError("explore_marker_interleavings() requires at least one thread")
     marker_decl = {name: markers for name, (_, markers) in threads.items()}
     schedules = all_marker_schedules(marker_decl)
 
@@ -588,6 +610,7 @@ def explore_marker_interleavings(
                     counterexample=schedule,
                     num_explored=num_explored,
                     unique_interleavings=num_explored,
+                    failures=failures,  # type: ignore[arg-type]
                     explanation=explanation,
                 )
             continue
@@ -604,6 +627,7 @@ def explore_marker_interleavings(
                     counterexample=schedule,
                     num_explored=num_explored,
                     unique_interleavings=num_explored,
+                    failures=failures,  # type: ignore[arg-type]
                     explanation=explanation,
                 )
             continue
@@ -626,6 +650,7 @@ def explore_marker_interleavings(
                     counterexample=schedule,
                     num_explored=num_explored,
                     unique_interleavings=num_explored,
+                    failures=failures,  # type: ignore[arg-type]
                     explanation=explanation,
                 )
 

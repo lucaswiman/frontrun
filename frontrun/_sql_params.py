@@ -8,7 +8,9 @@ sent to a database.
 
 from __future__ import annotations
 
+import math
 import re
+from decimal import Decimal
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -26,8 +28,21 @@ def _python_to_sql_literal(value: Any) -> str:
         return "NULL"
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
-    if isinstance(value, (int, float)):
+    if isinstance(value, int):
         return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite float cannot be formatted as SQL literal: {value!r}")
+        return str(value)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"non-finite Decimal cannot be formatted as SQL literal: {value!r}")
+        norm = value.normalize()
+        if norm == 0:
+            return "0"
+        if norm == norm.to_integral_value():
+            return str(int(norm))
+        return format(norm, "f")
     if isinstance(value, (bytes, bytearray, memoryview)):
         return f"X'{bytes(value).hex()}'"
     # Default: string literal (double internal quotes)
@@ -60,8 +75,9 @@ def _split_literal_segments(sql: str) -> list[tuple[str, bool]]:
 
     Segments tagged ``is_protected=True`` are skipped by placeholder
     substitution and rewrite passes:
-    - Single-quoted string literals (handling ``''`` and ``E'...'`` ``\\'`` escapes)
+    - Single-quoted string literals (handling ``''``, ``E'...'``, and MySQL ``\\'`` / ``\\\\`` escapes)
     - Double-quoted and backtick-quoted identifiers (``""`` / ```` `` ```` escapes)
+    - SQL Server bracket-quoted identifiers (``[...]`` with ``]]`` escapes)
     - Dollar-quoted strings (``$$...$$``, ``$tag$...$tag$``)
     - Line comments (``-- ...\\n``) and block comments (``/* ... */``)
 
@@ -109,7 +125,7 @@ def _split_literal_segments(sql: str) -> list[tuple[str, bool]]:
             i += 1
             while i < n:
                 c = sql[i]
-                if allow_backslash and c == "\\" and i + 1 < n:
+                if c == "\\" and i + 1 < n and (allow_backslash or sql[i + 1] in ("'", "\\")):
                     i += 2
                     continue
                 if c == "'":
@@ -132,6 +148,25 @@ def _split_literal_segments(sql: str) -> list[tuple[str, bool]]:
             while i < n:
                 if sql[i] == quote:
                     if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            segments.append((sql[seg_start:i], True))
+            start = i
+            continue
+
+        # SQL Server bracket-quoted identifier: [...] (]] escapes ]).
+        # Skip when immediately preceded by an identifier char or closing bracket/paren
+        # so PostgreSQL ARRAY[?, ?] and arr[?] remain eligible for parameter resolution.
+        if ch == "[" and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] in ("_", ")", "]"))):
+            _flush_plain(i)
+            seg_start = i
+            i += 1
+            while i < n:
+                if sql[i] == "]":
+                    if i + 1 < n and sql[i + 1] == "]":
                         i += 2
                         continue
                     i += 1

@@ -29,7 +29,7 @@ between any two opcodes (and periodically does, to give other threads a
 chance to run).  So ``self.value = temp + 1`` is not atomic --- another
 thread can execute between ``LOAD_FAST`` and ``STORE_ATTR``.
 
-The free-threaded build (Python 3.13t+) removes the GIL entirely,
+The free-threaded build (CPython 3.13t+; frontrun supports 3.14t and 3.15t) removes the GIL entirely,
 allowing true parallel execution.  But even with the GIL, the
 interleaving window between opcodes is enough to produce race conditions
 in pure Python code.  The classic lost-update bug:
@@ -327,8 +327,9 @@ deadlocks) and optionally monkey-patched I/O (to detect socket/file
 conflicts).  The scheduler controls every single bytecode instruction.
 High overhead, but complete control over interleaving.
 
-**DPOR** uses the same opcode-level ``sys.settrace`` and cooperative
-primitives as bytecode exploration.  The difference is the scheduling
+``frontrun.explore(..., strategy="dpor")`` uses the same opcode-level
+``sys.monitoring`` / ``sys.settrace`` and cooperative primitives as bytecode
+exploration.  The difference is the scheduling policy:
 policy: DPOR uses a Rust engine (``crates/dpor/``) that tracks
 shared-memory accesses via dual vector clocks (``dpor_vv`` for
 lock-aware happens-before, ``io_vv`` for lock-oblivious I/O tracking)

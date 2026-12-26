@@ -213,6 +213,8 @@ class SchedulerProxy:
         # latched this error.  Wait for that real lock rather than losing the
         # coordinator-visible ERROR to a second concurrent-use exception.
         with self._wire_access(blocking=True):
+            if self._aborted:
+                return
             proto.send_msg(self._sock, {"t": proto.ERROR, "w": self._worker_id, "msg": message})
 
     def _await_grant(self) -> bool:

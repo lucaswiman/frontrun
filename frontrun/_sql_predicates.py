@@ -72,7 +72,7 @@ def _parse_sqlglot_one(sql: str) -> Any | None:
     for dialect in dialects:
         try:
             return sqlglot.parse_one(sql, read=dialect) if dialect is not None else sqlglot.parse_one(sql)
-        except sqlglot_errors.ParseError:
+        except (sqlglot_errors.ParseError, sqlglot_errors.TokenError):
             continue
     return None
 
@@ -245,6 +245,12 @@ def extract_row_level_access(sql: str, *, ast: Any | None = None) -> list[list[E
 
     # 1. Handle INSERT INTO ... VALUES (...)
     if isinstance(ast, exp.Insert) and isinstance(ast.expression, exp.Values):
+        # ON CONFLICT ... DO UPDATE / ON DUPLICATE KEY UPDATE may mutate rows
+        # outside the inserted key tuple (e.g. changing a conflict/unique column).
+        # Fall back conservatively to table-level access.
+        conflict = ast.args.get("conflict")
+        if conflict is not None and conflict.args.get("expressions"):
+            return None
         # Extract columns from Schema if available
         if isinstance(ast.this, exp.Schema):
             columns = [c.name.lower() for c in ast.this.expressions]
@@ -287,11 +293,16 @@ def extract_row_level_access(sql: str, *, ast: Any | None = None) -> list[list[E
         # status='done'), so narrowing to the old WHERE key would miss conflicts
         # with readers/writers targeting the new value. Fall back to table-level.
         if isinstance(ast, exp.Update):
-            mutated_cols = {
-                assignment.this.name.lower()
-                for assignment in (ast.args.get("expressions") or [])
-                if isinstance(assignment, exp.EQ) and isinstance(assignment.this, exp.Column)
-            }
+            mutated_cols: set[str] = set()
+            for assignment in ast.args.get("expressions") or []:
+                if isinstance(assignment, exp.EQ):
+                    lhs = assignment.this
+                    if isinstance(lhs, exp.Column):
+                        mutated_cols.add(lhs.name.lower())
+                    elif isinstance(lhs, exp.Tuple):
+                        for elem in lhs.expressions:
+                            if isinstance(elem, exp.Column):
+                                mutated_cols.add(elem.name.lower())
             if any(p.column in mutated_cols for p in preds):
                 return None
         return expand_predicate_rows(preds)

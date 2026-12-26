@@ -65,6 +65,8 @@ from frontrun._sql_parsing import (
     LockIntent,
     SqlAccessResult,
     TxOp,
+    _extract_single_insert_table,
+    _extract_single_update_table,
     parse_sql_access,
 )
 from frontrun._sql_patch_registry import CONNECT_FACTORY_TARGETS, PYTHON_CONNECTION_TARGETS, PYTHON_CURSOR_TARGETS
@@ -128,9 +130,8 @@ __all__ = [
 
 
 # ---------------------------------------------------------------------------
-# INSERT detection regex (used by _intercept_execute for post-INSERT capture).
-# Reuses the same pattern as _sql_parsing._RE_INSERT to extract the table name
-# in a single match, avoiding a redundant parse_sql_access call.
+# Simple prefix regexes retained for backward compatibility (tests/test_sql_parsing.py).
+# Runtime INSERT/UPDATE tracking uses AST-aware helpers in _sql_parsing.py.
 # ---------------------------------------------------------------------------
 
 _RE_INSERT_TABLE = re.compile(
@@ -271,6 +272,7 @@ def _dpor_schedule_and_suppress_sync(
             _release_dpor_row_locks([res for res in acquired if not is_sqlite_write_lock(res)])
         raise
     finally:
+        _clear_active_sql_io_context()
         unsuppress_sync_reporting()
         if _held_sync_turn and after_sync is not None and thread_id is not None:
             after_sync(thread_id)
@@ -625,9 +627,12 @@ def _report_sql_access(
     # database reporting emit a single consolidated set of resources.
     if access.statements and any(stmt.tx_op is not None for stmt in access.statements):
         reported = False
-        last_idx = len(access.statements) - 1
-        for idx, stmt in enumerate(access.statements):
-            stmt_defer = defer_tx_lock_release and idx == last_idx and stmt.tx_op in (TxOp.COMMIT, TxOp.ROLLBACK)
+        seen_tx_end = False
+        for stmt in access.statements:
+            is_tx_end = stmt.tx_op in (TxOp.COMMIT, TxOp.ROLLBACK)
+            if is_tx_end:
+                seen_tx_end = True
+            stmt_defer = defer_tx_lock_release and (is_tx_end or (seen_tx_end and stmt.tx_op is not None))
             if _report_single_sql_access(
                 stmt,
                 operation,
@@ -866,8 +871,8 @@ def _intercept_execute_scoped(
     called.  ROLLBACK clears the buffer.  SAVEPOINTs and ROLLBACK TO SAVEPOINT
     are supported via buffer truncation.
     """
-    insert_match = _RE_INSERT_TABLE.match(operation) if isinstance(operation, str) else None
-    update_match = _RE_UPDATE_TABLE.match(operation) if isinstance(operation, str) else None
+    insert_table = _extract_single_insert_table(operation) if isinstance(operation, str) else None
+    update_table = _extract_single_update_table(operation) if isinstance(operation, str) else None
 
     # Detect autobegin: most DB-API drivers (psycopg2, pymysql) default to
     # autocommit=False, meaning the first statement implicitly starts a
@@ -898,7 +903,6 @@ def _intercept_execute_scoped(
         defer_tx_lock_release=True,
         deferred_tx_end=deferred_tx_end,
     )
-    deferred_tx_op = deferred_tx_end[0] if deferred_tx_end else None
     native = sqlite_connection(self)
     sqlite_write_lock = sqlite_write_lock_for(self, operation)
     statement_row_locks: list[str] = []
@@ -912,8 +916,9 @@ def _intercept_execute_scoped(
                 result = original_method(self, operation, **call_kwargs)
             else:
                 result = original_method(self, operation)
-            if deferred_tx_op is not None:
-                _apply_tx_op_after_success(deferred_tx_op, _connection_for_db_object(self))
+            conn_obj = _connection_for_db_object(self)
+            for tx_op in deferred_tx_end:
+                _apply_tx_op_after_success(tx_op, conn_obj)
         finally:
             settle_sqlite_write_lock(native, statement_row_locks)
         return result
@@ -928,7 +933,7 @@ def _intercept_execute_scoped(
             paramstyle,
             execute,
             statement_row_locks,
-            release_row_locks_on_error=deferred_tx_op is None,
+            release_row_locks_on_error=not deferred_tx_end,
         )
 
     result = _execute_with_retry(attempt)
@@ -943,21 +948,21 @@ def _intercept_execute_scoped(
     # execute before either INSERT (the UPDATE-INSERT phantom race pattern).
     # PostgreSQL reports matched rows. MySQL reports changed rows by default,
     # so zero there does not prove that no row matched and took a lock.
-    if update_match is not None and reported and statement_row_locks and _is_postgresql_db_object(self):
+    if update_table is not None and reported and statement_row_locks and _is_postgresql_db_object(self):
         rowcount = getattr(self, "rowcount", -1)
         if rowcount == 0:
             _release_dpor_row_locks(statement_row_locks)
 
     # Post-INSERT: capture lastrowid and record indexical alias
-    if insert_match is not None and reported:
+    if insert_table is not None and reported:
         if not is_executemany:
-            _capture_insert_id(self, insert_match.group(1))
+            _capture_insert_id(self, insert_table)
         else:
             # executemany INSERT assigns one ID per row, but ``lastrowid`` only
             # exposes the final row's ID — the per-row IDs cannot be captured.
             # Record the table as uncaptured so the nondeterminism guard still
             # fires for this path instead of silently passing (finding 10e).
-            _record_uncaptured_insert(self, insert_match.group(1))
+            _record_uncaptured_insert(self, insert_table)
 
     return result
 
@@ -1435,16 +1440,18 @@ def patch_sql() -> None:
                         _ssr()
                         try:
                             _was_autocommit = conn.autocommit
-                            conn.autocommit = True
-                            _lt_cur = default_cursor_cls(conn)
                             try:
-                                _lock_timeout_sql = f"SET lock_timeout = '{int(_lock_timeout_ms)}ms'"
-                                suppress_sql_write("BEGIN")
-                                suppress_sql_write(_lock_timeout_sql)
-                                _lt_cur.execute(_lock_timeout_sql)
+                                conn.autocommit = True
+                                _lt_cur = default_cursor_cls(conn)
+                                try:
+                                    _lock_timeout_sql = f"SET lock_timeout = '{int(_lock_timeout_ms)}ms'"
+                                    suppress_sql_write("BEGIN")
+                                    suppress_sql_write(_lock_timeout_sql)
+                                    _lt_cur.execute(_lock_timeout_sql)
+                                finally:
+                                    _lt_cur.close()
                             finally:
-                                _lt_cur.close()
-                            conn.autocommit = _was_autocommit
+                                conn.autocommit = _was_autocommit
                         finally:
                             _usr()
                     return conn

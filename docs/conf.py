@@ -113,6 +113,9 @@ def _generate_dpor_example_reports(app: Any) -> None:
     static_dir = os.path.join(os.path.dirname(__file__), "_static")
     examples_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "examples"))
 
+    for stale in Path(static_dir).glob("dpor_*.html"):
+        stale.unlink(missing_ok=True)
+
     _run_example(
         os.path.join(examples_dir, "dpor_bank_transfer.py"),
         os.path.join(static_dir, "dpor_bank_transfer.html"),

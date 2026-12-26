@@ -176,15 +176,20 @@ class _ConditionLock:
     ``current_step``.
     """
 
-    def __init__(self, condition: Any) -> None:
+    def __init__(self, condition: Any, coordinator: ThreadCoordinator | None = None) -> None:
         self._condition = condition
+        self._coordinator = coordinator
         self._owner: int | None = None
 
     def acquire(self) -> bool:
         tid = threading.get_ident()
         with self._condition:
             while self._owner is not None and self._owner != tid:
+                if self._coordinator is not None and self._coordinator.error is not None:
+                    raise self._coordinator.error
                 self._condition.wait()
+            if self._coordinator is not None and self._coordinator.error is not None:
+                raise self._coordinator.error
             self._owner = tid
             return True
 
@@ -221,7 +226,7 @@ class ThreadCoordinator:
         # markers, replicating GIL-like serialization needed on free-threaded
         # Python where threads truly run in parallel. Shares ``self.condition``
         # to eliminate lock-order inversions with ``wait_for_turn`` / ``report_error``.
-        self._execution_lock = _ConditionLock(self.condition)
+        self._execution_lock = _ConditionLock(self.condition, coordinator=self)
 
     def _acquire_execution_lock_locked(self, tid: int) -> bool:
         """Wait for ``_execution_lock`` while holding ``self.condition``.

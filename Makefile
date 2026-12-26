@@ -10,10 +10,10 @@ PYTEST_ARGS?=--tb=short -v
 VENV_BIN := .venv-3.14/bin/
 
 # Rust source files in dpor crate (PyO3 extension)
-DPOR_RUST_SOURCES := $(wildcard crates/dpor/src/*.rs) crates/dpor/Cargo.toml Cargo.toml
+DPOR_RUST_SOURCES := $(wildcard crates/dpor/src/*.rs) crates/dpor/Cargo.toml Cargo.toml Cargo.lock
 
 # Rust source files in io crate (LD_PRELOAD library)
-IO_RUST_SOURCES := $(wildcard crates/io/src/*.rs) crates/io/Cargo.toml Cargo.toml
+IO_RUST_SOURCES := $(wildcard crates/io/src/*.rs) crates/io/Cargo.toml crates/io/Cargo.lock Cargo.toml
 
 # Use local caches for sandboxed environments
 export CARGO_HOME := $(CURDIR)/.cargo-cache
@@ -36,7 +36,7 @@ export UV_CACHE_DIR := $(CURDIR)/.uv-cache
 # Uses maturin to compile the PyO3 extension module and install it into
 # the version-specific virtualenv. Rebuilds when Rust source files change.
 build-dpor-%: .venv-%/activate $(DPOR_RUST_SOURCES)
-	uv pip install maturin --python=$(CURDIR)/.venv-$*/bin/python
+	uv pip install "maturin>=1.15,<2.0" --python=$(CURDIR)/.venv-$*/bin/python
 	VIRTUAL_ENV=$(CURDIR)/.venv-$* $(CURDIR)/.venv-$*/bin/maturin develop --release
 
 # Build the LD_PRELOAD I/O interception library (pure Rust cdylib, no Python).
@@ -98,8 +98,8 @@ rebuild:
 	@bash scripts/rebuild.sh
 
 lint: default-venv
-	$(VENV_BIN)ruff check frontrun tests
-	$(VENV_BIN)ruff format --check frontrun tests
+	$(VENV_BIN)ruff check frontrun tests build_backend.py scripts docs/conf.py
+	$(VENV_BIN)ruff format --check frontrun tests build_backend.py scripts docs/conf.py
 
 type-check: default-venv
 	$(VENV_BIN)pyright

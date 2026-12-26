@@ -142,12 +142,12 @@ def _compile_preload_library() -> None:
         _warn(f"crates/io sources not found at {_IO_MANIFEST}; skipping preload library build")
         return
 
-    _remove_stale_preload_libraries()
-
     cargo = shutil.which("cargo")
     if cargo is None:
         _warn("cargo not found on PATH; wheel will ship without the preload library")
         return
+
+    _remove_stale_preload_libraries()
 
     try:
         subprocess.run(

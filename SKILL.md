@@ -137,12 +137,15 @@ result = frontrun.explore(
 )
 print(f"Property holds: {result.property_holds}")
 print(f"Explored {result.num_explored} interleavings")
-if not result.property_holds:
+if result.property_holds is False:
     print(result.explanation)            # interleaved source-line trace
+elif result.property_holds is None:
+    print(f"Inconclusive: {result.explanation}")
 ```
 
 In a test, prefer `result.assert_holds()` over manual asserts — it raises
-`AssertionError` with the full race explanation on failure:
+`AssertionError` with the full race explanation on failure and
+`InconclusiveExploration` when the verdict is inconclusive (`property_holds=None`):
 
 ```python
 def test_increment_is_atomic():
@@ -253,7 +256,8 @@ working around the error:
 | Options | Apply to |
 |---------|----------|
 | `max_executions`, `preemption_bound`, `max_branches`, `stop_on_first`, `lock_timeout` | DPOR only |
-| `search`, `track_dunder_dict_accesses` | sync DPOR only |
+| `search` | sync DPOR and process execution only |
+| `track_dunder_dict_accesses` | sync DPOR only |
 | `max_attempts`, `max_ops`, `seed` | random only |
 | `debug` | sync random only |
 | `detect_sql` | async workers only |

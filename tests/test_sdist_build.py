@@ -158,6 +158,8 @@ def test_sdist_contains_io_crate_sources(tmp_path: Path) -> None:
         return any(name.endswith(suffix) for name in names)
 
     assert _has("crates/io/Cargo.toml"), f"crates/io/Cargo.toml missing from sdist: {names}"
+    assert _has("crates/io/Cargo.lock"), f"crates/io/Cargo.lock missing from sdist: {names}"
+    assert _has("build_backend.py"), f"build_backend.py missing from sdist: {names}"
     assert any("crates/io/src/" in name and name.endswith(".rs") for name in names), (
         f"crates/io Rust sources missing from sdist: {names}"
     )

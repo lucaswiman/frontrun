@@ -229,6 +229,8 @@ def _handle_tx_op(reporter: Any, tx: Any, *, release_locks: bool = True) -> None
     """
     store = tx_store()
     if tx is TxOp.BEGIN:
+        if getattr(store, "_in_transaction", False):
+            return
         store._in_transaction = True
         store._is_autobegin = False
         store._tx_buffer = []
@@ -261,8 +263,10 @@ def _handle_tx_op(reporter: Any, tx: Any, *, release_locks: bool = True) -> None
                 del stack[match_idx + 1 :]
                 _sync_savepoint_dict(store, stack)
                 if release_locks:
+                    from frontrun._sql_sqlite_write_lock import is_sqlite_write_lock
+
                     current_held: set[str] = getattr(store, "_held_row_locks", set())
-                    post_sp_locks = sorted(current_held - held_snapshot)
+                    post_sp_locks = [r for r in sorted(current_held - held_snapshot) if not is_sqlite_write_lock(r)]
                     if post_sp_locks:
                         _release_dpor_row_locks(post_sp_locks)
         else:  # "release"
@@ -330,6 +334,8 @@ def reset_connection_state() -> None:
     transaction is active (it's a no-op in that case).
     """
     store = tx_store()
+    if hasattr(store, "_sqlite_write_locks"):
+        delattr(store, "_sqlite_write_locks")
     if getattr(store, "_held_row_locks", None):
         _release_dpor_row_locks()
     for attr in (
@@ -341,6 +347,7 @@ def reset_connection_state() -> None:
         "_pending_row_locks",
         "_held_row_locks",
         "_tx_connection",
+        "_sqlite_write_locks",
     ):
         if hasattr(store, attr):
             delattr(store, attr)

@@ -37,9 +37,9 @@ def _safe(thunk: Callable[[], None]) -> None:
 def _connected_proxy(socket_path: str, worker_id: int) -> Generator[tuple[SchedulerProxy, socket.socket]]:
     """Connect to the coordinator, announce the worker id, and clean up on exit."""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.connect(socket_path)
-    proxy = SchedulerProxy(sock, worker_id)
     try:
+        sock.connect(socket_path)
+        proxy = SchedulerProxy(sock, worker_id)
         proxy.hello()
         yield proxy, sock
     finally:
@@ -116,7 +116,18 @@ def _serve_persistent(
             if msg is None or msg.get("t") == proto.SHUTDOWN:
                 break
             if msg.get("t") != proto.ITER_START:
-                continue
+                _safe(
+                    lambda m=msg: proto.send_msg(
+                        sock,
+                        {
+                            "t": proto.ERROR,
+                            "w": worker_id,
+                            "msg": f"unexpected control frame in persistent worker: {m!r}",
+                            "fatal": True,
+                        },
+                    )
+                )
+                break
             iteration_message = msg
 
             def iteration(iter_proxy: SchedulerProxy) -> None:

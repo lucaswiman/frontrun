@@ -21,6 +21,9 @@ worker callables and ``setup()`` state with `dill
 The lower-level ``frontrun.explore_processes()`` entry point uses importable
 module targets and JSON-serialisable arguments, so it does not require dill.
 
+Other optional extras include ``sql`` (``sqlglot`` for semantic SQL conflict
+parsing) and ``sql-async`` (``aiosqlite`` for async SQLite support).
+
 CLI Setup
 ----------
 

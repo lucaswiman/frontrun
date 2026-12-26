@@ -33,8 +33,12 @@ def _open_fresh_connection(connections: Any, db_alias: str, lock_timeout: int | 
         conn.ensure_connection()
         vendor = getattr(conn, "vendor", None)
         if lock_timeout is not None and (not isinstance(vendor, str) or vendor == "postgresql"):
+            from frontrun._sql_endpoint_suppression import suppress_sql_write
+
+            lock_timeout_sql = f"SET lock_timeout = '{int(lock_timeout)}ms'"
+            suppress_sql_write(lock_timeout_sql)
             with conn.cursor() as cursor:
-                cursor.execute(f"SET lock_timeout = '{int(lock_timeout)}ms'")
+                cursor.execute(lock_timeout_sql)
     except BaseException:
         conn.close()
         raise
@@ -82,17 +86,31 @@ def wrap_async_task(
 
     async def wrapper(state: T) -> None:
         try:
-            from asgiref.sync import sync_to_async  # type: ignore[import-not-found]
+            import asgiref.sync as asgiref_sync  # type: ignore[import-not-found]
         except ImportError:
             with _fresh_connection(connections, db_alias, lock_timeout):
                 await fn(state)
             return
 
-        await sync_to_async(_open_fresh_connection, thread_sensitive=True)(connections, db_alias, lock_timeout)
-        try:
-            await fn(state)
-        finally:
-            await sync_to_async(_close_connection, thread_sensitive=True)(connections, db_alias)
+        sync_to_async = asgiref_sync.sync_to_async
+        thread_sensitive_ctx = getattr(asgiref_sync, "ThreadSensitiveContext", None)
+        if thread_sensitive_ctx is not None:
+            # Isolate each async task in its own ThreadSensitiveContext so
+            # _open_fresh_connection, fn(state)'s sync_to_async / async ORM calls,
+            # and _close_connection all run on the same per-task dedicated thread
+            # without clobbering concurrent tasks' thread-local connections.
+            async with thread_sensitive_ctx():
+                await sync_to_async(_open_fresh_connection)(connections, db_alias, lock_timeout)
+                try:
+                    await fn(state)
+                finally:
+                    await sync_to_async(_close_connection)(connections, db_alias)
+        else:
+            await sync_to_async(_open_fresh_connection, thread_sensitive=False)(connections, db_alias, lock_timeout)
+            try:
+                await fn(state)
+            finally:
+                await sync_to_async(_close_connection, thread_sensitive=False)(connections, db_alias)
 
     return wrapper
 

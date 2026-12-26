@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -929,7 +930,7 @@ class TestDporPathCountSerialized:
             )
         )
         # If DPOR deadlocked, skip — known limitation with asyncio.Lock
-        if not result.property_holds and result.explanation and "Deadlock" in result.explanation:
+        if result.property_holds is False and result.explanation and "Deadlock" in result.explanation:
             pytest.skip("asyncio.Lock deadlocked under DPOR — known limitation")
         assert result.property_holds, result.explanation
         # I/O-level conflict analysis (report_io_access) ignores lock
@@ -995,20 +996,28 @@ class TestRedisIdentityAliases:
 class TestRedisUnixSocketIdentity:
     """A unix-socket client and a TCP client to one server must share resources."""
 
-    _UNIX_PORT = int(os.environ.get("REDIS_PORT_UNIX", "16398"))
+    @staticmethod
+    def _pick_port() -> int:
+        env_port = os.environ.get("REDIS_PORT_UNIX")
+        if env_port:
+            return int(env_port)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
 
     @pytest.fixture
     def unix_socket_server(self):
         """Spawn a dedicated redis-server listening on both TCP and a unix socket."""
         if not shutil.which("redis-server"):
             pytest.skip("redis-server not installed")
+        port = self._pick_port()
         tmpdir = tempfile.mkdtemp(prefix="fr-redis-")  # short path: AF_UNIX limit
         sock_path = os.path.join(tmpdir, "redis.sock")
         proc = subprocess.Popen(
             [
                 "redis-server",
                 "--port",
-                str(self._UNIX_PORT),
+                str(port),
                 "--unixsocket",
                 sock_path,
                 "--save",
@@ -1034,7 +1043,7 @@ class TestRedisUnixSocketIdentity:
             pytest.skip("could not start a unix-socket redis-server")
         finally:
             client.close()
-        yield sock_path, self._UNIX_PORT
+        yield sock_path, port
         proc.terminate()
         proc.wait()
         shutil.rmtree(tmpdir, ignore_errors=True)

@@ -13,7 +13,7 @@ def certified_pass(result: InterleavingResult, cap: int) -> bool:
 
 def found_counterexample(result: InterleavingResult) -> bool:
     """Recognize a constructive failure, rather than merely a false flag."""
-    return not result.property_holds and result.counterexample is not None
+    return result.property_holds is False and result.counterexample is not None
 
 
 def assert_failure_evidence(result: InterleavingResult, label: str, spec: Any, *, require_failures: bool) -> None:

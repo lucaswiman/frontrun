@@ -110,6 +110,9 @@ def bind_coordination_listener(
     return listener
 
 
+_VALID_ACCESS_KINDS = frozenset({"read", "write", "weak_write", "weak_read"})
+
+
 def accept_hello(listener: socket.socket, timeout: float) -> tuple[socket.socket, int]:
     """Accept one worker connection and read its HELLO frame, returning (sock, worker_id).
 
@@ -122,7 +125,6 @@ def accept_hello(listener: socket.socket, timeout: float) -> tuple[socket.socket
     if remaining <= 0:
         sock.close()
         raise TimeoutError("worker connected after the HELLO deadline")
-    sock.settimeout(remaining)
     # A worker can connect and then die (crash/OOM/os._exit) or send garbage
     # before its HELLO.  Treat that as a *connection* failure (OSError, which
     # accept_hello_live and the coordinators already catch and route through
@@ -130,6 +132,7 @@ def accept_hello(listener: socket.socket, timeout: float) -> tuple[socket.socket
     # explore().  Always close the accepted socket on the error path so the fd
     # is not leaked.
     try:
+        sock.settimeout(remaining)
         hello = proto.recv_msg(sock)
     except BaseException:
         sock.close()
@@ -137,19 +140,23 @@ def accept_hello(listener: socket.socket, timeout: float) -> tuple[socket.socket
     if hello is None or hello.get("t") != proto.HELLO or "w" not in hello:
         sock.close()
         raise OSError(f"expected HELLO frame, got {hello!r}")
-    try:
-        worker_id = int(hello["w"])
-    except (TypeError, ValueError):
-        # A non-integer id must be a connection failure (OSError, which the
-        # coordinators catch and structure), not a bare ValueError escaping
-        # explore() with the accepted socket leaked.
+    raw_w = hello["w"]
+    if not isinstance(raw_w, int) or isinstance(raw_w, bool):
+        # A non-integer (or bool/float) id must be a connection failure
+        # (OSError, which the coordinators catch and structure), not a silently
+        # truncated int or bare ValueError escaping explore() with the socket leaked.
         sock.close()
-        raise OSError(f"HELLO frame carries a non-integer worker id: {hello!r}") from None
+        raise OSError(f"HELLO frame carries a non-integer worker id: {hello!r}")
+    worker_id = raw_w
     # ``remaining`` is only the shared accept + HELLO handshake budget.  Once
     # the handshake succeeds, later protocol frames get the caller's full
     # per-frame silence budget; otherwise a slow connect permanently shortens
     # every statement's effective deadlock timeout on the exhaustive path.
-    sock.settimeout(timeout)
+    try:
+        sock.settimeout(timeout)
+    except BaseException:
+        sock.close()
+        raise
     return sock, worker_id
 
 
@@ -205,8 +212,11 @@ def accept_hello_live(
                     sock.close()
                     raise
                 return sock, worker_id
-            except (TimeoutError, OSError):
+            except TimeoutError:
                 # accept() or the remaining shared HELLO budget timed out.
+                # Non-timeout OSErrors (malformed/oversized/non-HELLO frames)
+                # propagate immediately so they fail with their descriptive
+                # error instead of spinning for the full connect budget.
                 # any_exited / all_exited are non-destructive; the stderr-reading
                 # diagnose() is left for the failure path so it is not consumed
                 # here.
@@ -602,9 +612,9 @@ class CrossProcessCoordinator:
             except TimeoutError:
                 # The socket is still open but silent past deadlock_timeout:
                 # the worker is alive but slow/blocked, NOT disconnected.
-                # Record that distinctly so _run_once can diagnose
-                # failure_kind="timeout" (with raise-deadlock_timeout advice)
-                # instead of a misleading "worker disconnected" worker_error.
+                # Record that distinctly so _run_once returns an inconclusive
+                # result (ok=None, with raise-deadlock_timeout advice) instead
+                # of a misleading "worker disconnected" worker_error.
                 conn.done = True
                 conn.pending = None
                 conn.timed_out = True
@@ -623,14 +633,23 @@ class CrossProcessCoordinator:
             if kind == proto.ACCESS:
                 rid = msg.get("rid")
                 access_kind = msg.get("kind")
-                if not isinstance(rid, str) or not isinstance(access_kind, str):
+                if (
+                    not isinstance(rid, str)
+                    or not isinstance(access_kind, str)
+                    or access_kind not in _VALID_ACCESS_KINDS
+                ):
                     self._fail_malformed(conn, msg, registry)
                     return
                 accesses.append((conn.worker_id, rid, access_kind))
             elif kind == proto.RELEASE_LOCKS:
-                registry.pop(conn.worker_id, None, msg.get("res"))
+                res = msg.get("res")
+                if res is not None and not (isinstance(res, list) and all(isinstance(r, str) for r in res)):
+                    self._fail_malformed(conn, msg, registry)
+                    return
+                registry.pop(conn.worker_id, None, res)
             elif kind == proto.ACQUIRE_LOCKS:
-                if not isinstance(msg.get("res"), list):
+                res = msg.get("res")
+                if not (isinstance(res, list) and all(isinstance(r, str) for r in res)):
                     self._fail_malformed(conn, msg, registry)
                     return
                 conn.pending = msg

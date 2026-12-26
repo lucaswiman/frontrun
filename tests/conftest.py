@@ -111,16 +111,25 @@ def redis_port():
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    time.sleep(0.5)
-    r = redis_lib.Redis(port=_REDIS_PORT)
-    try:
-        r.ping()
-    except redis_lib.ConnectionError:
-        proc.kill()
-        proc.wait(timeout=5)
+    deadline = time.monotonic() + 5.0
+    ready = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            break
+        r = redis_lib.Redis(port=_REDIS_PORT)
+        try:
+            r.ping()
+            ready = True
+            break
+        except redis_lib.ConnectionError:
+            time.sleep(0.05)
+        finally:
+            r.close()
+    if not ready:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
         pytest.skip("Could not start redis-server")
-    finally:
-        r.close()
     yield _REDIS_PORT
     proc.terminate()
     proc.wait(timeout=5)

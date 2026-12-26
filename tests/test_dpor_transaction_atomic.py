@@ -199,7 +199,7 @@ class TestDporTransactionReproduction:
             preemption_bound=2,
         )
 
-        if not result.property_holds:
+        if result.property_holds is False:
             assert result.reproduction_successes > 0, (
                 f"DPOR found the race but reproduction failed: "
                 f"{result.reproduction_successes}/{result.reproduction_attempts}. "

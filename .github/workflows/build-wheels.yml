@@ -17,15 +17,27 @@ jobs:
   sdist:
     name: Source distribution
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
       - name: Inject release version
         if: inputs.version != ''
-        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          sed "s/^version = .*/version = \"${{ inputs.version }}\"/" Cargo.toml > Cargo.toml.tmp
-          mv Cargo.toml.tmp Cargo.toml
+          python3 -c '
+          import os, pathlib, re, sys
+          version = os.environ["RELEASE_VERSION"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?", version):
+              sys.exit(f"Invalid release version: {version!r}")
+          p = pathlib.Path("Cargo.toml")
+          text = p.read_text(encoding="utf-8")
+          new_text, count = re.subn(r"^version = .*", f"version = \"{version}\"", text, count=1, flags=re.MULTILINE)
+          if count != 1:
+              sys.exit("Failed to locate version line in Cargo.toml")
+          p.write_text(new_text, encoding="utf-8")
+          '
 
       - uses: PyO3/maturin-action@v1
         with:
@@ -40,6 +52,7 @@ jobs:
   wheels:
     name: "${{ matrix.label }}"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -52,10 +65,21 @@ jobs:
 
       - name: Inject release version
         if: inputs.version != ''
-        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          sed "s/^version = .*/version = \"${{ inputs.version }}\"/" Cargo.toml > Cargo.toml.tmp
-          mv Cargo.toml.tmp Cargo.toml
+          python3 -c '
+          import os, pathlib, re, sys
+          version = os.environ["RELEASE_VERSION"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?", version):
+              sys.exit(f"Invalid release version: {version!r}")
+          p = pathlib.Path("Cargo.toml")
+          text = p.read_text(encoding="utf-8")
+          new_text, count = re.subn(r"^version = .*", f"version = \"{version}\"", text, count=1, flags=re.MULTILINE)
+          if count != 1:
+              sys.exit("Failed to locate version line in Cargo.toml")
+          p.write_text(new_text, encoding="utf-8")
+          '
 
       - name: Set up Rust
         if: runner.os != 'Linux'
@@ -64,6 +88,7 @@ jobs:
       - name: Build I/O interception library (macOS)
         if: runner.os == 'macOS'
         run: |
+          rm -f frontrun/libfrontrun_io.*
           cargo build --release --manifest-path crates/io/Cargo.toml
           cp crates/io/target/release/libfrontrun_io.dylib frontrun/libfrontrun_io.dylib
 
@@ -80,9 +105,18 @@ jobs:
           manylinux: auto
           before-script-linux: |
             manylinux-interpreters ensure cp315-cp315
+            rm -f frontrun/libfrontrun_io.*
             cargo build --release --manifest-path crates/io/Cargo.toml
-            cp crates/io/target/release/libfrontrun_io.so frontrun/libfrontrun_io.so 2>/dev/null || \
-              cp crates/io/target/*/release/libfrontrun_io.so frontrun/libfrontrun_io.so
+            if [ -f crates/io/target/release/libfrontrun_io.so ]; then
+              cp crates/io/target/release/libfrontrun_io.so frontrun/libfrontrun_io.so
+            else
+              lib=$(find crates/io/target -maxdepth 3 -path '*/release/libfrontrun_io.so' -print -quit)
+              if [ -z "$lib" ]; then
+                echo "error: crates/io build did not produce libfrontrun_io.so" >&2
+                exit 1
+              fi
+              cp "$lib" frontrun/libfrontrun_io.so
+            fi
 
       - name: Build wheels (free-threaded)
         uses: PyO3/maturin-action@v1
@@ -96,9 +130,10 @@ jobs:
           manylinux: auto
           before-script-linux: |
             manylinux-interpreters ensure cp314-cp314t cp315-cp315t
-            cargo build --release --manifest-path crates/io/Cargo.toml
-            cp crates/io/target/release/libfrontrun_io.so frontrun/libfrontrun_io.so 2>/dev/null || \
-              cp crates/io/target/*/release/libfrontrun_io.so frontrun/libfrontrun_io.so
+            if [ ! -f frontrun/libfrontrun_io.so ]; then
+              echo "error: frontrun/libfrontrun_io.so missing from prior build step" >&2
+              exit 1
+            fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -108,6 +143,7 @@ jobs:
   macos-python315:
     name: "macOS aarch64 (Python ${{ matrix.python-version }})"
     runs-on: macos-15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -117,10 +153,21 @@ jobs:
 
       - name: Inject release version
         if: inputs.version != ''
-        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          sed "s/^version = .*/version = \"${{ inputs.version }}\"/" Cargo.toml > Cargo.toml.tmp
-          mv Cargo.toml.tmp Cargo.toml
+          python3 -c '
+          import os, pathlib, re, sys
+          version = os.environ["RELEASE_VERSION"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?", version):
+              sys.exit(f"Invalid release version: {version!r}")
+          p = pathlib.Path("Cargo.toml")
+          text = p.read_text(encoding="utf-8")
+          new_text, count = re.subn(r"^version = .*", f"version = \"{version}\"", text, count=1, flags=re.MULTILINE)
+          if count != 1:
+              sys.exit("Failed to locate version line in Cargo.toml")
+          p.write_text(new_text, encoding="utf-8")
+          '
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -131,6 +178,7 @@ jobs:
 
       - name: Build I/O interception library
         run: |
+          rm -f frontrun/libfrontrun_io.*
           cargo build --release --manifest-path crates/io/Cargo.toml
           cp crates/io/target/release/libfrontrun_io.dylib frontrun/libfrontrun_io.dylib
 

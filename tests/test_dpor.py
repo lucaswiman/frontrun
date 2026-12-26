@@ -844,12 +844,12 @@ class TestExploreDpor:
         )
 
         assert isinstance(result, InterleavingResult)
-        assert isinstance(result.property_holds, bool)
+        assert result.property_holds is False
         assert isinstance(result.num_explored, int)
         assert result.num_explored >= 1
-        if not result.property_holds:
-            assert result.counterexample is not None
-            assert isinstance(result.failures, list)
+        assert result.counterexample is not None
+        assert isinstance(result.failures, list)
+        assert len(result.failures) >= 1
 
     def test_augmented_assignment_bug(self) -> None:
         """The += pattern should be detected by the shadow stack."""

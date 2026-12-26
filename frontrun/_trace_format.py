@@ -291,15 +291,17 @@ def deduplicate_to_source_lines(events: list[TraceEvent]) -> list[SourceLineEven
             if last.access_type != ev.access_type and ev.access_type is not None:
                 if last.access_type is None:
                     last.access_type = ev.access_type
-                elif last.access_type == "read" and ev.access_type == "write":
+                elif last.access_type == "read" and ev.access_type in ("write", "read+write"):
                     last.access_type = "read+write"
-                elif last.access_type == "write" and ev.access_type == "read":
+                elif last.access_type == "write" and ev.access_type in ("read", "read+write"):
                     last.access_type = "read+write"
-            # Prefer more specific attr info
+            # Prefer more specific attr/detail info
             if ev.attr_name is not None and last.attr_name is None:
                 last.attr_name = ev.attr_name
             if ev.obj_type_name is not None and last.obj_type_name is None:
                 last.obj_type_name = ev.obj_type_name
+            if ev.detail is not None and last.detail is None:
+                last.detail = ev.detail
             last.opcodes.extend(ev_opcodes)
         else:
             source_line = linecache.getline(ev.filename, ev.lineno).strip()
@@ -397,14 +399,15 @@ def classify_conflict(events: list[SourceLineEvent]) -> ConflictInfo:
                     writes_start = min(w_a, w_b)
                     if r_a < writes_start and r_b < writes_start:
                         if is_io:
-                            io_fallback = io_fallback or ConflictInfo(
-                                pattern="lost_update",
-                                summary=(
-                                    f"Lost update via database I/O: threads {t_a} and {t_b} "
-                                    f"both queried {attr_display} before either committed."
-                                ),
-                                attr_name=attr_name,
-                            )
+                            if io_fallback is None or io_fallback.pattern != "lost_update":
+                                io_fallback = ConflictInfo(
+                                    pattern="lost_update",
+                                    summary=(
+                                        f"Lost update via database I/O: threads {t_a} and {t_b} "
+                                        f"both queried {attr_display} before either committed."
+                                    ),
+                                    attr_name=attr_name,
+                                )
                         else:
                             return ConflictInfo(
                                 pattern="lost_update",
@@ -528,11 +531,18 @@ def _merge_consecutive(events: list[SourceLineEvent]) -> list[SourceLineEvent]:
     result: list[SourceLineEvent] = [replace(events[0], opcodes=list(events[0].opcodes))]
     for ev in events[1:]:
         prev = result[-1]
-        if ev.thread_id == prev.thread_id and ev.lineno == prev.lineno and ev.filename == prev.filename:
+        if (
+            ev.thread_id == prev.thread_id
+            and ev.lineno == prev.lineno
+            and ev.filename == prev.filename
+            and (ev.obj_type_name, ev.attr_name) == (prev.obj_type_name, prev.attr_name)
+        ):
             if ev.access_type in ("write", "read+write") and prev.access_type == "read":
                 prev.access_type = "read+write"
             elif ev.access_type in ("read", "read+write") and prev.access_type == "write":
                 prev.access_type = "read+write"
+            if ev.detail is not None and prev.detail is None:
+                prev.detail = ev.detail
             prev.opcodes.extend(ev.opcodes)
         else:
             result.append(replace(ev, opcodes=list(ev.opcodes)))

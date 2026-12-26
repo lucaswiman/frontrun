@@ -253,7 +253,7 @@ Instead of writing ``assert result.property_holds, result.explanation`` after
 every exploration call, use the convenience helper :meth:`InterleavingResult.assert_holds`::
 
    result = frontrun.explore(setup=setup, workers=[thread1, thread2], invariant=invariant)
-   result.assert_holds()  # raises AssertionError with explanation on failure
+   result.assert_holds()  # raises AssertionError on failure, InconclusiveExploration if inconclusive
 
 An optional ``msg_prefix`` is prepended to the explanation, which is handy
 when multiple assertions appear in one test::

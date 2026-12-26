@@ -705,7 +705,8 @@ def test_condition_lock_acquire_wakes_on_report_error() -> None:
         assert entered.wait(timeout=1.0)
         time.sleep(0.05)  # let waiter enter condition.wait()
         coord.report_error(RuntimeError("boom"))
-        finished.wait(timeout=1.0)
+        assert finished.wait(timeout=1.0), "_ConditionLock.acquire() stayed blocked after coordinator.report_error()"
+        t.join(timeout=1.0)
         assert not t.is_alive(), "_ConditionLock.acquire() stayed blocked after coordinator.report_error()"
     finally:
         coord._execution_lock.release()

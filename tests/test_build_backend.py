@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,7 +39,7 @@ def test_build_backend_resolves_cargo_target_dir_and_build_target(
 
     def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         if "metadata" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, stdout=f'{{"target_directory": "{custom_target_dir}"}}')
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"target_directory": str(custom_target_dir)}))
         built_lib.write_bytes(b"fresh-elf")
         return subprocess.CompletedProcess(cmd, 0, stdout="")
 

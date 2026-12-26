@@ -26,6 +26,7 @@ from frontrun._redis_client import (
     _record_client_select_candidate,
     _report_pipeline_commands,
     _suppress_endpoint_io,
+    suppress_redis_endpoint,
 )
 from frontrun._redis_patch_registry import ASYNC_REDIS_TARGETS
 
@@ -83,6 +84,7 @@ async def _intercept_execute_command_async(
     **kwargs: Any,
 ) -> Any:
     """Async version of ``_intercept_execute_command``."""
+    suppress_redis_endpoint(self)
     parsed = _parse_and_report_execute_command(args, self)
     if parsed is None:
         return await original_method(self, *args, **kwargs)
@@ -105,6 +107,7 @@ async def _intercept_pipeline_execute_async(
     **kwargs: Any,
 ) -> Any:
     """Async version of ``_intercept_pipeline_execute``."""
+    suppress_redis_endpoint(self)
     reported = _report_pipeline_commands(self)
     return await _dispatch_async(original_method, self, reported, *args, **kwargs)
 

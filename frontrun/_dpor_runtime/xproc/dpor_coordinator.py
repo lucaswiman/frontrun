@@ -145,6 +145,25 @@ def _teardown_relay_tls(scheduler: DporScheduler, worker_id: int) -> None:
     scheduler._pending_io_by_thread.pop(worker_id, None)
 
 
+_VALID_ACCESS_KINDS = frozenset({"read", "write", "weak_write", "weak_read"})
+
+
+def _is_valid_access_frame(msg: dict[str, Any]) -> bool:
+    rid = msg.get("rid")
+    access_kind = msg.get("kind")
+    return isinstance(rid, str) and isinstance(access_kind, str) and access_kind in _VALID_ACCESS_KINDS
+
+
+def _is_valid_acquire_frame(msg: dict[str, Any]) -> bool:
+    res = msg.get("res")
+    return isinstance(res, list) and all(isinstance(r, str) for r in res)
+
+
+def _is_valid_release_frame(msg: dict[str, Any]) -> bool:
+    res = msg.get("res")
+    return res is None or (isinstance(res, list) and all(isinstance(r, str) for r in res))
+
+
 def _relay_loop(
     scheduler: DporScheduler,
     worker_id: int,
@@ -204,6 +223,13 @@ def _relay_loop(
             accesses.extend(pending_accesses)
         pending_accesses.clear()
 
+    def _fail_protocol(message: str) -> None:
+        with accesses_lock:
+            worker_errors[worker_id] = message
+        report_error = getattr(scheduler, "report_error", None)
+        if callable(report_error):
+            report_error(RuntimeError(message))
+
     try:
         while True:
             try:
@@ -226,7 +252,11 @@ def _relay_loop(
                 msg = None
             if msg is not None:
                 _bump_progress()
-                if msg["t"] == proto.ACCESS:
+                msg_kind = msg.get("t")
+                if msg_kind == proto.ACCESS:
+                    if not _is_valid_access_frame(msg):
+                        _fail_protocol(f"malformed frame {msg!r}")
+                        break
                     # ACCESS frames declare the next operation. Keep the previous
                     # sync turn until the following non-ACCESS boundary so every
                     # access from one SQL/Redis operation is recorded contiguously.
@@ -248,32 +278,59 @@ def _relay_loop(
                             scheduler.engine.register_resource_group(obj_key, group_key)
                         registered_groups.add(obj_key)
                     continue
-            released_row_locks = False
+                if msg_kind == proto.ACQUIRE_LOCKS and not _is_valid_acquire_frame(msg):
+                    _fail_protocol(f"malformed frame {msg!r}")
+                    _reply(sock, False)
+                    break
+                if msg_kind == proto.RELEASE_LOCKS and not _is_valid_release_frame(msg):
+                    _fail_protocol(f"malformed frame {msg!r}")
+                    break
+                if msg_kind in (proto.BEFORE_IO, proto.AFTER_IO) and not isinstance(msg.get("rid"), str):
+                    _fail_protocol(f"malformed frame {msg!r}")
+                    if msg_kind == proto.BEFORE_IO:
+                        _reply(sock, False)
+                    break
             if holding_sync_turn:
-                # The statement the last grant covered has finished executing
-                # (the worker sent its next frame); release the held turn so
-                # the precomputed next worker can run. Holding it through the
-                # driver call mirrors the in-process SQL path
-                # (_sql_cursor._dpor_schedule_and_suppress_sync) and keeps two
-                # workers' real DB calls from overlapping nondeterministically.
-                # ACCESS declarations followed by a new blocking boundary
-                # belong to that *next* transition and must remain pending
-                # until its own grant. Terminal/release boundaries instead
-                # make them trailing accesses of the transition just completed.
+                # The worker owns the sync turn granted by before_sync_retry.
+                # Row-lock acquire/release frames inside a bracketed SQL turn
+                # (REPORT_AND_WAIT -> ACQUIRE_LOCKS/RELEASE_LOCKS -> AFTER_SYNC)
+                # are part of that same atomic operation and must NOT drop the
+                # turn prematurely.
                 next_kind = msg.get("t") if msg is not None else None
+                if next_kind == proto.ACQUIRE_LOCKS:
+                    assert msg is not None
+                    try:
+                        scheduler.acquire_row_locks(worker_id, list(msg["res"]))
+                    except SchedulerAbort:
+                        scheduler.after_sync_retry(worker_id)
+                        holding_sync_turn = False
+                        _reply(sock, False)
+                        break
+                    with scheduler._condition:
+                        aborted = bool(scheduler._finished or scheduler._error is not None)
+                    if aborted:
+                        scheduler.after_sync_retry(worker_id)
+                        holding_sync_turn = False
+                        _reply(sock, False)
+                        break
+                    _bump_progress()
+                    _reply(sock, True)
+                    continue
+                if next_kind == proto.RELEASE_LOCKS:
+                    assert msg is not None
+                    _flush_relay_pending_io(scheduler, worker_id, pending_io)
+                    publish_pending_accesses()
+                    scheduler.release_row_locks(worker_id, msg.get("res"))
+                    continue
+                # The statement the last grant covered has finished executing
+                # (the worker sent AFTER_SYNC, its next blocking boundary, or a
+                # terminal/disconnect); release the held turn so the precomputed
+                # next worker can run. ACCESS declarations followed by a new
+                # blocking boundary belong to that *next* transition and must
+                # remain pending until its own grant.
                 if next_kind not in (proto.REPORT_AND_WAIT, proto.ACQUIRE_LOCKS, proto.BEFORE_IO):
                     _flush_relay_pending_io(scheduler, worker_id, pending_io)
                     publish_pending_accesses()
-                if next_kind == proto.RELEASE_LOCKS:
-                    assert msg is not None
-                    # Match the in-process scheduler: releasing modeled row
-                    # locks is part of the completed physical operation and
-                    # therefore happens while this worker still owns its turn.
-                    # Handing off first opens an OS-race window in which the
-                    # next worker can observe locks that should already be
-                    # released.
-                    scheduler.release_row_locks(worker_id, msg.get("res"))
-                    released_row_locks = True
                 scheduler.after_sync_retry(worker_id)
                 holding_sync_turn = False
             if msg is None:
@@ -303,25 +360,20 @@ def _relay_loop(
                 # thread cannot masquerade as the prior driver's completion.
                 pass
             elif kind == proto.ACQUIRE_LOCKS:
-                # Take and hold the scheduling turn through the modeled row-lock
-                # acquire. A plain report_and_wait() schedules the next worker
-                # before acquire_row_locks() records lock_acquire, letting two
-                # relays race around the acquire and desynchronizing the engine
-                # trace from the executor. before_sync_retry also flushes any
-                # access buffered before this acquire at the worker's own step,
-                # BEFORE acquire_row_locks reports 'lock_acquire' — so it is
-                # recorded with the thread's PRE-lock happens-before rather
-                # than inside the critical section (which would make two
-                # workers' unlocked writes look lock-synchronized and prune
-                # the race).
+                # Unbracketed direct-proxy ACQUIRE_LOCKS: take and hold the
+                # scheduling turn through the modeled row-lock acquire so
+                # buffered accesses flush with the thread's PRE-lock
+                # happens-before before lock_acquire is recorded.
                 if not scheduler.before_sync_retry(worker_id):
                     _reply(sock, False)
                     break
+                holding_sync_turn = True
                 publish_pending_accesses()
                 try:
                     scheduler.acquire_row_locks(worker_id, list(msg["res"]))
                 except SchedulerAbort:
                     scheduler.after_sync_retry(worker_id)
+                    holding_sync_turn = False
                     _reply(sock, False)
                     break
                 # acquire_row_locks() can also return early without raising
@@ -332,16 +384,15 @@ def _relay_loop(
                     aborted = bool(scheduler._finished or scheduler._error is not None)
                 if aborted:
                     scheduler.after_sync_retry(worker_id)
+                    holding_sync_turn = False
                     _reply(sock, False)
                     break
                 # Keep the turn: the worker performs the real (locked) driver
                 # call after this grant; released when its next frame arrives.
                 _bump_progress()
                 _reply(sock, True)
-                holding_sync_turn = True
             elif kind == proto.RELEASE_LOCKS:
-                if not released_row_locks:
-                    scheduler.release_row_locks(worker_id, msg.get("res"))
+                scheduler.release_row_locks(worker_id, msg.get("res"))
             elif kind == proto.BEFORE_IO:
                 rid = msg["rid"]
                 scheduler.before_io(worker_id, rid)
@@ -715,11 +766,15 @@ class DporCrossProcessCoordinator:
                             except OSError:
                                 pass
                         persistent_socks.clear()
-                        worker_set.terminate(persistent_handles, self.deadlock_timeout)
+                        handles_to_terminate = persistent_handles
                         persistent_handles = None
                         persistent_poisoned = False
+                        worker_set.terminate(handles_to_terminate, self.deadlock_timeout)
                     else:
                         exhausted = False
+                        truncation = (
+                            "reused worker became unclean after an incomplete execution and cannot be terminated safely"
+                        )
                         break
             else:
                 # The iterator ended on its own. That is only genuine exhaustion
@@ -748,15 +803,18 @@ class DporCrossProcessCoordinator:
                 truncation=truncation,
             )
         finally:
-            if self.reuse_workers:
-                if persistent_handles is not None:
+            try:
+                if self.reuse_workers and persistent_handles is not None:
+                    handles_to_reap = persistent_handles
+                    persistent_handles = None
                     if persistent_poisoned and isinstance(worker_set, TerminableWorkerSet):
                         for sock in persistent_socks.values():
                             try:
                                 sock.close()
                             except OSError:
                                 pass
-                        worker_set.terminate(persistent_handles, self.deadlock_timeout)
+                        persistent_socks.clear()
+                        worker_set.terminate(handles_to_reap, self.deadlock_timeout)
                     else:
                         for sock in persistent_socks.values():
                             try:
@@ -767,10 +825,16 @@ class DporCrossProcessCoordinator:
                                 sock.close()
                             except OSError:
                                 pass
-                        worker_set.join(persistent_handles, self.deadlock_timeout)
-            uninstall_wait_for_graph()
-            listener.close()
-            self._cleanup_socket()
+                        persistent_socks.clear()
+                        worker_set.join(handles_to_reap, self.deadlock_timeout)
+            finally:
+                try:
+                    uninstall_wait_for_graph()
+                finally:
+                    try:
+                        listener.close()
+                    finally:
+                        self._cleanup_socket()
 
     def _drive_relays(
         self,
@@ -813,7 +877,16 @@ class DporCrossProcessCoordinator:
         pending = list(relays)
         timeout_error: Exception | None = None
         while pending:
-            pending[0].join(timeout=0.05)
+            join_timeout = 0.05
+            if total_deadline is not None:
+                remaining = total_deadline - time.monotonic()
+                if remaining <= 0:
+                    timeout_error = _TotalTimeoutExpiredError(
+                        f"total_timeout={self.total_timeout}s expired while an execution was in flight"
+                    )
+                    break
+                join_timeout = min(join_timeout, remaining)
+            pending[0].join(timeout=join_timeout)
             pending = [t for t in pending if t.is_alive()]
             if not pending:
                 break
@@ -884,9 +957,15 @@ class DporCrossProcessCoordinator:
                     validate_worker_id(wid, self.num_workers, socks_by_id, sock)
                     socks_by_id[wid] = sock
             except _TotalTimeoutExpiredError:
-                # Startup is part of the total search budget.  Retire partial
-                # workers promptly and report clean truncation, not a worker
-                # connection failure.
+                # Startup is part of the total search budget.  Close accepted
+                # sockets first so connected peers unwind immediately, then
+                # retire partial workers and report clean truncation.
+                for s in socks_by_id.values():
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+                socks_by_id.clear()
                 if isinstance(worker_set, TerminableWorkerSet):
                     worker_set.terminate(handles, min(self.deadlock_timeout, 1.0))
                 else:
@@ -938,14 +1017,31 @@ class DporCrossProcessCoordinator:
         completed: set[int] | None = None,
     ) -> None:
         customizer = worker_set if isinstance(worker_set, IterationCustomizer) else None
+        # Build all ITER_START payloads before sending to any worker so a
+        # serialization failure on a later worker cannot leave earlier workers
+        # executing an iteration that never starts.
+        messages: list[tuple[int, socket.socket, dict[str, Any]]] = []
         for wid, sock in socks_by_id.items():
-            if customizer is not None:
-                msg = customizer.iter_start_message(wid)
-            else:
-                msg = {"t": proto.ITER_START}
+            msg = customizer.iter_start_message(wid) if customizer is not None else {"t": proto.ITER_START}
+            messages.append((wid, sock, msg))
+        started: list[tuple[int, socket.socket]] = []
+        for wid, sock, msg in messages:
             try:
                 proto.send_msg(sock, msg)
+                started.append((wid, sock))
             except OSError:
+                # Abort any workers that already received ITER_START so they do
+                # not stay stranded waiting for a GRANT.
+                for started_wid, started_sock in started:
+                    unclean.add(started_wid)
+                    try:
+                        proto.send_msg(started_sock, {"t": proto.ABORT})
+                    except OSError:
+                        pass
+                    try:
+                        started_sock.close()
+                    except OSError:
+                        pass
                 # A persistent worker that failed during bootstrap may have
                 # queued an ERROR frame before closing its read end.
                 try:

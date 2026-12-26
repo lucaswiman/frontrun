@@ -136,20 +136,29 @@ _env_scrub_lock = threading.Lock()
 _TRACEBACK_ERROR_RE = re.compile(r"^[\w.]*\w(Error|Exception)\b")
 
 
+_STDERR_TAIL_BYTES = 65_536
+
+
 def _stderr_last_line(path: str | None) -> str | None:
     """Return the most diagnostic captured stderr line, or ``None`` if unreadable/empty.
 
     Prefers the last line that looks like a traceback's error line — a crashing
     child can print more after its traceback (atexit handlers, multiprocessing
-    teardown chatter) — falling back to the last non-blank line.
+    teardown chatter) — falling back to the last non-blank line. Only the
+    trailing 64 KiB are read so a noisy worker cannot exhaust parent memory.
     """
     if not path:
         return None
     try:
-        with open(path, errors="replace") as fh:
-            text = fh.read().strip()
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - _STDERR_TAIL_BYTES)
+            fh.seek(start, os.SEEK_SET)
+            raw = fh.read()
     except OSError:
         return None
+    text = raw.decode("utf-8", errors="replace").strip()
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return None
