@@ -21,7 +21,8 @@ _ATOMIC_TARGET = "tests.xproc_demo_redis:increment_atomic"
 
 
 @pytest.fixture
-def redis_demo():
+def redis_demo(redis_port: int, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FRONTRUN_XPROC_REDIS_URL", f"redis://127.0.0.1:{redis_port}/0")
     from tests import xproc_demo_redis as mod
 
     try:
@@ -40,7 +41,7 @@ def test_redis_lost_update_found_across_processes(redis_demo) -> None:
         setup=redis_demo.setup,
         invariant=lambda _state: redis_demo.read() == 2,
     )
-    assert not result.ok
+    assert result.ok is False
     assert result.failure_kind == "invariant"
 
 

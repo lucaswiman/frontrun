@@ -210,7 +210,7 @@ def test_simple_check_then_insert_is_found(pg_tables) -> None:
         reproduce_on_failure=0,
     )
 
-    assert not result.property_holds, (
+    assert result.property_holds is False, (
         f"Expected DPOR to find the simple check-then-insert race. num_explored={result.num_explored}"
     )
 
@@ -241,7 +241,7 @@ def test_orm_style_check_then_insert_race(pg_tables) -> None:
         reproduce_on_failure=0,
     )
 
-    assert not result.property_holds, (
+    assert result.property_holds is False, (
         f"DPOR should find the ORM-style check-then-insert race but "
         f"explored {result.num_explored} interleavings without finding it. "
         f"The intermediate SELECT+UPDATE on articles create conflict "

@@ -10,7 +10,7 @@ the number of explored paths and the number of failures.
 
 Usage::
 
-    python examples/dpor_bank_transfer_locked.py [report.html]
+    frontrun python examples/dpor_bank_transfer_locked.py [report.html]
 """
 
 from __future__ import annotations

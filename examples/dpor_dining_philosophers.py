@@ -13,7 +13,7 @@ deadlocking and non-deadlocking schedules in the report.
 
 Usage::
 
-    python examples/dpor_dining_philosophers.py [report.html]
+    frontrun python examples/dpor_dining_philosophers.py [report.html]
 """
 
 from __future__ import annotations

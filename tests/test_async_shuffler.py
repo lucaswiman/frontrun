@@ -273,7 +273,7 @@ def test_explore_finds_counter_race():
             seed=42,
         )
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"Expected to find a race condition, but invariant held across {result.num_explored} interleavings"
         )
         assert result.counterexample is not None
@@ -302,7 +302,7 @@ def test_explore_reports_task_crash_instead_of_propagating():
             seed=1,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.counterexample is not None
         assert result.explanation is not None
         assert "ValueError" in result.explanation
@@ -327,7 +327,7 @@ def test_explore_bank_account_race():
             seed=42,
         )
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"Expected to find lost-update race, but invariant held across {result.num_explored} interleavings"
         )
 
@@ -350,7 +350,7 @@ def test_explore_finds_natural_await_race():
             seed=42,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.counterexample is not None
 
     asyncio.run(_test())
@@ -372,7 +372,7 @@ def test_top_level_explore_async_random_dispatches_to_async_shuffler():
             seed=42,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.counterexample is not None
 
     asyncio.run(_test())
@@ -395,7 +395,7 @@ def test_explore_three_tasks():
             seed=42,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
 
     asyncio.run(_test())
 

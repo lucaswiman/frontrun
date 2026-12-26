@@ -39,8 +39,10 @@ import frontrun
 
 psycopg2 = pytest.importorskip("psycopg2")
 
+pytestmark = pytest.mark.integration
+
 _DB_NAME = os.environ.get("FRONTRUN_TEST_DB", "frontrun_test")
-_DSN = f"dbname={_DB_NAME}"
+_DSN = os.environ.get("DATABASE_URL", f"dbname={_DB_NAME}")
 _TABLE = "autocommit_phantom_replay"
 
 
@@ -119,7 +121,7 @@ class TestAutocommitPhantomReplayReliability:
             reproduce_on_failure=10,
         )
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"DPOR should detect the autocommit UPDATE-then-INSERT phantom race "
             f"but explored {result.num_explored} interleavings without a violation."
         )

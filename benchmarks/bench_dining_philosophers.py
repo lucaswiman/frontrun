@@ -16,7 +16,7 @@ def bench_dining_philosophers_four() -> dict[str, object]:
         def __init__(self) -> None:
             self.forks = [threading.Lock() for _ in range(num_philosophers)]
 
-    def make_philosopher(i: int):  # noqa: ANN202
+    def make_philosopher(i: int):
         def philosopher(s: State) -> None:
             left = i
             right = (i + 1) % num_philosophers
@@ -42,7 +42,7 @@ def bench_dining_philosophers_four() -> dict[str, object]:
     return {
         "elapsed_seconds": round(elapsed, 3),
         "num_explored": result.num_explored,
-        "found_deadlock": not result.property_holds,
+        "found_deadlock": result.property_holds is False,
         "explanation": result.explanation,
     }
 
@@ -63,8 +63,10 @@ if __name__ == "__main__":
 
     times = sorted(r["elapsed_seconds"] for r in results)
     median_time = times[len(times) // 2]
+    execs = sorted(r["num_explored"] for r in results)
+    median_execs = execs[len(execs) // 2]
     print(f"  Median time: {median_time}s")
-    print(f"  Median executions: {results[0]['num_explored']}")
+    print(f"  Median executions: {median_execs}")
 
     # Save results
     output = {

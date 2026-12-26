@@ -1045,6 +1045,7 @@ async def test_executemany_insert_records_uncaptured() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.integration
 class TestAsyncpgPreparedStatementPatching:
     """SQLAlchemy's asyncpg dialect executes every statement through
     ``Connection.prepare()`` → ``PreparedStatement.fetch()``.  Those methods

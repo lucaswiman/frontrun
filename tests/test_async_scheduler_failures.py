@@ -172,7 +172,7 @@ def test_slow_but_correct_run_cannot_return_passing_proof(recwarn: pytest.Warnin
         )
     )
 
-    assert not result.property_holds
+    assert result.property_holds is None
     assert result.counterexample is None
     assert result.explanation is not None
     assert "inconclusive" in result.explanation.lower()
@@ -281,7 +281,7 @@ def test_max_ops_truncation_cannot_return_passing_proof() -> None:
         )
     )
 
-    assert not result.property_holds
+    assert result.property_holds is None
     assert result.counterexample is None
     assert result.explanation is not None
     assert "inconclusive" in result.explanation.lower()
@@ -308,7 +308,7 @@ def test_uncaught_wait_for_timeout_is_task_crash_not_deadlock() -> None:
         )
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "Task crash" in result.explanation
     assert "TimeoutError" in result.explanation
@@ -367,7 +367,7 @@ def test_self_cancelled_worker_is_not_a_successful_exploration(strategy: str) ->
         )
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "cancel" in result.explanation.lower()
 

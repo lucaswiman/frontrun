@@ -246,7 +246,7 @@ def test_sqlalchemy_dpor_exec_driver_sql_race(engine) -> None:
 
     # DPOR must find the interleaving where both threads read 0 then
     # both write 1 → invariant fails → property_holds is False.
-    assert not result.property_holds, (
+    assert result.property_holds is False, (
         f"Expected DPOR to detect lost-update race via exec_driver_sql, "
         f"but property_holds={result.property_holds} after {result.num_explored} explorations"
     )

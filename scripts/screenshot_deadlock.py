@@ -37,12 +37,14 @@ def main() -> None:
 
 def _take_screenshot(html_path: str, output_path: str) -> None:
     """Open the HTML report in a headless browser and screenshot the deadlock view."""
-    from playwright.sync_api import sync_playwright
-
     import glob as _glob
 
+    from playwright.sync_api import sync_playwright
+
     # Find a cached chromium binary (playwright may have a different version than installed).
-    _chromium_candidates = sorted(_glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux/chrome")))
+    _chromium_candidates = sorted(
+        _glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux/chrome"))
+    )
     _executable = _chromium_candidates[-1] if _chromium_candidates else None
 
     with sync_playwright() as p:

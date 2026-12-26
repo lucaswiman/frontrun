@@ -412,7 +412,7 @@ class TestPreloadDporIntegration:
         # DPOR should detect the lost-update race: the LD_PRELOAD bridge
         # is the ONLY source of I/O events here (os.read/write bypass
         # the Python-level patches).
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"DPOR should detect lost-update via LD_PRELOAD C-level I/O; explored {result.num_explored} interleavings"
         )
 

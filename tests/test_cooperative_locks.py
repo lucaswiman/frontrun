@@ -156,7 +156,7 @@ def _explore(lock_factory, acquire_kwargs=None):
 def test_trylock_finds_and_replays_lost_wakeup(lock_factory, acquire_kwargs):
     # A failed trylock must remain observable to DPOR (defect #18).
     result = _explore(lock_factory, acquire_kwargs)
-    assert not result.property_holds, "DPOR missed the queue-drainer lost wakeup"
+    assert result.property_holds is False, "DPOR missed the queue-drainer lost wakeup"
     assert result.reproduction_successes >= 8
 
 
@@ -183,7 +183,7 @@ def test_trylock_retry_timeout_is_inconclusive_not_false_proof():
         detect_io=False,
         reproduce_on_failure=10,
     )
-    assert not result.property_holds
+    assert result.property_holds is None
     assert result.explanation is not None
     assert "inconclusive" in result.explanation.lower()
 

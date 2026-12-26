@@ -11,11 +11,11 @@ different from 300.
 
 Usage — run exploration and print the result::
 
-    python examples/dpor_bank_transfer.py
+    frontrun python examples/dpor_bank_transfer.py
 
 Generate an interactive HTML exploration report::
 
-    python examples/dpor_bank_transfer.py dpor_bank_transfer.html
+    frontrun python examples/dpor_bank_transfer.py dpor_bank_transfer.html
 """
 
 from __future__ import annotations

@@ -195,7 +195,7 @@ class TestOrmBytecodeExploration:
             timeout_per_run=60.0,
             reproduce_on_failure=5,
         )
-        assert not result.property_holds, "Bytecode exploration should find the lost update"
+        assert result.property_holds is False, "Bytecode exploration should find the lost update"
 
 
 # ---------------------------------------------------------------------------
@@ -233,7 +233,7 @@ class TestOrmDpor:
             detect_io=True,
             deadlock_timeout=15.0,
         )
-        assert not result.property_holds, "DPOR should find the lost update"
+        assert result.property_holds is False, "DPOR should find the lost update"
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +301,7 @@ class TestOrmRowLockDeadlock:
         )
         engine.dispose()
 
-        assert not result.property_holds, "DPOR should detect the row-lock deadlock as an invariant violation"
+        assert result.property_holds is False, "DPOR should detect the row-lock deadlock as an invariant violation"
         assert result.explanation is not None
         assert "deadlock" in result.explanation.lower(), result.explanation
 

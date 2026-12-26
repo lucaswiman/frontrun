@@ -60,7 +60,7 @@ class TestFileCounterRace:
             workers=[lambda c: c.increment(), lambda c: c.increment()],
             invariant=lambda c: c.value() == 2,
         )
-        assert not result.property_holds, "DPOR should detect the lost-update race on the file counter"
+        assert result.property_holds is False, "DPOR should detect the lost-update race on the file counter"
         assert result.explanation is not None
         assert "file:" in result.explanation
 
@@ -138,7 +138,7 @@ class TestFileFlagRace:
             ],
             invariant=lambda s: s.balance() == 50,
         )
-        assert not result.property_holds, "DPOR should detect the lost-update race on the ledger"
+        assert result.property_holds is False, "DPOR should detect the lost-update race on the ledger"
 
     def test_locked_balance_update_is_safe(self) -> None:
         """Balance ledger protected by a single lock across read-check-write."""
@@ -214,7 +214,7 @@ class TestReadModifyWrite:
             ],
             invariant=lambda s: s.get_data() == {"a": 1, "b": 2},
         )
-        assert not result.property_holds, "Concurrent updates to different keys lose writes without locking"
+        assert result.property_holds is False, "Concurrent updates to different keys lose writes without locking"
 
     def test_concurrent_json_update_with_lock(self) -> None:
         """Lock-protected JSON updates should preserve both keys."""
@@ -287,7 +287,7 @@ class TestTraceCallChain:
             workers=[lambda c: c.increment(), lambda c: c.increment()],
             invariant=lambda c: c.value() == 2,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.explanation is not None
         # Should show "Called from" with a call chain like "FileVal._read <- FileVal.increment"
         assert "Called from" in result.explanation
@@ -330,7 +330,7 @@ class TestTraceQuality:
             workers=[lambda c: c.increment(), lambda c: c.increment()],
             invariant=lambda c: c.value() == 2,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.explanation is not None
         # Trace should show file I/O events, not just method lookups
         assert "file:" in result.explanation
@@ -369,7 +369,7 @@ class TestTraceQuality:
             workers=[lambda c: c.increment(), lambda c: c.increment()],
             invariant=lambda c: c.value() == 2,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.explanation is not None
         # Count actual trace lines (between the header and footer)
         trace_lines = [line for line in result.explanation.split("\n") if line.strip().startswith("Thread ")]

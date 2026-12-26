@@ -81,7 +81,7 @@ class TestRedisCounterRace:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect lost-update on Redis counter"
+        assert result.property_holds is False, "DPOR should detect lost-update on Redis counter"
         assert result.num_explored >= 2, "DPOR must explore multiple interleavings to find the race"
         assert result.explanation is not None
 
@@ -166,7 +166,7 @@ class TestRedisCheckThenAct:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect double-initialization race"
+        assert result.property_holds is False, "DPOR should detect double-initialization race"
         assert result.explanation is not None
 
     def test_setnx_prevents_double_init(self, redis_port: int) -> None:
@@ -294,7 +294,7 @@ class TestRedisInventoryRace:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect oversell race"
+        assert result.property_holds is False, "DPOR should detect oversell race"
         assert result.explanation is not None
 
     def test_locked_buy_is_safe(self, redis_port: int) -> None:
@@ -393,7 +393,7 @@ class TestRedisTransferRace:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect transfer lost-update"
+        assert result.property_holds is False, "DPOR should detect transfer lost-update"
         assert result.explanation is not None
 
     def test_locked_transfer_is_safe(self, redis_port: int) -> None:

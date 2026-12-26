@@ -326,7 +326,7 @@ class TestAsyncpgPreparedStatementReporting:
                 await engine.dispose()
 
         result = asyncio.run(run_test())
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"genuine lost update falsely certified clean after {result.num_explored} interleaving(s)"
         )
 
@@ -360,7 +360,7 @@ class TestAsyncpgPreparedStatementReporting:
                 await engine.dispose()
 
         result = asyncio.run(run_test())
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"contrib helper missed the lost update after {result.num_explored} interleaving(s)"
         )
 

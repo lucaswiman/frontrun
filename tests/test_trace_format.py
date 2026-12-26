@@ -644,7 +644,7 @@ class TestBytecodeIntegration:
             seed=42,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.explanation is not None
         assert "Race condition found" in result.explanation
         # Should mention the relevant attribute
@@ -671,7 +671,7 @@ class TestBytecodeIntegration:
             reproduce_on_failure=5,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.reproduction_attempts == 5
         assert 0 <= result.reproduction_successes <= 5
         # The explanation should include the reproduction line
@@ -699,7 +699,7 @@ class TestBytecodeIntegration:
             reproduce_on_failure=0,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.reproduction_attempts == 0
         assert result.reproduction_successes == 0
         # The explanation should NOT include a reproduction line
@@ -734,7 +734,7 @@ class TestBytecodeIntegration:
             reproduce_on_failure=100,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.reproduction_attempts == 100
         # Reproduction rate should be ~50%, certainly not 100% or 0%
         assert 10 < result.reproduction_successes < 90, (
@@ -797,7 +797,7 @@ class TestDporIntegration:
             preemption_bound=2,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.explanation is not None
         assert "Race condition found" in result.explanation
         assert "value" in result.explanation
@@ -822,7 +822,7 @@ class TestDporIntegration:
             reproduce_on_failure=5,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.reproduction_attempts == 5
         assert 0 <= result.reproduction_successes <= 5
         assert result.explanation is not None

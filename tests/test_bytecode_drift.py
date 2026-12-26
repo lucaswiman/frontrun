@@ -45,7 +45,7 @@ def test_random_exploration_finds_drift_requiring_race():
         seed=12345,
     )
 
-    assert not result.property_holds, (
+    assert result.property_holds is False, (
         "Expected to find the drift-requiring race within the attempt budget, "
         f"but invariant held across {result.num_explored} interleavings. "
         "Random schedules cannot produce relative drift > 1 opcode."

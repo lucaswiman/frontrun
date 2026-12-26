@@ -56,7 +56,7 @@ def test_explore_random_reports_timeout_as_inconclusive():
         patch_sleep=False,
         seed=1,
     )
-    assert not result.property_holds
+    assert result.property_holds is None
     assert result.counterexample is None
     assert result.num_explored == 1
     assert result.explanation is not None

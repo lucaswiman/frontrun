@@ -260,7 +260,7 @@ def test_search_strategy_accepted(strategy: str) -> None:
         detect_io=False,
     )
     # Must find the bug regardless of strategy
-    assert not result.property_holds, f"strategy={strategy} should find lost update bug"
+    assert result.property_holds is False, f"strategy={strategy} should find lost update bug"
     assert result.num_explored >= 1
 
 
@@ -277,7 +277,7 @@ def test_all_strategies_find_bank_transfer_bug(strategy: str) -> None:
         search=strategy,
         detect_io=False,
     )
-    assert not result.property_holds, f"strategy={strategy} should find bank transfer bug"
+    assert result.property_holds is False, f"strategy={strategy} should find bank transfer bug"
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
@@ -293,7 +293,7 @@ def test_all_strategies_find_three_thread_bug(strategy: str) -> None:
         search=strategy,
         detect_io=False,
     )
-    assert not result.property_holds, f"strategy={strategy} should find three-thread counter bug"
+    assert result.property_holds is False, f"strategy={strategy} should find three-thread counter bug"
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
@@ -311,7 +311,7 @@ def test_all_strategies_find_dining_deadlock(strategy: str) -> None:
         detect_io=False,
         deadlock_timeout=2.0,
     )
-    assert not result.property_holds, f"strategy={strategy} should find dining philosophers deadlock"
+    assert result.property_holds is False, f"strategy={strategy} should find dining philosophers deadlock"
 
 
 def test_invalid_strategy_rejected() -> None:

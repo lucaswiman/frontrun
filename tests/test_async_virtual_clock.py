@@ -20,7 +20,7 @@ from frontrun.common import InterleavingResult
 
 
 def _assert_invariant_failure(result: InterleavingResult, expected: str | None = None) -> None:
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "Deadlock" not in result.explanation
     assert "Task crash" not in result.explanation
@@ -283,7 +283,7 @@ def test_async_random_schedule_exhaustion_still_advances_virtual_sleep(clock: st
         )
     )
     assert observed_elapsed == [pytest.approx(120.0)]
-    assert not result.property_holds
+    assert result.property_holds is None
     assert result.explanation is not None
     assert "max_ops" in result.explanation
 
@@ -770,7 +770,7 @@ def test_task_crash_is_not_masked_by_peer_in_virtual_wait_for() -> None:
         )
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.counterexample == [0, 1]
     assert result.explanation is not None
     assert "RuntimeError: boom beside virtual timeout" in result.explanation
@@ -1070,7 +1070,6 @@ def test_async_random_explored_timed_wait_observes_own_deadline() -> None:
         assert elapsed == pytest.approx(1.0), f"timed wait observed a later deadline's clock value: {elapsed}"
 
 
-@pytest.mark.skipif(not hasattr(asyncio, "timeout"), reason="asyncio.timeout requires Python 3.11+")
 def test_async_timeout_context_removes_deadline_after_success() -> None:
     class State:
         def __init__(self) -> None:
@@ -1099,7 +1098,6 @@ def test_async_timeout_context_removes_deadline_after_success() -> None:
     assert result.property_holds, result.explanation
 
 
-@pytest.mark.skipif(not hasattr(asyncio, "timeout"), reason="asyncio.timeout requires Python 3.11+")
 def test_async_timeout_context_reschedule_from_none_uses_virtual_deadline() -> None:
     class State:
         def __init__(self) -> None:
@@ -1142,7 +1140,6 @@ def test_async_timeout_context_reschedule_from_none_uses_virtual_deadline() -> N
     assert result.property_holds, result.explanation
 
 
-@pytest.mark.skipif(not hasattr(asyncio, "timeout"), reason="asyncio.timeout requires Python 3.11+")
 def test_async_timeout_context_cannot_reschedule_after_exit() -> None:
     class State:
         def __init__(self) -> None:
@@ -1169,7 +1166,6 @@ def test_async_timeout_context_cannot_reschedule_after_exit() -> None:
     assert result.property_holds, result.explanation
 
 
-@pytest.mark.skipif(not hasattr(asyncio, "timeout"), reason="asyncio.timeout requires Python 3.11+")
 def test_async_timeout_context_cannot_reschedule_after_expiry() -> None:
     class State:
         def __init__(self) -> None:
@@ -1219,7 +1215,7 @@ def test_uncaught_async_wait_for_timeout_is_task_crash_not_deadlock() -> None:
             timeout_per_run=1.0,
         )
     )
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "Task crash" in result.explanation
     assert "TimeoutError" in result.explanation
@@ -1262,7 +1258,7 @@ def test_timeout_cancelled_sleep_does_not_leak_deadline_into_deadlock_detection(
             deadlock_timeout=0.5,
         )
     )
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "Deadlock detected" in result.explanation, result.explanation
     assert "inconclusive" not in result.explanation
@@ -1291,7 +1287,7 @@ def test_async_task_crash_wakes_parked_event_waiter() -> None:
             deadlock_timeout=0.05,
         )
     )
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "Task crash" in result.explanation
     assert "RuntimeError: boom" in result.explanation
@@ -1358,7 +1354,7 @@ def test_async_dpor_plain_wall_timeout_is_not_reported_as_deadlock() -> None:
             deadlock_timeout=0.01,
         )
     )
-    assert not result.property_holds
+    assert result.property_holds is None
     assert result.counterexample is None
     assert result.explanation is not None
     assert "inconclusive" in result.explanation
@@ -1431,7 +1427,7 @@ def test_async_event_deadlock_detected_exactly() -> None:
         )
     )
     wall_elapsed = time.monotonic() - wall_start
-    assert not result.property_holds
+    assert result.property_holds is False
     assert "deadlock" in str(result.explanation).lower()
     assert wall_elapsed < 4.0, f"deadlock took {wall_elapsed:.1f}s to report (wall-clock fallback?)"
 
@@ -1459,7 +1455,7 @@ def test_async_event_deadlock_rechecks_after_unrelated_user_timer() -> None:
         return result, time.monotonic() - wall_start
 
     result, wall_elapsed = asyncio.run(scenario())
-    assert not result.property_holds
+    assert result.property_holds is False
     assert "deadlock" in str(result.explanation).lower()
     assert wall_elapsed < 0.5, f"deadlock waited for timeout_per_run ({wall_elapsed:.1f}s)"
 
@@ -1661,7 +1657,7 @@ def test_async_queue_get_deadlock_detected_exactly() -> None:
         )
     )
     wall_elapsed = time.monotonic() - wall_start
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "no virtual-clock deadline is pending" in result.explanation
     assert wall_elapsed < 0.8, f"queue deadlock took {wall_elapsed:.1f}s to report (wall fallback?)"

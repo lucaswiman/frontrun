@@ -76,7 +76,7 @@ def test_marker_exploration_does_not_pass_when_declared_marker_is_absent() -> No
         invariant=lambda _state: True,
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation and "declared_but_absent" in result.explanation
 
 

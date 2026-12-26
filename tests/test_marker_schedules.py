@@ -135,7 +135,7 @@ class TestExploreMarkerInterleavings:
             },
             invariant=lambda s: s.balance == 200,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.num_explored > 0
         # The counterexample should be a Schedule
         assert result.counterexample is not None
@@ -219,7 +219,7 @@ class TestExploreMarkerInterleavings:
             },
             invariant=lambda s: s.value == 2,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
         assert "property_holds=False" in repr(result)
         # Should have stopped before exploring all 6
         assert result.num_explored < 6
@@ -277,7 +277,7 @@ class TestExploreMarkerInterleavings:
         # When reader runs before writer, it crashes with AttributeError.
         # The current buggy code swallows this and reports property_holds=True.
         # The fix should surface it as a failure.
-        assert not result.property_holds, "Thread crashes should be reported as failures, not silently swallowed"
+        assert result.property_holds is False, "Thread crashes should be reported as failures, not silently swallowed"
 
 
 class TestExploreMarkerInterleavingsAssertionError:
@@ -304,7 +304,7 @@ class TestExploreMarkerInterleavingsAssertionError:
             },
             invariant=invariant,
         )
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             "explore_marker_interleavings should catch AssertionError from invariant "
             "and report property_holds=False, not let it propagate as a crash"
         )
@@ -341,7 +341,7 @@ class TestExploreMarkerInterleavingsAssertionError:
             invariant=invariant,
             stop_on_first=False,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.explanation is not None, (
             "explanation should be set from the first failure even with stop_on_first=False"
         )
@@ -357,7 +357,7 @@ class TestExploreMarkerInterleavingsAssertionError:
             threads={"t1": (lambda s: s.go(), ["step"])},
             invariant=lambda s: True,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.counterexample is not None
         assert result.explanation == "ValueError: kaboom"
 
@@ -389,7 +389,7 @@ class TestExploreMarkerInterleavingsAssertionError:
             invariant=invariant,
             stop_on_first=False,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.explanation == "ValueError: worker crashed"
         assert result.failures is not None
         assert len(result.failures) == 3
@@ -427,7 +427,7 @@ class TestExploreMarkerInterleavingsFailClosed:
             },
             invariant=lambda s: s.value == 1,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
         assert "deferred body was not executed" in (result.explanation or "")
 
     def test_async_worker_in_sync_explorer_fails_closed(self):
@@ -451,7 +451,7 @@ class TestExploreMarkerInterleavingsFailClosed:
             },
             invariant=lambda s: s.value == 1,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
         assert "deferred body was not executed" in (result.explanation or "")
 
 

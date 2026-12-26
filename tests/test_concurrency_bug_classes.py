@@ -97,7 +97,7 @@ def test_atomicity_violation_exploration():
     )
 
     # Should find a counterexample where value != 2
-    assert not result.property_holds, "Should find atomicity violation"
+    assert result.property_holds is False, "Should find atomicity violation"
     assert result.counterexample is not None, "Should have counterexample schedule"
 
 
@@ -180,7 +180,7 @@ def test_order_violation_exploration():
     )
 
     # Should find a counterexample where resource is used before init
-    assert not result.property_holds, "Should find order violation"
+    assert result.property_holds is False, "Should find order violation"
     assert result.counterexample is not None, "Should have counterexample schedule"
 
 
@@ -312,7 +312,7 @@ def test_async_suspension_point_race_exploration():
         )
 
         # Should find a counterexample where value != 2
-        assert not result.property_holds, "Should find async race condition"
+        assert result.property_holds is False, "Should find async race condition"
         assert result.counterexample is not None, "Should have counterexample schedule"
 
     asyncio.run(run_exploration())
@@ -400,7 +400,7 @@ def test_async_order_violation_exploration():
         )
 
         # Should find a counterexample where resource is used before init
-        assert not result.property_holds, "Should find async order violation"
+        assert result.property_holds is False, "Should find async order violation"
         assert result.counterexample is not None, "Should have counterexample schedule"
 
     asyncio.run(run_exploration())

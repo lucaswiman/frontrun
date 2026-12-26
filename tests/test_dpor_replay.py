@@ -67,7 +67,7 @@ class TestReplayHarness:
             preemption_bound=2,
         )
 
-        assert not result.property_holds, "DPOR should find the lost-update race"
+        assert result.property_holds is False, "DPOR should find the lost-update race"
         assert result.reproduction_attempts == 3
         assert result.reproduction_successes == 3, (
             f"Expected DPOR-native replay to reproduce 3/3 times, got "
@@ -121,7 +121,7 @@ class TestReplayHarness:
             reproduce_on_failure=10,
         )
 
-        assert not result.property_holds, "DPOR should find the shared-stack race"
+        assert result.property_holds is False, "DPOR should find the shared-stack race"
         assert result.reproduction_successes == 10, (
             f"Expected 10/10 reproduction with shadow stack sync, got "
             f"{result.reproduction_successes}/{result.reproduction_attempts}"
@@ -421,7 +421,7 @@ class TestIOAnchoredReplayScheduler:
                 reproduce_on_failure=3,
             )
             wall_elapsed = time.monotonic() - wall_start
-            assert not result.property_holds, "the holder-first interleaving must fail the invariant"
+            assert result.property_holds is False, "the holder-first interleaving must fail the invariant"
             assert result.reproduction_attempts == 3
             assert result.reproduction_successes == 3, (
                 f"timed-acquire expiry reproduced {result.reproduction_successes}/{result.reproduction_attempts} "

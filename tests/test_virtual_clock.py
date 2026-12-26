@@ -35,7 +35,7 @@ from frontrun.common import InterleavingResult
 
 
 def _assert_invariant_failure(result: InterleavingResult, expected: str | None = None) -> None:
-    assert not result.property_holds
+    assert result.property_holds is False
     explanation = result.explanation
     assert explanation is not None
     assert "Deadlock" not in explanation
@@ -834,7 +834,7 @@ def test_random_max_ops_exhaustion_is_inconclusive_after_virtual_sleep(clock: st
         detect_io=False,
         reproduce_on_failure=0,
     )
-    assert not result.property_holds
+    assert result.property_holds is None
     assert result.counterexample is None
     assert "max_ops" in str(result.explanation)
 
@@ -872,7 +872,7 @@ def test_random_max_ops_exhaustion_event_wait_is_inconclusive() -> None:
         reproduce_on_failure=0,
     )
     wall_elapsed = time.monotonic() - wall_start
-    assert not result.property_holds
+    assert result.property_holds is None
     assert result.counterexample is None
     assert "max_ops" in str(result.explanation)
     assert wall_elapsed < 4.0, f"exhausted timed wait burned wall time ({wall_elapsed:.1f}s)"
@@ -905,7 +905,7 @@ def test_event_deadlock_detected_exactly() -> None:
         reproduce_on_failure=0,
     )
     wall_elapsed = time.monotonic() - wall_start
-    assert not result.property_holds
+    assert result.property_holds is False
     assert "deadlock" in str(result.explanation).lower()
     assert wall_elapsed < 4.0, f"deadlock took {wall_elapsed:.1f}s to report (wall-clock fallback?)"
 
@@ -929,7 +929,7 @@ def test_queue_deadlock_detected_exactly() -> None:
         timeout_per_run=3.0,
     )
     wall_elapsed = time.monotonic() - wall_start
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "no virtual-clock deadline is pending" in result.explanation
     assert wall_elapsed < 1.0, f"queue deadlock took {wall_elapsed:.1f}s to report (wall-clock fallback?)"
@@ -969,7 +969,7 @@ def test_event_deadlock_reproduces_under_virtual_clock() -> None:
         reproduce_on_failure=3,
     )
     wall_elapsed = time.monotonic() - wall_start
-    assert not result.property_holds
+    assert result.property_holds is False
     assert "deadlock" in str(result.explanation).lower()
     assert result.reproduction_attempts == 3
     assert result.reproduction_successes == 3, (
@@ -1000,7 +1000,7 @@ def test_queue_deadlock_reproduces_under_virtual_clock() -> None:
         reproduce_on_failure=3,
     )
     wall_elapsed = time.monotonic() - wall_start
-    assert not result.property_holds
+    assert result.property_holds is False
     assert "deadlock" in str(result.explanation).lower()
     assert result.reproduction_attempts == 3
     assert result.reproduction_successes == 3, (

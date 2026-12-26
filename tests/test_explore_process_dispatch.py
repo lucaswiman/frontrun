@@ -72,7 +72,7 @@ def test_process_result_explanation_includes_kind_and_accesses() -> None:
         accesses=[(0, "sql:accounts:id=1", "write"), (1, "sql:accounts:id=2", "write")],
     )
     ir = cross_process._to_interleaving_result(cpr)
-    assert not ir.property_holds
+    assert ir.property_holds is False
     assert "[deadlock]" in (ir.explanation or "")
     assert "sql:accounts:id=1" in (ir.explanation or "")
 

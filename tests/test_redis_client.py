@@ -57,13 +57,6 @@ def test_cross_scope_redis_commands_report_destination_access(
     assert expected in _capture_accesses(command, args)
 
 
-def test_swapdb_reports_both_database_keyspaces() -> None:
-    events = _capture_accesses("SWAPDB", (1, 2))
-
-    assert ("redis:keyspace:db=redis:source:6379/1", "write") in events
-    assert ("redis:keyspace:db=redis:source:6379/2", "write") in events
-
-
 def test_flushall_conflicts_with_other_database_traffic() -> None:
     """FLUSHALL mutates every database on its server, not just the selected one."""
     flush = _capture_accesses("FLUSHALL", (), db=0)

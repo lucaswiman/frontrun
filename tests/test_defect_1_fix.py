@@ -46,7 +46,7 @@ def test_cross_column_conflict_fix():
     )
 
     # Bug fixed: res.property_holds should be False (race found)
-    assert not res.property_holds, "DPOR missed the cross-column race condition!"
+    assert res.property_holds is False, "DPOR missed the cross-column race condition!"
     master.close()
 
 

@@ -107,7 +107,7 @@ class TestSleepInDpor:
         )
         # The classic lost-update bug: both threads read 0, then both write 1.
         # DPOR should find this because sleep is a scheduling point.
-        assert not result.property_holds, "DPOR should find lost-update bug across sleep"
+        assert result.property_holds is False, "DPOR should find lost-update bug across sleep"
 
     def test_patch_sleep_false_disables_patching(self) -> None:
         """With patch_sleep=False, time.sleep should not be patched."""

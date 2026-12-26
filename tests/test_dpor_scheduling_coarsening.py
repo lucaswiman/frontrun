@@ -55,7 +55,7 @@ class TestSchedulingCoarsening:
             stop_on_first=True,
         )
 
-        assert not result.property_holds, "Deadlock should be found"
+        assert result.property_holds is False, "Deadlock should be found"
         assert result.explanation is not None
         assert "deadlock" in result.explanation.lower()
         # With scheduling coarsening, we should find the deadlock in
@@ -119,7 +119,7 @@ class TestSchedulingCoarsening:
             preemption_bound=2,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert len(result.failures) > 0
 
     def test_augmented_assignment_still_detected(self) -> None:
@@ -140,7 +140,7 @@ class TestSchedulingCoarsening:
             preemption_bound=2,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
 
     def test_lock_protected_still_correct(self) -> None:
         """Lock-protected code should still pass with coarser scheduling."""
@@ -200,7 +200,7 @@ class TestSchedulingCoarsening:
             stop_on_first=False,
         )
 
-        assert not result.property_holds, "Deadlock should be found"
+        assert result.property_holds is False, "Deadlock should be found"
         # The exploration should complete well under the 2000 cap.
         # After fixing the stale preemption count (finding 3), step() recomputes
         # a branch's preemption count when it replaces the active thread.  The

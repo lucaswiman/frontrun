@@ -100,7 +100,7 @@ class TestCeleryRedisBackendRace:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect check-then-set race on Redis result key"
+        assert result.property_holds is False, "DPOR should detect check-then-set race on Redis result key"
         assert result.num_explored >= 2, "DPOR must explore multiple interleavings"
 
 
@@ -158,7 +158,7 @@ class TestCelerySQLBackendRace:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect lost-update race on SQL counter"
+        assert result.property_holds is False, "DPOR should detect lost-update race on SQL counter"
         assert result.num_explored >= 2, "DPOR must explore multiple interleavings"
 
     def test_locked_increment_is_safe(self) -> None:
@@ -265,5 +265,5 @@ class TestCeleryResultOverwrite:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect write-write race on Redis result key"
+        assert result.property_holds is False, "DPOR should detect write-write race on Redis result key"
         assert result.num_explored >= 2, "DPOR must explore multiple interleavings"

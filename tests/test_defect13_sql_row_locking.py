@@ -162,6 +162,7 @@ def pg_dsn():
     return _DB_URL
 
 
+@pytest.mark.integration
 class TestForUpdateSkipLockedExecution:
     """Verify DPOR correctly handles single-statement FOR UPDATE SKIP LOCKED.
 

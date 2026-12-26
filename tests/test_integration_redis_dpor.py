@@ -78,7 +78,7 @@ class TestRedisHashRaceKeyLevel:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect hash lost-update"
+        assert result.property_holds is False, "DPOR should detect hash lost-update"
 
     def test_hincrby_is_atomic_and_safe(self, redis_port: int) -> None:
         """HINCRBY is atomic — no lost update possible."""
@@ -159,7 +159,7 @@ class TestAsyncRedisCounterRace:
                 reproduce_on_failure=0,
             )
         )
-        assert not result.property_holds, "Async DPOR should detect lost-update on Redis counter"
+        assert result.property_holds is False, "Async DPOR should detect lost-update on Redis counter"
 
     def test_async_locked_counter_is_safe(self, redis_port: int) -> None:
         """Async counter protected by asyncio.Lock is safe."""
@@ -257,7 +257,7 @@ class TestAsyncRedisTransferRace:
                 reproduce_on_failure=0,
             )
         )
-        assert not result.property_holds, "Async DPOR should detect transfer lost-update"
+        assert result.property_holds is False, "Async DPOR should detect transfer lost-update"
 
 
 class TestAsyncRedisCheckThenAct:
@@ -304,7 +304,7 @@ class TestAsyncRedisCheckThenAct:
                 reproduce_on_failure=0,
             )
         )
-        assert not result.property_holds, "Async DPOR should detect double-init race"
+        assert result.property_holds is False, "Async DPOR should detect double-init race"
 
 
 # ---------------------------------------------------------------------------
@@ -356,7 +356,7 @@ class TestRedisListRaceKeyLevel:
         # Both workers see llen > 0 before either pops, so both enter the branch
         # and both increment ``processed`` — pushing it to 2 in the interleaving
         # DPOR finds, violating the "at most 1 processed" invariant.
-        assert not result.property_holds, "DPOR should detect list check-then-act race"
+        assert result.property_holds is False, "DPOR should detect list check-then-act race"
 
 
 # ---------------------------------------------------------------------------
@@ -402,7 +402,7 @@ class TestRedisSetRaceKeyLevel:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect set membership race"
+        assert result.property_holds is False, "DPOR should detect set membership race"
 
 
 # ---------------------------------------------------------------------------
@@ -508,7 +508,7 @@ class TestAsyncRedisHashRace:
                 reproduce_on_failure=0,
             )
         )
-        assert not result.property_holds, "Async DPOR should detect hash lost-update"
+        assert result.property_holds is False, "Async DPOR should detect hash lost-update"
 
 
 # ---------------------------------------------------------------------------
@@ -590,7 +590,7 @@ class TestMultiResourceRace:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect multi-resource registration race"
+        assert result.property_holds is False, "DPOR should detect multi-resource registration race"
 
     def test_multi_resource_with_lock_is_safe(self, redis_port: int) -> None:
         """Registration protected by a lock is safe across all resource types."""
@@ -696,7 +696,7 @@ class TestRedisPipelineKeyLevel:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect lost-update through pipeline"
+        assert result.property_holds is False, "DPOR should detect lost-update through pipeline"
 
 
 # ---------------------------------------------------------------------------
@@ -987,7 +987,9 @@ class TestRedisIdentityAliases:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "aliased clients reach one server; the SET-before-GET order must be found"
+        assert result.property_holds is False, (
+            "aliased clients reach one server; the SET-before-GET order must be found"
+        )
 
 
 class TestRedisUnixSocketIdentity:
@@ -1068,7 +1070,7 @@ class TestRedisUnixSocketIdentity:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "unix-socket and TCP clients reach one server; the race must be found"
+        assert result.property_holds is False, "unix-socket and TCP clients reach one server; the race must be found"
 
 
 class TestRedisLiveSelectIdentity:
@@ -1112,4 +1114,4 @@ class TestRedisLiveSelectIdentity:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "both workers race on db 1; the SET-before-GET order must be found"
+        assert result.property_holds is False, "both workers race on db 1; the SET-before-GET order must be found"

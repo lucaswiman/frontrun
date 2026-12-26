@@ -228,7 +228,7 @@ _SAFE_LOCKED = AsyncProgramSpec(((("lock_incr",), ("lock_incr",)), (("lock_incr"
 
 def test_canary_async_seeded_lost_update_is_found_with_evidence() -> None:
     result = _explore_dpor(_SEEDED_RACE, "virtual")
-    assert not result.property_holds
+    assert result.property_holds is False
     _assert_failure_evidence(result, "canary", _SEEDED_RACE)
     assert result.reproduction_attempts == 3
     assert result.reproduction_successes == 3
@@ -270,9 +270,9 @@ def test_canary_async_autojump_narrowing_is_the_documented_semantics() -> None:
     result_virtual = _explore_dpor(sleep_gated, "virtual", reproduce=0)
     assert result_virtual.property_holds and _certified_pass(result_virtual)
     result_explored = _explore_dpor(sleep_gated, "explored", reproduce=0)
-    assert not result_explored.property_holds
+    assert result_explored.property_holds is False
     result_real = _explore_dpor(sleep_gated, "real", reproduce=0)
-    assert not result_real.property_holds
+    assert result_real.property_holds is False
 
 
 # ---------------------------------------------------------------------------
@@ -287,7 +287,7 @@ def test_async_explored_clock_finds_timeout_race_without_setter() -> None:
     """Baseline for the known-gap test: with no set() in sight the explored
     clock does fire the wait_for timeout early and finds the lost update."""
     result = _explore_dpor(_WAIT_ONLY, "explored")
-    assert not result.property_holds
+    assert result.property_holds is False
     _assert_failure_evidence(result, "clock=explored", _WAIT_ONLY)
 
 
@@ -314,7 +314,7 @@ def test_known_quirk_async_dpor_suspension_free_tasks_are_inconclusive() -> None
 
 def test_async_explored_clock_keeps_timeout_branch_of_satisfied_wait() -> None:
     result = _explore_dpor(_WAIT_SET_GAP, "explored")
-    assert not result.property_holds, (
+    assert result.property_holds is False, (
         f"clock='explored' certified a pass after {result.num_explored} execution(s) despite the reachable "
         "wait-timeout lost-update race (found by the same engine on the setter-less variant)"
     )

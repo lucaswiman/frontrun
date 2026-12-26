@@ -58,7 +58,7 @@ def test_access_anchors_reproduce_write_read_race(touch_siblings: bool) -> None:
         detect_io=False,
         reproduce_on_failure=10,
     )
-    assert not result.property_holds, "DPOR failed to detect the write-read race"
+    assert result.property_holds is False, "DPOR failed to detect the write-read race"
     assert result.reproduction_successes >= 8, (
         f"replay reproduced only {result.reproduction_successes}/{result.reproduction_attempts}"
     )

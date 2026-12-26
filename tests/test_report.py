@@ -316,7 +316,7 @@ def test_report_generated_on_error_on_any_race_early_return():
             preemption_bound=2,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
         assert os.path.exists(path), "HTML report should be generated on error_on_any_race early return"
         with open(path) as f:
             html = f.read()
@@ -356,7 +356,7 @@ def test_report_generated_on_serializable_invariant_early_return():
             preemption_bound=2,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
         assert os.path.exists(path), "HTML report should be generated on serializable_invariant early return"
         with open(path) as f:
             html = f.read()

@@ -163,7 +163,7 @@ class TestClosureCellRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestSetattrRace:
@@ -181,7 +181,7 @@ class TestSetattrRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestObjectDunderSetattrRace:
@@ -199,7 +199,7 @@ class TestObjectDunderSetattrRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestDictDirectAccessRace:
@@ -223,7 +223,7 @@ class TestDictDirectAccessRace:
             deadlock_timeout=5.0,
             track_dunder_dict_accesses=True,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestExecEvalRace:
@@ -240,7 +240,7 @@ class TestExecEvalRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
     def test_dpor_detects_eval_read_exec_write_race(self) -> None:
         def inc(state: _ExecCounterState) -> None:
@@ -254,7 +254,7 @@ class TestExecEvalRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestGlobalSubscriptRace:
@@ -278,7 +278,7 @@ class TestGlobalSubscriptRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestOperatorModuleRace:
@@ -296,7 +296,7 @@ class TestOperatorModuleRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestClosureListCompoundRace:
@@ -310,7 +310,7 @@ class TestClosureListCompoundRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestTypeSetattrCompoundRace:
@@ -329,7 +329,7 @@ class TestTypeSetattrCompoundRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestVarsAliasRace:
@@ -353,7 +353,7 @@ class TestVarsAliasRace:
             deadlock_timeout=5.0,
             track_dunder_dict_accesses=True,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestCompileExecRace:
@@ -371,7 +371,7 @@ class TestCompileExecRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestDictOperatorRace:
@@ -390,7 +390,7 @@ class TestDictOperatorRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestExecGlobalMixedRace:
@@ -415,7 +415,7 @@ class TestExecGlobalMixedRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestAugmentedClosureRace:
@@ -429,7 +429,7 @@ class TestAugmentedClosureRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestWrapperDescriptorRace:
@@ -447,7 +447,7 @@ class TestWrapperDescriptorRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 # -- Additional diabolical state classes --------------------------------------
@@ -638,7 +638,7 @@ class TestDefaultdictFactoryRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestPropertyDescriptorRace:
@@ -656,7 +656,7 @@ class TestPropertyDescriptorRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestChainMapLayeredRace:
@@ -674,7 +674,7 @@ class TestChainMapLayeredRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestClassAssignmentRace:
@@ -696,7 +696,7 @@ class TestClassAssignmentRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestWeakrefCallbackRace:
@@ -719,7 +719,7 @@ class TestWeakrefCallbackRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestCachedPropertyRace:
@@ -739,7 +739,7 @@ class TestCachedPropertyRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestArrayModuleRace:
@@ -757,7 +757,7 @@ class TestArrayModuleRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestStarUnpackingRace:
@@ -780,7 +780,7 @@ class TestStarUnpackingRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestWalrusOperatorRace:
@@ -801,7 +801,7 @@ class TestWalrusOperatorRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestDictMergeOperatorRace:
@@ -822,7 +822,7 @@ class TestDictMergeOperatorRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestMultipleReturnUnpackingRace:
@@ -844,7 +844,7 @@ class TestMultipleReturnUnpackingRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestFStringEvaluationRace:
@@ -864,7 +864,7 @@ class TestFStringEvaluationRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestComprehensionVariableCaptureRace:
@@ -884,7 +884,7 @@ class TestComprehensionVariableCaptureRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestTernaryExpressionRace:
@@ -905,7 +905,7 @@ class TestTernaryExpressionRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestChainedComparisonRace:
@@ -925,7 +925,7 @@ class TestChainedComparisonRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestDoubleCheckedLockingRace:
@@ -945,7 +945,7 @@ class TestDoubleCheckedLockingRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestSlotAttributeRace:
@@ -963,7 +963,7 @@ class TestSlotAttributeRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestSwapRace:
@@ -984,7 +984,7 @@ class TestSwapRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestNestedClosureCellRace:
@@ -998,7 +998,7 @@ class TestNestedClosureCellRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestDequeCheckThenActRace:
@@ -1021,7 +1021,7 @@ class TestDequeCheckThenActRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 # -- Even more diabolical state classes ---------------------------------------
@@ -1215,7 +1215,7 @@ class TestReduceAccumulateRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestSysModulesCacheRace:
@@ -1237,7 +1237,7 @@ class TestSysModulesCacheRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestDictGetSetdefaultRace:
@@ -1260,7 +1260,7 @@ class TestDictGetSetdefaultRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestBytearraySliceRace:
@@ -1283,7 +1283,7 @@ class TestBytearraySliceRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestListSortReverseRace:
@@ -1304,7 +1304,7 @@ class TestListSortReverseRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestGeneratorSendRace:
@@ -1328,7 +1328,7 @@ class TestGeneratorSendRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestShallowCopyRace:
@@ -1348,7 +1348,7 @@ class TestShallowCopyRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestBoolCoercionRace:
@@ -1369,7 +1369,7 @@ class TestBoolCoercionRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestInOperatorRace:
@@ -1394,7 +1394,7 @@ class TestInOperatorRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestEnumerateIterationRace:
@@ -1420,7 +1420,7 @@ class TestEnumerateIterationRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestReprRace:
@@ -1440,7 +1440,7 @@ class TestReprRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestMinMaxRace:
@@ -1462,7 +1462,7 @@ class TestMinMaxRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestDictPopUpdateRace:
@@ -1483,7 +1483,7 @@ class TestDictPopUpdateRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestPartialApplicationRace:
@@ -1504,7 +1504,7 @@ class TestPartialApplicationRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestTwoPhaseUpdateRace:
@@ -1522,7 +1522,7 @@ class TestTwoPhaseUpdateRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestSetAddDiscardRace:
@@ -1543,7 +1543,7 @@ class TestSetAddDiscardRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestMapFilterRace:
@@ -1564,7 +1564,7 @@ class TestMapFilterRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestZipRace:
@@ -1588,7 +1588,7 @@ class TestZipRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestStrJoinRace:
@@ -1609,7 +1609,7 @@ class TestStrJoinRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestOrderedDictMoveToEndRace:
@@ -1640,7 +1640,7 @@ class TestOrderedDictMoveToEndRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestSharedStringIORace:
@@ -1664,7 +1664,7 @@ class TestSharedStringIORace:
             detect_io=detect_io,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestSharedBytesIORace:
@@ -1688,7 +1688,7 @@ class TestSharedBytesIORace:
             detect_io=detect_io,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 class TestSharedBinaryFileRace:
@@ -1713,4 +1713,4 @@ class TestSharedBinaryFileRace:
             detect_io=True,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds
+        assert result.property_holds is False
