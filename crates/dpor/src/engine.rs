@@ -1423,4 +1423,241 @@ mod tests {
             "3-philosopher+write model should find a deadlock within {exec_count} executions"
         );
     }
+
+    /// Soundness regression (1.1): data-dependent branching across 3 siblings must
+    /// not let a later sibling's `prev_thread_steps` overwrite `explored_accesses`
+    /// and suppress a real conflict for a third sibling.
+    #[test]
+    fn test_data_dependent_sleep_propagation_does_not_miss_outcome() {
+        const OBJ_A: u64 = 1;
+        const OBJ_X: u64 = 2;
+        const OBJ_B: u64 = 3;
+
+        let mut engine = DporEngine::new(3, None, 100, None, SearchStrategy::Dfs);
+        let mut saw_x_eq_1 = false;
+
+        loop {
+            let mut exec = engine.begin_execution();
+            let mut pcs = [0usize; 3];
+            let mut a = 0i32;
+            let mut b = 0i32;
+            let mut x = 0i32;
+
+            while let Some(tid) = engine.schedule(&mut exec) {
+                match (tid, pcs[tid]) {
+                    (0, 0) => {
+                        engine.process_access(&mut exec, 0, OBJ_B, AccessKind::Read);
+                        if b == 0 {
+                            engine.process_access(&mut exec, 0, OBJ_A, AccessKind::Read);
+                            if a == 0 {
+                                engine.process_access(&mut exec, 0, OBJ_X, AccessKind::Write);
+                                x = 1;
+                            }
+                        }
+                        pcs[0] = 1;
+                        exec.finish_thread(0);
+                    }
+                    (1, 0) => {
+                        engine.process_access(&mut exec, 1, OBJ_B, AccessKind::Write);
+                        b = 1;
+                        pcs[1] = 1;
+                        exec.finish_thread(1);
+                    }
+                    (2, 0) => {
+                        engine.process_access(&mut exec, 2, OBJ_X, AccessKind::Write);
+                        x = 2;
+                        pcs[2] = 1;
+                    }
+                    (2, 1) => {
+                        engine.process_access(&mut exec, 2, OBJ_A, AccessKind::Write);
+                        a = 2;
+                        pcs[2] = 2;
+                        exec.finish_thread(2);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            if x == 1 {
+                saw_x_eq_1 = true;
+            }
+            if !engine.next_execution_after(&exec) {
+                break;
+            }
+        }
+
+        assert!(
+            saw_x_eq_1,
+            "DPOR missed reachable outcome X == 1 (T2:W(X=2) -> T0:R(B==0,A==0),W(X=1) -> T2:W(A=2),T1:W(B=1))"
+        );
+    }
+
+    /// Soundness regression (1.2a): `Read(X) -> LockRelease(L) -> Write(X)` within
+    /// the same scheduling step must still race with another thread's `LockAcquire(L) -> Write(X)`.
+    #[test]
+    fn test_post_release_write_not_dominated_by_pre_release_read_same_path_id() {
+        const OBJ_X: u64 = 10;
+        const LOCK_L: u64 = 99;
+
+        let mut engine = DporEngine::new(2, None, 100, None, SearchStrategy::Dfs);
+        let mut exec = engine.begin_execution();
+
+        // Step 0: T0 reads X, releases L, then writes X in the same path_id = 0
+        assert_eq!(engine.schedule(&mut exec), Some(0));
+        engine.process_access_at(&mut exec, 0, OBJ_X, AccessKind::Read, 0);
+        engine.process_sync(&mut exec, 0, SyncEvent::LockRelease { lock_id: LOCK_L }, Some(0));
+        engine.process_access_at(&mut exec, 0, OBJ_X, AccessKind::Write, 0);
+        exec.finish_thread(0);
+
+        // Step 1: T1 acquires L (joins pre-release VV) then writes X
+        assert_eq!(engine.schedule(&mut exec), Some(1));
+        engine.process_sync(&mut exec, 1, SyncEvent::LockAcquire { lock_id: LOCK_L }, Some(1));
+        engine.process_access_at(&mut exec, 1, OBJ_X, AccessKind::Write, 1);
+        exec.finish_thread(1);
+
+        let x_races: Vec<_> = engine
+            .pending_races()
+            .iter()
+            .filter(|r| r.race_object == Some(OBJ_X))
+            .collect();
+        assert!(
+            !x_races.is_empty(),
+            "post-release Write(X) at same path_id must race with post-acquire Write(X)"
+        );
+    }
+
+    /// Soundness regression (1.2b): `Read(X) -> LockRelease(L) -> Read(X)` under
+    /// span recording at the same `path_id` must retain the post-release VV so
+    /// a subsequent `LockAcquire(L) -> Write(X)` detects the race.
+    #[test]
+    fn test_post_release_span_read_same_path_id_still_races() {
+        const OBJ_X: u64 = 11;
+        const LOCK_L: u64 = 100;
+
+        let mut engine = DporEngine::new(2, None, 100, None, SearchStrategy::Dfs);
+        let mut exec = engine.begin_execution();
+
+        assert_eq!(engine.schedule(&mut exec), Some(0));
+        engine.process_first_access_at(&mut exec, 0, OBJ_X, AccessKind::Read, 0);
+        engine.process_sync(&mut exec, 0, SyncEvent::LockRelease { lock_id: LOCK_L }, Some(0));
+        engine.process_first_access_at(&mut exec, 0, OBJ_X, AccessKind::Read, 0);
+        exec.finish_thread(0);
+
+        assert_eq!(engine.schedule(&mut exec), Some(1));
+        engine.process_sync(&mut exec, 1, SyncEvent::LockAcquire { lock_id: LOCK_L }, Some(1));
+        engine.process_first_access_at(&mut exec, 1, OBJ_X, AccessKind::Write, 1);
+        exec.finish_thread(1);
+
+        let x_races: Vec<_> = engine
+            .pending_races()
+            .iter()
+            .filter(|r| r.race_object == Some(OBJ_X))
+            .collect();
+        assert!(
+            !x_races.is_empty(),
+            "post-release span Read(X) at same path_id must race with post-acquire Write(X)"
+        );
+    }
+
+    /// Soundness regression (1.3): an `inline_skipped` resource-grouped race must
+    /// not be dropped when an intermediate step in `notdep` was disabled at `e_pos`.
+    #[test]
+    fn test_inline_skipped_race_with_disabled_intermediate_is_not_dropped() {
+        const TABLE_A: u64 = 1;
+        const TABLE_B: u64 = 2;
+        const GROUP_A: u64 = 100;
+        const GROUP_B: u64 = 200;
+
+        let mut engine = DporEngine::new(3, None, 100, None, SearchStrategy::Dfs);
+        engine.register_resource_group(TABLE_A, GROUP_A);
+        engine.register_resource_group(TABLE_B, GROUP_B);
+
+        let mut orders: Vec<Vec<usize>> = Vec::new();
+        loop {
+            let mut exec = engine.begin_execution();
+            // T1 starts blocked until T0 runs step 0 (models spawn/unblock).
+            exec.block_thread(1);
+            let mut pcs = [0usize; 3];
+            let mut order_a = Vec::new();
+
+            while let Some(tid) = engine.schedule(&mut exec) {
+                match (tid, pcs[tid]) {
+                    (0, 0) => {
+                        engine.process_synced_io_access(&mut exec, 0, TABLE_A, AccessKind::Write);
+                        order_a.push(0);
+                        exec.unblock_thread(1);
+                        pcs[0] = 1;
+                        exec.finish_thread(0);
+                    }
+                    (1, 0) => {
+                        engine.process_synced_io_access(&mut exec, 1, TABLE_B, AccessKind::Write);
+                        pcs[1] = 1;
+                        exec.finish_thread(1);
+                    }
+                    (2, 0) => {
+                        engine.process_synced_io_access(&mut exec, 2, TABLE_A, AccessKind::Write);
+                        order_a.push(2);
+                        pcs[2] = 1;
+                        exec.finish_thread(2);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            orders.push(order_a);
+            if !engine.next_execution_after(&exec) {
+                break;
+            }
+        }
+
+        assert!(
+            orders.contains(&vec![2, 0]),
+            "resource-grouped race with T1 disabled at e_pos must still reverse [0, 2] to [2, 0]; got {orders:?}"
+        );
+    }
+
+    /// Soundness regression (1.7): `ThreadSpawn` must advance the parent's clock
+    /// so post-spawn parent accesses remain concurrent with the child.
+    #[test]
+    fn test_thread_spawn_increments_parent_clock() {
+        const OBJ_X: u64 = 42;
+        let mut engine = DporEngine::new(2, None, 100, None, SearchStrategy::Dfs);
+        let mut exec = engine.begin_execution();
+
+        assert_eq!(engine.schedule(&mut exec), Some(0));
+        engine.process_sync(&mut exec, 0, SyncEvent::ThreadSpawn { child_thread: 1 }, Some(0));
+        engine.process_access_at(&mut exec, 0, OBJ_X, AccessKind::Write, 0);
+        exec.finish_thread(0);
+
+        assert_eq!(engine.schedule(&mut exec), Some(1));
+        engine.process_access_at(&mut exec, 1, OBJ_X, AccessKind::Read, 1);
+        exec.finish_thread(1);
+
+        assert!(
+            !engine.pending_races().is_empty(),
+            "post-spawn parent write must race with child read"
+        );
+    }
+
+    /// Regression (1.8): an unconsumed `preferred_thread` must not leak into the next execution.
+    #[test]
+    fn test_preferred_thread_does_not_leak_across_executions() {
+        let mut engine = DporEngine::new(2, None, 100, None, SearchStrategy::Dfs);
+        let mut exec1 = engine.begin_execution();
+        assert_eq!(engine.schedule(&mut exec1), Some(0));
+        engine.process_access(&mut exec1, 0, 1, AccessKind::Write);
+        exec1.finish_thread(0);
+        // Set preference while T0 is already finished so it isn't consumed.
+        engine.prefer_next_thread(0);
+        assert_eq!(engine.schedule(&mut exec1), Some(1));
+        engine.process_access(&mut exec1, 1, 1, AccessKind::Write);
+        exec1.finish_thread(1);
+
+        assert!(engine.next_execution_after(&exec1));
+
+        let mut exec2 = engine.begin_execution();
+        // Pos 0 replays T1; pos 1 is new with runnable [0, 1] and active_thread = 1.
+        // Without a leaked preference for T0, active_thread 1 must be chosen at pos 1.
+        assert_eq!(engine.schedule(&mut exec2), Some(1));
+        assert_eq!(engine.schedule(&mut exec2), Some(1));
+    }
 }

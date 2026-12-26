@@ -2336,4 +2336,123 @@ mod tests {
             "T0 must wake up: Write vs Read is a real conflict"
         );
     }
+
+    /// Regression (1.5): preemption bounding must allow non-preemptive choices,
+    /// sibling preemptions within bound, and reverting to prev_active.
+    #[test]
+    fn test_preemption_bound_allows_valid_non_preemptive_and_sibling_choices() {
+        // Case A: prev_active (T0) finished/disabled at pos 1, preemptions == bound (1) from earlier.
+        // Switching to T2 at pos 1 is NOT a preemption (T0 is Disabled), so it must be allowed.
+        let mut path = Path::new(Some(1), SearchStrategy::Dfs);
+        assert_eq!(path.schedule(&[0, 1, 2], 0, 3), Some(0)); // pos 0: T0 (preemptions=0)
+        // Force a preemption at pos 1 to T1 (preemptions=1 == bound)
+        path.insert_wakeup(1, 1, None); // no-op yet
+        assert_eq!(path.schedule(&[0, 1, 2], 0, 3), Some(0)); // pos 1: T0 (preemptions=0)
+        path.insert_wakeup(1, 1, None);
+        assert!(path.step());
+        // Replay pos 0 (T0), pos 1 (T1, preemptions=1 == bound)
+        assert_eq!(path.schedule(&[0, 1, 2], 0, 3), Some(0));
+        assert_eq!(path.schedule(&[0, 1, 2], 0, 3), Some(1));
+        assert_eq!(path.branches[1].preemptions, 1);
+
+        // Case B: sibling preemption at pos 1 (replacing T1 with T2 still has prev_preemptions=0 + 1 == 1 <= bound).
+        path.insert_wakeup(1, 2, None);
+        assert!(
+            path.branches[1].wakeup.contains_thread(2),
+            "sibling preemption T2 at pos 1 uses 1 <= bound=1 preemption and must be allowed"
+        );
+
+        // Case C: at pos 2, T1 finished (only [0, 2] runnable). Switching between T0 and T2
+        // has 0 added preemptions (1 + 0 == 1 <= bound).
+        assert_eq!(path.schedule(&[0, 2], 1, 3), Some(0));
+        assert_eq!(path.branches[2].preemptions, 1);
+        path.insert_wakeup(2, 2, None);
+        assert!(
+            path.branches[2].wakeup.contains_thread(2),
+            "non-preemptive choice at pos 2 when prev_active finished must be allowed at bound=1"
+        );
+    }
+
+    /// Regression (1.6): once a sleeping thread actually executes at `prev`, it
+    /// must be removed from `propagated_sleep_accesses` at `prev + 1`.
+    #[test]
+    fn test_propagate_sleep_wakes_thread_after_it_executes() {
+        use crate::access::{AccessKind, AccessOrigin};
+        let mut path = Path::new(None, SearchStrategy::Dfs);
+
+        // Exec 1: T0 reads 100 at pos 0, T1 reads 200 at pos 1
+        assert_eq!(path.schedule(&[0, 1], 0, 2), Some(0));
+        path.record_access(0, 100, AccessKind::Read, AccessOrigin::PythonMemory);
+        assert_eq!(path.schedule(&[1], 1, 2), Some(1));
+        path.record_access(1, 200, AccessKind::Read, AccessOrigin::PythonMemory);
+        path.insert_wakeup(0, 1, None);
+        assert!(path.step());
+
+        // Exec 2: T1 reads 200 at pos 0 -> T0 stays asleep at pos 1.
+        assert_eq!(path.schedule(&[0, 1], 0, 2), Some(1));
+        path.record_access(0, 200, AccessKind::Read, AccessOrigin::PythonMemory);
+        // At pos 1, T0 actually executes (reads 100).
+        assert_eq!(path.schedule(&[0], 0, 2), Some(0));
+        assert!(path.branches[1].propagated_sleep_accesses.contains_key(&0));
+        path.record_access(1, 100, AccessKind::Read, AccessOrigin::PythonMemory);
+        // At pos 2, T0 already executed at pos 1, so it MUST NOT still be sleeping!
+        assert_eq!(path.schedule(&[0], 0, 2), Some(0));
+        assert!(
+            !path.branches[2].propagated_sleep_accesses.contains_key(&0),
+            "thread 0 executed at pos 1 and must not remain in propagated sleep set at pos 2"
+        );
+    }
+
+    /// Regression (1.9): `schedule_preferred` must retain runnable wakeup-tree
+    /// siblings and `fallback` even when `preemption_bound` is set.
+    #[test]
+    fn test_schedule_preferred_retains_siblings_and_fallback_with_preemption_bound() {
+        let mut path = Path::new(Some(2), SearchStrategy::Dfs);
+        let mut pending = WakeupTree::empty();
+        pending.insert(&[0]); // Disabled at pos 0 below
+        pending.insert(&[1, 2]);
+        pending.insert(&[2, 1]);
+        path.pending_wakeup_subtree = Some(pending);
+
+        // T0 is Disabled; T1 and T2 are Pending. Guided must skip disabled T0, pick T1,
+        // and retain sibling [2, 1] in branch.wakeup.
+        assert_eq!(path.schedule(&[1, 2], 1, 3), Some(1));
+        assert!(
+            path.branches[0].wakeup.contains_thread(2),
+            "runnable sibling T2 must be retained in wakeup tree under preemption_bound"
+        );
+    }
+
+    /// Regression (1.4): `add_conservative_wakeup` must not insert duplicate earlier
+    /// wakeups when an eligible branch already has `thread_id` in its wakeup tree.
+    #[test]
+    fn test_add_conservative_wakeup_does_not_duplicate_earlier_branch() {
+        let mut path = Path::new(Some(1), SearchStrategy::Dfs);
+        // pos 0: T0, pos 1: T0, pos 2: T1 (1 preemption), pos 3: T1 (1 preemption)
+        assert_eq!(path.schedule(&[0, 1, 2], 0, 3), Some(0));
+        assert_eq!(path.schedule(&[0, 1, 2], 0, 3), Some(0));
+        path.insert_wakeup(2, 1, None); // out of bounds
+        assert_eq!(path.schedule(&[0, 1, 2], 0, 3), Some(0));
+        path.insert_wakeup(2, 1, None);
+        assert!(path.step());
+        // Replay pos 0 (T0), pos 1 (T0), pos 2 (T1, preemptions=1), new pos 3 (T1, preemptions=1)
+        assert_eq!(path.schedule(&[0, 1, 2], 0, 3), Some(0));
+        assert_eq!(path.schedule(&[0, 1, 2], 0, 3), Some(0));
+        assert_eq!(path.schedule(&[0, 1, 2], 0, 3), Some(1));
+        assert_eq!(path.schedule(&[0, 1, 2], 1, 3), Some(1));
+        assert_eq!(path.branches[2].preemptions, 1);
+        assert_eq!(path.branches[3].preemptions, 1);
+
+        // Put T2 into pos 2's wakeup (sibling preemption: 0 + 1 == 1 <= bound).
+        path.insert_wakeup(2, 2, None);
+        assert!(path.branches[2].wakeup.contains_thread(2));
+
+        // Now inserting T2 at pos 3 exceeds bound (1 + 1 == 2 > 1) and calls add_conservative_wakeup.
+        // Since pos 2 already has T2 in wakeup, it must NOT also insert T2 at pos 1.
+        path.insert_wakeup(3, 2, None);
+        assert!(
+            !path.branches[1].wakeup.contains_thread(2),
+            "add_conservative_wakeup should stop at pos 2 where T2 is already in wakeup"
+        );
+    }
 }

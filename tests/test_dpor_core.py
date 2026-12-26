@@ -297,3 +297,31 @@ def test_advance_replay_index_recheck_bounds_after_extend_fn() -> None:
     )
     assert actor is None
     assert call_count == 2
+
+
+def test_py_dpor_engine_bounds_checks_and_double_next_execution() -> None:
+    """PyO3 boundary must raise Python exceptions on bad thread IDs, not panic,
+    and calling next_execution() twice must not double-step."""
+    from frontrun._dpor import PyDporEngine
+
+    engine = PyDporEngine(num_threads=2, max_branches=1)
+    execution = engine.begin_execution()
+
+    with pytest.raises(IndexError):
+        execution.finish_thread(5)
+    with pytest.raises(IndexError):
+        engine.report_access(execution, 5, 1, "write")
+    with pytest.raises(IndexError):
+        engine.report_sync(execution, 5, "lock_acquire", 1)
+
+    # First schedule succeeds (step 0), second hits max_branches=1 -> truncated
+    assert engine.schedule(execution) == 0
+    assert engine.schedule(execution) is None
+    assert execution.aborted is True
+    assert execution.truncated is True
+
+    # Calling next_execution() twice must not increment executions_completed twice
+    assert engine.next_execution() is False
+    assert engine.executions_completed == 1
+    assert engine.next_execution() is False
+    assert engine.executions_completed == 1
