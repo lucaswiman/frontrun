@@ -1,12 +1,46 @@
-# ruff: noqa: F403, F405
-# pyright: reportUnusedClass=false
-
 from __future__ import annotations
 
-from frontrun._sql_endpoint_suppression import _clear_all_active_sql_io_contexts
+from typing import Any
 
-from ._shared import *
-from ._shared import _clear_active_sql_io_context, _make_object_key
+__all__ = ["_PreloadBridge"]
+
+from frontrun._opcode_observer import _make_object_key
+from frontrun._real_threading import lock as real_lock
+from frontrun._redis_client import is_redis_tid_suppressed
+from frontrun._sql_endpoint_suppression import (
+    _clear_active_sql_io_context,
+    _clear_all_active_sql_io_contexts,
+    get_active_sql_io_context,
+    is_sql_endpoint_suppressed,
+    is_sql_write_suppressed,
+    is_tid_suppressed,
+)
+
+
+def _sql_write_to_dpor_accesses(raw_sql: str) -> list[tuple[str, str]]:
+    """Map an unsuppressed raw PostgreSQL wire SQL statement to sound DPOR accesses.
+
+    Hashing raw SQL text directly under-merges: two distinct queries touching the
+    same table (e.g. ``UPDATE accounts SET balance = balance - 10`` vs ``- 20``)
+    would get disjoint keys and DPOR would silently prune their race.
+
+    Instead, parse the SQL into table-level read/write resources (``sql:<table>``).
+    Unparseable or opaque statements fall back conservatively to a database-wide
+    write (``sql:__database__``) per the over-merge soundness invariant.
+    """
+    from frontrun._sql_parsing import parse_sql_access
+
+    access = parse_sql_access(raw_sql)
+    pairs: list[tuple[str, str]] = [(f"sql:{table}", "write") for table in sorted(access.write_tables)]
+    pairs.extend((f"sql:{table}", "read") for table in sorted(access.read_tables - access.write_tables))
+    if pairs:
+        return pairs
+    # Transaction control statements (BEGIN/COMMIT/ROLLBACK) have no table
+    # accesses of their own; everything else (e.g. CALL proc(), DDL, parse
+    # failures) is conservatively treated as a database-wide write.
+    if access.tx_op is not None:
+        return []
+    return [("sql:__database__", "write")]
 
 
 class _PreloadBridge:
@@ -50,26 +84,14 @@ class _PreloadBridge:
             self._tid_to_dpor.clear()
             self._pending.clear()
             self._active = False
-        # No mapped worker remains that could own a delayed SQL trace context.
-        # Exploration is globally guarded, so clearing the trace-only registry
-        # cannot interfere with another live bridge.
         _clear_all_active_sql_io_contexts()
 
     def listener(self, event: Any) -> None:
         """IOEventDispatcher callback — buffer the event for the right thread."""
         if not self._active:
             return
-        # Skip close events — closing a file descriptor doesn't mutate the
-        # external resource and creates many spurious conflict points that
-        # force DPOR to explore uninteresting interleavings first.
         if event.kind == "close":
             return
-        # Skip events to known SQL/Redis socket endpoints — the cursor/client
-        # layer already reports at a higher granularity (table/row/key level).
-        # Also skip socket events from permanently-suppressed SQL threads (covers
-        # the race window where connect() events arrive before the endpoint is
-        # registered).  Non-socket events (file I/O) always pass through even
-        # for SQL threads, so DPOR can detect non-SQL conflicts.
         is_socket = event.resource_id.startswith("socket:")
         if is_sql_endpoint_suppressed(event.resource_id):
             return
@@ -79,37 +101,37 @@ class _PreloadBridge:
             return
         if is_socket and is_redis_tid_suppressed(event.tid):
             return
+
+        if event.kind == "sql_write":
+            mapped = _sql_write_to_dpor_accesses(event.resource_id)
+            if not mapped:
+                return
+            detail, call_chain = get_active_sql_io_context(event.tid)
+            if detail is None:
+                compact = " ".join(event.resource_id.split())
+                detail = f"SQL: {compact[:157]}..." if len(compact) > 160 else f"SQL: {compact}"
+            with self._lock:
+                dpor_id = self._tid_to_dpor.get(event.tid)
+                if dpor_id is None:
+                    return
+                bucket = self._pending.setdefault(dpor_id, [])
+                for res_id, kind in mapped:
+                    obj_key = _make_object_key(hash(res_id), res_id)
+                    bucket.append((obj_key, kind, res_id, detail, call_chain))
+            return
+
         with self._lock:
             dpor_id = self._tid_to_dpor.get(event.tid)
             if dpor_id is None:
                 return
-            # Map libc I/O operations to DPOR access kinds.  Using the
-            # actual send/recv distinction (write/read) is critical: the
-            # DPOR engine's ObjectState tracks per-thread latest-read and
-            # latest-write separately.  If we treated all socket I/O as
-            # "write", only the LAST write per thread would be tracked,
-            # and early access positions (e.g. a SELECT recv) would be
-            # overwritten by later ones (e.g. a COMMIT recv).  With
-            # read/write distinction, DPOR iteratively explores wakeup tree
-            # branches through the send/recv pairs to reach the critical interleaving.
-            # sql_write is a SQL *send* and must conflict as a write; connect
-            # and the recv/read paths remain reads.  Treating sql_write as a
-            # read would put two threads' SQL sends in the read bucket so they
-            # never conflict through this path.
-            kind = "write" if event.kind in ("write", "sql_write") else "read"
+            kind = "write" if event.kind == "write" else "read"
             obj_key = _make_object_key(hash(event.resource_id), event.resource_id)
-            detail, call_chain = get_active_sql_io_context(event.tid)
+            # Only attach SQL trace context to socket I/O (not unrelated file I/O).
+            detail, call_chain = get_active_sql_io_context(event.tid) if is_socket else (None, None)
             self._pending.setdefault(dpor_id, []).append((obj_key, kind, event.resource_id, detail, call_chain))
 
     def drain(self, dpor_id: int) -> list[tuple[int, str, str, str | None, list[str] | None]]:
-        """Return and clear buffered events for a DPOR thread.
-
-        Each item is ``(object_key, kind, resource_id, detail, call_chain)``.
-
-        On free-threaded Python the background reader may not have
-        processed pipe data yet, so we poll the dispatcher first to
-        flush any pending bytes into listener callbacks.
-        """
+        """Return and clear buffered events for a DPOR thread."""
         if self._dispatcher is not None:
             self._dispatcher.poll()
         with self._lock:
@@ -118,11 +140,3 @@ class _PreloadBridge:
                 self._pending[dpor_id] = []
                 return events
             return []
-
-
-# ---------------------------------------------------------------------------
-# DPOR Opcode Scheduler
-# ---------------------------------------------------------------------------
-
-
-_SENTINEL = object()

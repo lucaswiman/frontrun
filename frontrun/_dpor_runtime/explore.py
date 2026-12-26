@@ -211,7 +211,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
     if detect_io:
         from frontrun._preload_io import IOEventDispatcher
 
-        preload_dispatcher = IOEventDispatcher()
+        preload_dispatcher = IOEventDispatcher(record_events=False)
         preload_bridge = _PreloadBridge(dispatcher=preload_dispatcher)
         preload_dispatcher.add_listener(preload_bridge.listener)
         preload_dispatcher.start()

@@ -796,15 +796,16 @@ class DporScheduler:
                     _preload_events = self._preload_bridge.drain(thread_id)
                     # Drop events for known SQL/Redis endpoints that raced past
                     # the listener() check due to async pipe delivery.
-                    # Also drop socket events from permanently-suppressed SQL
+                    # Also drop socket events from permanently-suppressed SQL/Redis
                     # threads (belt-and-suspenders for connect-time race).
-                    _is_sql_tid = is_tid_suppressed(threading.get_native_id())
+                    _native_tid = threading.get_native_id()
+                    _is_suppressed_socket_tid = is_tid_suppressed(_native_tid) or is_redis_tid_suppressed(_native_tid)
                     if _preload_events:
                         _preload_events = [
                             ev
                             for ev in _preload_events
                             if not is_sql_endpoint_suppressed(ev[2])
-                            and not (_is_sql_tid and ev[2].startswith("socket:"))
+                            and not (_is_suppressed_socket_tid and ev[2].startswith("socket:"))
                         ]
                     if _preload_events:
                         # Record into trace for human-readable output.  These events

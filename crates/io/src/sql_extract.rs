@@ -35,11 +35,14 @@ pub fn extract_pg_query(buf: &[u8]) -> Option<&str> {
         b'Q' => {
             // Simple query: 'Q' + i32 len + null-terminated SQL
             let end = checked_message_end(buf)?;
+            if buf[end - 1] != 0 {
+                return None;
+            }
             let sql_bytes = &buf[5..end - 1]; // exclude null terminator
             std::str::from_utf8(sql_bytes).ok()
         }
         b'P' => {
-            // Parse message: 'P' + i32 len + name(str0) + query(str0) + i16 nparams
+            // Parse message: 'P' + i32 len + name(str0) + query(str0) + i16 nparams + nparams*i32 OIDs
             let end = checked_message_end(buf)?;
             let payload = &buf[5..end];
             // Skip statement name (null-terminated)
@@ -47,6 +50,18 @@ pub fn extract_pg_query(buf: &[u8]) -> Option<&str> {
             let query_start = name_end + 1;
             let remaining = &payload[query_start..];
             let query_end = remaining.iter().position(|&b| b == 0)?;
+            let after_query = &remaining[query_end + 1..];
+            if after_query.len() < 2 {
+                return None;
+            }
+            let nparams = i16::from_be_bytes([after_query[0], after_query[1]]);
+            if nparams < 0 {
+                return None;
+            }
+            let expected_tail = 2usize.checked_add((nparams as usize).checked_mul(4)?)?;
+            if after_query.len() != expected_tail {
+                return None;
+            }
             std::str::from_utf8(&remaining[..query_end]).ok()
         }
         _ => None,
@@ -240,9 +255,9 @@ mod tests {
 
     #[test]
     fn test_single_byte_buffer() {
-        assert_eq!(extract_pg_query(&[b'Q']), None);
-        assert_eq!(extract_pg_query(&[b'P']), None);
-        assert_eq!(extract_pg_query(&[b'X']), None);
+        assert_eq!(extract_pg_query(b"Q"), None);
+        assert_eq!(extract_pg_query(b"P"), None);
+        assert_eq!(extract_pg_query(b"X"), None);
     }
 
     #[test]

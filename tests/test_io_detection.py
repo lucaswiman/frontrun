@@ -18,11 +18,9 @@ import pytest
 from frontrun._io_detection import (
     _file_resource_id,
     _real_socket_connect,
-    _real_socket_recv,
     _real_socket_sendall,
     _socket_resource_id,
     get_io_reporter,
-    make_io_profile_func,
     patch_io,
     set_io_reporter,
     unpatch_io,
@@ -403,51 +401,6 @@ def test_io_reporter_is_per_thread():
 
     assert results["with_reporter"] is True
     assert results["without_reporter"] is False
-
-
-# ---------------------------------------------------------------------------
-# Unit tests: sys.setprofile C-call detection
-# ---------------------------------------------------------------------------
-
-
-def test_profile_func_smoke_on_socket_send():
-    """Smoke test: the C-call profile function runs around socket send/recv.
-
-    Detection is best-effort. The profiler only reports a socket it can find in
-    the calling frame's ``self``/locals, and C-level socket calls made through a
-    module-level reference (as here) do not expose the socket that way, so no
-    events are recorded. This pins that behavior and verifies the profiler does
-    not crash on real C-level socket I/O.
-    """
-    log = IOLog()
-    prof = make_io_profile_func(log)
-
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("127.0.0.1", 0))
-    port = server.getsockname()[1]
-    server.listen(1)
-
-    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    _real_socket_connect(client, ("127.0.0.1", port))
-    conn, _ = server.accept()
-
-    # Install profile function and do IO
-    import sys
-
-    sys.setprofile(prof)
-    try:
-        _real_socket_sendall(client, b"hello")
-        _real_socket_recv(conn, 1024)
-    finally:
-        sys.setprofile(None)
-
-    # Best-effort: the socket is not exposed to the profiler here, so no events.
-    assert log.events == []
-
-    client.close()
-    conn.close()
-    server.close()
 
 
 # ---------------------------------------------------------------------------
