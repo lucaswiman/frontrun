@@ -379,3 +379,51 @@ class TestReaderLoopEOF:
             assert received, "reader stopped delivering events after a concurrent drain"
         finally:
             dispatcher.stop()
+
+
+class TestPreloadSafetyRegressions:
+    def test_parse_event_line_rejects_extra_fields(self) -> None:
+        assert _parse_event_line("write\tfile:/tmp/a\t3\t1\t1\textra\n") is None
+
+    def test_stop_unstarted_does_not_clobber_active_dispatcher(self) -> None:
+        """Calling stop() on an unstarted IOEventDispatcher must not reset active pipe fds."""
+        active = IOEventDispatcher()
+        active.start()
+        try:
+            idle = IOEventDispatcher()
+            idle.stop()
+            assert "FRONTRUN_IO_FD" in os.environ
+        finally:
+            active.stop()
+
+    def test_active_dispatcher_does_not_corrupt_subprocess_files(self, preload_lib, tmp_path) -> None:
+        """An active parent IOEventDispatcher must not cause preloaded child processes
+        to write frontrun TSV event lines into an unrelated child file reusing the fd."""
+        target = tmp_path / "child_output.txt"
+        with IOEventDispatcher() as dispatcher:
+            assert dispatcher._write_fd is not None
+            child_code = (
+                "import os, pathlib\n"
+                f"p = pathlib.Path({str(target)!r})\n"
+                "fds = []\n"
+                "try:\n"
+                "    for _ in range(32):\n"
+                "        fd = os.open(str(p), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o644)\n"
+                "        fds.append(fd)\n"
+                "        os.write(fd, b'ok\\n')\n"
+                "finally:\n"
+                "    for fd in fds:\n"
+                "        os.close(fd)\n"
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", child_code],
+                env={**os.environ, _PRELOAD_ENV_VAR: str(preload_lib)},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert res.returncode == 0, res.stderr
+
+        content = target.read_text()
+        assert "\t" not in content, f"Child file was corrupted with preload TSV lines: {content[:200]!r}"
+        assert all(line == "ok" for line in content.splitlines())

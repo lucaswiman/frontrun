@@ -279,4 +279,31 @@ mod tests {
         buf.extend_from_slice(&[0u8; 16]);
         assert_eq!(extract_pg_query(&buf), None);
     }
+
+    #[test]
+    fn test_simple_query_requires_null_terminator() {
+        // 'Q' message whose last byte is NOT 0x00 is not a valid PG Simple Query.
+        let buf = b"Q\x00\x00\x00\x09SELECT";
+        assert_eq!(extract_pg_query(buf), None);
+    }
+
+    #[test]
+    fn test_parse_message_validates_nparams_length() {
+        // 'P' message missing the trailing 2-byte nparams field after query\0.
+        let mut buf = Vec::new();
+        buf.push(b'P');
+        buf.extend_from_slice(&(4u32 + 1 + 9).to_be_bytes());
+        buf.push(0x00); // empty name
+        buf.extend_from_slice(b"SELECT 1\0");
+        assert_eq!(extract_pg_query(&buf), None);
+
+        // 'P' message claiming nparams=2 (needs 8 OID bytes) but providing only 2 bytes.
+        let mut buf2 = Vec::new();
+        buf2.push(b'P');
+        buf2.extend_from_slice(&(4u32 + 1 + 9 + 2).to_be_bytes());
+        buf2.push(0x00);
+        buf2.extend_from_slice(b"SELECT 1\0");
+        buf2.extend_from_slice(&2u16.to_be_bytes());
+        assert_eq!(extract_pg_query(&buf2), None);
+    }
 }

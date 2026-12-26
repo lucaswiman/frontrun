@@ -585,3 +585,69 @@ def test_different_endpoints_different_resource_ids():
     conn2.close()
     server1.close()
     server2.close()
+
+
+def test_patch_io_is_reference_counted(tmp_path):
+    """Nested patch_io()/unpatch_io() must keep I/O patching active until outer unpatch."""
+    import builtins
+
+    from frontrun._io_detection import _real_open
+
+    patch_io()
+    try:
+        patch_io()
+        unpatch_io()
+        assert builtins.open is not _real_open
+    finally:
+        unpatch_io()
+    assert builtins.open is _real_open
+
+
+def test_pathlib_io_open_detected(tmp_path):
+    """pathlib.Path.write_text/read_text (via io.open) must report file I/O."""
+    log = IOLog()
+    target = tmp_path / "pathlib_target.txt"
+    patch_io()
+    set_io_reporter(log)
+    try:
+        target.write_text("hello")
+        assert target.read_text() == "hello"
+    finally:
+        set_io_reporter(None)
+        unpatch_io()
+
+    writes = [r for r, k in log.events if k == "write" and str(target) in r]
+    reads = [r for r, k in log.events if k == "read" and str(target) in r]
+    assert writes, f"pathlib write_text not detected: {log.events}"
+    assert reads, f"pathlib read_text not detected: {log.events}"
+
+
+def test_socket_resource_id_formatting_matches_rust_canonical_format():
+    """IPv6, IPv4-mapped IPv6, and Unix peer formatting must match crates/io."""
+    from frontrun._io_detection import _address_resource_id
+    from frontrun._sql_endpoint_suppression import _socket_resource_id_from_peer
+
+    cases = [
+        (("127.0.0.1", 5432), "socket:127.0.0.1:5432"),
+        (("::1", 5432, 0, 0), "socket:[0000:0000:0000:0000:0000:0000:0000:0001]:5432"),
+        (("::ffff:127.0.0.1", 5432, 0, 0), "socket:[0000:0000:0000:0000:0000:ffff:7f00:0001]:5432"),
+        ("/var/run/postgresql/.s.PGSQL.5432", "socket:unix:/var/run/postgresql/.s.PGSQL.5432"),
+        (b"\x00my_abstract", "socket:unix:abstract:my_abstract"),
+    ]
+    for peer, expected in cases:
+        assert _address_resource_id(peer) == expected
+        assert _socket_resource_id_from_peer(peer) == expected
+
+
+def test_socket_resource_id_from_fd_returns_none_for_non_socket():
+    """Non-socket fds (pipes, regular files) must return None, not raise OSError."""
+    import os
+
+    from frontrun._sql_endpoint_suppression import _socket_resource_id_from_fd
+
+    r_fd, w_fd = os.pipe()
+    try:
+        assert _socket_resource_id_from_fd(r_fd) is None
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
