@@ -452,10 +452,16 @@ async def test_parameters_passed_as_keyword() -> None:
         # Keyword 'parameters' is legal on the unpatched method.
         cursor = await conn.execute("SELECT * FROM users WHERE id = ?", parameters=(1,))
         rows = await cursor.fetchall()
+        inserted_ids = list(log.resource_ids)
+        log.clear()
+        await conn.execute("SELECT * FROM users WHERE id = ?", parameters=(999,))
+        non_inserted_ids = list(log.resource_ids)
 
     assert rows == [(1, "Alice")]
-    # Row-level resolution should still see the parameter value.
-    assert any("1" in r for r in log.resource_ids), log.resource_ids
+    # Row-level resolution should see the parameter value: inserted row resolves
+    # via the insert-tracker alias, and a non-inserted row keeps the literal key.
+    assert any(r.endswith(":setup_ins0") for r in inserted_ids), inserted_ids
+    assert any(r.endswith(":(('id', '999'),)") for r in non_inserted_ids), non_inserted_ids
 
 
 @pytest.mark.asyncio
@@ -646,7 +652,7 @@ async def test_row_level_predicate_in_resource_id() -> None:
     # With parameter resolution, should produce a row-level resource ID
     ids = log.resource_ids
     assert len(ids) > 0
-    assert any("42" in r for r in ids), f"Expected row-level ID with '42', got {ids}"
+    assert any(r.endswith(":(('id', '42'),)") for r in ids), f"Expected row-level ID for id=42, got {ids}"
 
 
 @pytest.mark.asyncio
