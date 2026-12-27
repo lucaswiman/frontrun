@@ -2529,4 +2529,38 @@ mod tests {
             );
         }
     }
+
+    /// Regression (PR #293): `discard_last_schedule_step` must NOT pop
+    /// `execution.schedule_trace` when `self.path.discard_last_step` returns false.
+    #[test]
+    fn test_discard_last_schedule_step_preserves_schedule_trace_when_path_rejects() {
+        let mut engine = DporEngine::new(2, None, 100, Some(10), SearchStrategy::Dfs);
+
+        // Exec 1: build a 2-step path (pos 0: T0, pos 1: T0) and wake T1 at pos 1.
+        let mut exec1 = engine.begin_execution();
+        assert_eq!(engine.schedule(&mut exec1), Some(0));
+        assert_eq!(engine.schedule(&mut exec1), Some(0));
+        engine.path.insert_wakeup(1, 1);
+        assert!(engine.next_execution_after(&exec1));
+
+        // Exec 2 (replay): pos=1 < depth=2, so path.discard_last_step(0) must return false.
+        let mut exec2 = engine.begin_execution();
+        let chosen = engine.schedule(&mut exec2).unwrap();
+        assert_eq!(chosen, 0);
+        assert_eq!(engine.path.current_position(), 1);
+        assert_eq!(engine.path.depth(), 2);
+
+        engine.discard_last_schedule_step(&mut exec2, chosen);
+
+        assert_eq!(
+            exec2.schedule_trace,
+            vec![0],
+            "schedule_trace must not be popped when path.discard_last_step rejects the discard"
+        );
+        assert_eq!(
+            exec2.schedule_trace.len(),
+            engine.path.current_position(),
+            "schedule_trace length must stay in sync with path.current_position()"
+        );
+    }
 }

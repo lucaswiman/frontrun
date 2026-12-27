@@ -242,4 +242,48 @@ mod tests {
             "older out-of-order path_id=0 must not overwrite newer path_id=2"
         );
     }
+
+    /// Regression (PR #293): recording a non-attribute access at the same `path_id`
+    /// as an existing attribute access must preserve `is_attribute == true` in both
+    /// `record_access` and `record_access_span` (for both `first` and `last`).
+    #[test]
+    fn test_record_access_and_span_preserve_is_attribute_true_on_same_path_id() {
+        let vv0 = VersionVec::new(2);
+        let mut vv2 = VersionVec::new(2);
+        vv2.increment(0);
+
+        // 1. record_access at path_id=0
+        let mut single = ObjectState::new();
+        single.record_access(Access::with_attribute(0, vv0.clone(), 0, true), AccessKind::Write);
+        single.record_access(Access::with_attribute(0, vv0.clone(), 0, false), AccessKind::Write);
+        let single_ok = single
+            .dependent_accesses(AccessKind::Read, 1)
+            .first()
+            .is_some_and(|a| a.path_id == 0 && a.is_attribute);
+
+        // 2. record_access_span first at path_id=0
+        let mut span = ObjectState::new();
+        span.record_access_span(Access::with_attribute(0, vv0.clone(), 0, true), AccessKind::Write);
+        span.record_access_span(Access::with_attribute(0, vv0.clone(), 0, false), AccessKind::Write);
+        let span_first_ok = span
+            .dependent_accesses(AccessKind::Read, 1)
+            .iter()
+            .find(|a| a.path_id == 0)
+            .is_some_and(|a| a.is_attribute);
+
+        // 3. record_access_span last at path_id=2
+        span.record_access_span(Access::with_attribute(2, vv2.clone(), 0, true), AccessKind::Write);
+        span.record_access_span(Access::with_attribute(2, vv2.clone(), 0, false), AccessKind::Write);
+        let span_last_ok = span
+            .dependent_accesses(AccessKind::Read, 1)
+            .iter()
+            .find(|a| a.path_id == 2)
+            .is_some_and(|a| a.is_attribute);
+
+        assert_eq!(
+            (single_ok, span_first_ok, span_last_ok),
+            (true, true, true),
+            "is_attribute=true must be preserved on same-path_id updates: record_access={single_ok}, span.first={span_first_ok}, span.last={span_last_ok}"
+        );
+    }
 }

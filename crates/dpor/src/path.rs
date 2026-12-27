@@ -2050,4 +2050,83 @@ mod tests {
             "compute_notdep must not report commute=true when e_branch performed a synchronization op"
         );
     }
+
+    /// Regression (PR #293): under preemption bounding, `Path::step()`'s
+    /// `collect_future` must not leak a thread's later step across an
+    /// intervening step executed by a different thread into `ExploredStep.steps`.
+    #[test]
+    fn test_preemption_bound_collect_future_does_not_leak_post_intervention_steps() {
+        const OBJ_A: u64 = 10;
+        const OBJ_B: u64 = 20;
+        const OBJ_C: u64 = 30;
+
+        let mut path = Path::new(Some(2), SearchStrategy::Dfs);
+
+        // Execute: pos 0 = T0 (Write OBJ_A), pos 1 = T2 (Write OBJ_B), pos 2 = T0 (Write OBJ_C).
+        let mut guidance = WakeupTree::empty();
+        guidance.insert(&[0, 2, 0]);
+        path.pending_wakeup_subtree = Some(guidance);
+        assert_eq!(path.schedule(&[0, 1, 2], 0, 3), Some(0));
+        path.record_access(0, OBJ_A, AccessKind::Write);
+        assert_eq!(path.schedule(&[0, 1, 2], 0, 3), Some(2));
+        path.record_access(1, OBJ_B, AccessKind::Write);
+        assert_eq!(path.schedule(&[0, 1, 2], 2, 3), Some(0));
+        path.record_access(2, OBJ_C, AccessKind::Write);
+
+        // Backtrack to branch 0 and switch to T1. Popping pos 2 (T0: OBJ_C)
+        // followed by intervening pos 1 (T2: OBJ_B) must not leak T0's
+        // post-intervention access to OBJ_C into branch 0's ExploredStep.
+        path.insert_wakeup(0, 1);
+        assert!(path.step());
+        assert_eq!(path.branches[0].active_thread, 1);
+
+        let explored = path.branches[0]
+            .explored_steps
+            .get(&0)
+            .expect("T0 must have an ExploredStep snapshot at branch 0 after backtracking to T1");
+        assert!(
+            !explored.steps.iter().any(|s| s.contains_key(&OBJ_C)),
+            "T0's ExploredStep at branch 0 must not leak post-intervention access to OBJ_C across T2's step at branch 1; got {:?}",
+            explored.steps
+        );
+    }
+
+    /// Regression (PR #293): `propagate_sleep` must wake a sleeping step with
+    /// `runnable_change = true` (even with non-empty independent accesses and
+    /// `synchronization = false`, `opaque_sync = false`) when `prev_branch` has
+    /// `opaque_sync = true` (`synchronization = false`).
+    #[test]
+    fn test_propagate_sleep_opaque_sync_vs_runnable_change() {
+        let mut path = Path::new(None, SearchStrategy::Dfs);
+
+        assert_eq!(path.schedule(&[0, 1], 0, 2), Some(0));
+        assert_eq!(path.schedule(&[0, 1], 0, 2), Some(0));
+
+        // Configure branch 0 as T1 executing an opaque sync (synchronization = false).
+        let mut step0_accesses = HashMap::new();
+        step0_accesses.insert(100, AccessKind::Read);
+        path.branches[0].active_thread = 1;
+        path.branches[0].synchronization = false;
+        path.branches[0].opaque_sync = true;
+        path.branches[0].runnable_change = false;
+        path.branches[0].active_accesses = HashMap::from([(200, AccessKind::Read)]);
+        path.branches[0].sleep[0] = true;
+        path.branches[0].explored_steps.insert(
+            0,
+            Arc::new(ExploredStep {
+                steps: vec![step0_accesses],
+                synchronization: false,
+                opaque_sync: false,
+                runnable_change: true,
+                trace_status: TraceStatus::Complete,
+            }),
+        );
+
+        path.propagate_sleep(1);
+
+        assert!(
+            !path.branches[1].propagated_sleep_steps.contains_key(&0),
+            "sleeping step with runnable_change=true and non-empty independent accesses must wake across prev_branch with opaque_sync=true"
+        );
+    }
 }
