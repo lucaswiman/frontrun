@@ -6,7 +6,7 @@ from __future__ import annotations
 import weakref
 from collections.abc import Iterable
 
-from frontrun._cooperative import _purge_spin_schedulers
+from frontrun._cooperative import _purge_spin_schedulers, _scheduler_tls
 from frontrun._dpor_core import ReplayEngine as _ReplayEngine
 from frontrun._dpor_core import ReplayExecution as _ReplayExecution
 from frontrun._dpor_core import (
@@ -36,6 +36,27 @@ from .preload_bridge import _PreloadBridge
 # tolerates the transient "all blocked" states that occur while threads hand off
 # the scheduler turn, without waiting out the full wall-clock deadlock_timeout.
 _EXACT_DEADLOCK_CONFIRM_SECONDS = 0.1
+
+
+class _MachineryCondition(real_condition):
+    """Real Condition that keeps ``_in_dpor_machinery()`` True whenever held.
+
+    Prevents GC-triggered ``__del__`` chains (e.g. ``redis.Redis.__del__`` ->
+    ``ConnectionPool.disconnect()``) from re-entering the non-reentrant
+    scheduler condition on the same thread when allocations happen inside
+    ``after_io``, ``_io_reporter``, ``after_sync_retry``, etc. (defect #7).
+    """
+
+    def __enter__(self) -> bool:
+        entered = super().__enter__()
+        _scheduler_tls._dpor_condition_depth = getattr(_scheduler_tls, "_dpor_condition_depth", 0) + 1
+        return entered
+
+    def __exit__(self, *args: Any) -> None:
+        try:
+            super().__exit__(*args)
+        finally:
+            _scheduler_tls._dpor_condition_depth = max(0, getattr(_scheduler_tls, "_dpor_condition_depth", 1) - 1)
 
 
 class DporScheduler:
@@ -108,7 +129,7 @@ class DporScheduler:
         # reporter, and the main frontrun.explore loop.
         self._engine_lock: threading.Lock = engine_lock if engine_lock is not None else real_lock()
         self._lock = real_lock()
-        self._condition = real_condition(self._lock)
+        self._condition = _MachineryCondition(self._lock)
         # Shared virtual-clock protocol (single source of deadline membership +
         # blocking-spin flags).  DPOR wires the engine block/unblock + clock-actor
         # sync into it; the callbacks run under the engine_lock the port holds.

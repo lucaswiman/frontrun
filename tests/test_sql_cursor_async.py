@@ -35,6 +35,7 @@ from frontrun._sql_cursor_async import (
     patch_sql_async,
     unpatch_sql_async,
 )
+from frontrun._sql_insert_tracker import clear_insert_tracker
 from tests.io_test_helpers import IOLog
 
 # ---------------------------------------------------------------------------
@@ -107,6 +108,7 @@ def async_sql_scheduler() -> Generator[tuple[AsyncSqlScheduler, Any], None, None
 @pytest.fixture(autouse=True)
 def _cleanup_async_sql_patch() -> Generator[None, None, None]:
     """Ensure async SQL patching is cleaned up between tests."""
+    clear_insert_tracker()
     yield
     # aiosqlite 0.22 resolves close() after queuing its worker stop.  Join
     # already-closing non-daemon workers before the global leak check runs.
@@ -117,6 +119,7 @@ def _cleanup_async_sql_patch() -> Generator[None, None, None]:
     _ASYNC_ORIGINAL_METHODS.clear()
     _ASYNC_PATCHES.clear()
     sql_cursor_async_mod._sql_async_patched = False
+    clear_insert_tracker()
     set_io_reporter(None)
     if hasattr(_io_tls, "_sql_suppress"):
         _io_tls._sql_suppress = False

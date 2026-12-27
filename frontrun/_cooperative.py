@@ -129,9 +129,12 @@ def _in_dpor_machinery() -> bool:
 
     When this is set, cooperative locks fall back to real blocking to avoid
     reentrancy deadlocks (e.g., when GC triggers ``__del__`` during
-    ``_process_opcode`` or ``_sync_reporter``).
+    ``_process_opcode``, ``_sync_reporter``, or any ``scheduler._condition``
+    critical section).
     """
-    return getattr(_scheduler_tls, "_in_dpor_machinery", False)
+    return bool(getattr(_scheduler_tls, "_in_dpor_machinery", False)) or (
+        getattr(_scheduler_tls, "_dpor_condition_depth", 0) > 0
+    )
 
 
 def _set_owner_and_report(primitive: "CooperativeLock | CooperativeRLock", event: str) -> None:
@@ -712,6 +715,8 @@ class CooperativeLock:
                 after_sync_retry(thread_id)
 
     def locked(self) -> bool:
+        if _in_dpor_machinery():
+            return self._lock.locked()
         self._report("lock_probe")
         return self._lock.locked()
 
@@ -1024,6 +1029,8 @@ class CooperativeRLock:
                     after_sync_retry(thread_id)
 
     def locked(self) -> bool:
+        if _in_dpor_machinery():
+            return self._lock.locked()
         self._report("lock_probe")
         return self._lock.locked()
 
