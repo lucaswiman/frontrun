@@ -150,6 +150,29 @@ class TestPython311AsyncCompat:
 
         asyncio.run(scenario())
 
+    def test_frontrun_wait_for_does_not_swallow_preexisting_cancel_on_expiry(self) -> None:
+        """A pending cancel set before frontrun_wait_for must raise CancelledError, not TimeoutError."""
+
+        async def _run() -> str:
+            cond = asyncio.Condition()
+
+            async def _inner() -> str:
+                async with cond:
+                    cur = asyncio.current_task()
+                    assert cur is not None
+                    cur.cancel()
+                    try:
+                        await frontrun_wait_for(cond.wait(), timeout=0.0)
+                    except TimeoutError:
+                        return "timeout"
+                    except asyncio.CancelledError:
+                        return "cancelled"
+                    return "returned"
+
+            return await asyncio.create_task(_inner())
+
+        assert asyncio.run(_run()) == "cancelled"
+
     def test_in_real_timed_wait_detects_py311_wait_for_release_waiter(self) -> None:
         """_in_real_timed_wait must recognize Python 3.11 wait_for's _release_waiter handles."""
 
