@@ -122,9 +122,14 @@ SuppressionSafe ==
     (IsCorrectParse(op1_parse, op1_stmt, op1_table) /\ IsCorrectParse(op2_parse, op2_stmt, op2_table))
     => (GroundTruthConflict => EffectiveConflict)
 
-\* INVARIANT 2: Parse failure / opaque SQL conservatively conflicts with all operations
+\* INVARIANT 2: Parse failure or empty-table-set parse conservatively conflicts
+\* with all operations. Stated directly from parser fields (not reusing
+\* `IsOpaque`) so weakening `IsOpaque` cannot satisfy this invariant vacuously.
+ParseUnusable(parse) ==
+    ~parse.parsed \/ (parse.tables_read \union parse.tables_write) = {}
+
 OpaqueFallbackConflictsAll ==
-    (IsOpaque(op1_parse) \/ IsOpaque(op2_parse))
+    (ParseUnusable(op1_parse) \/ ParseUnusable(op2_parse))
     => EffectiveConflict
 
 AllInvariants ==

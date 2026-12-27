@@ -11,7 +11,7 @@
 //! is available for computing `notdep` sequences. Happens-before is tracked
 //! via vector clocks (Section 10, JACM'17 p.34-35).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::access::{Access, AccessKind};
 use crate::object::{ObjectId, ObjectState};
@@ -47,6 +47,12 @@ pub struct Execution {
     pub aborted: bool,
     pub truncated: bool,
     pub schedule_trace: Vec<usize>,
+    /// Per-step vector clock snapshots captured when each scheduling step ran
+    /// (and updated for same-step synchronization), so delayed pinned reports
+    /// (`process_*_access_at`) evaluate happens-before against the clock at their
+    /// attributed step rather than post-synchronization clocks.
+    pub step_dpor_vv: Vec<VersionVec>,
+    pub step_io_vv: Vec<VersionVec>,
 }
 
 impl Execution {
@@ -59,6 +65,8 @@ impl Execution {
             aborted: false,
             truncated: false,
             schedule_trace: Vec::new(),
+            step_dpor_vv: Vec::new(),
+            step_io_vv: Vec::new(),
         }
     }
 
@@ -93,6 +101,7 @@ struct DeferredLockRelease {
 struct DeferredLockAcquire {
     thread_id: usize,
     path_id: usize,
+    lock_id: u64,
 }
 
 /// A non-blocking acquire attempt (trylock) recorded during execution.
@@ -192,7 +201,10 @@ impl DporEngine {
         }
         let preferred = self.preferred_thread;
         let replaying = self.path.current_position() < self.path.depth();
-        let chosen = self.path.schedule_preferred(&runnable, execution.active_thread, self.num_threads, preferred)?;
+        let Some(chosen) = self.path.schedule_preferred(&runnable, execution.active_thread, self.num_threads, preferred) else {
+            execution.aborted = true;
+            return None;
+        };
         if !replaying && preferred == Some(chosen) {
             self.preferred_thread = None;
         }
@@ -200,7 +212,39 @@ impl DporEngine {
         execution.threads[chosen].io_vv.increment(chosen);
         execution.active_thread = chosen;
         execution.schedule_trace.push(chosen);
+        let pid = self.path.current_position() - 1;
+        if execution.step_dpor_vv.len() <= pid {
+            execution.step_dpor_vv.resize(pid + 1, VersionVec::new(self.num_threads));
+            execution.step_io_vv.resize(pid + 1, VersionVec::new(self.num_threads));
+        }
+        execution.step_dpor_vv[pid] = execution.threads[chosen].dpor_vv.clone();
+        execution.step_io_vv[pid] = execution.threads[chosen].io_vv.clone();
         Some(chosen)
+    }
+
+    /// Roll back a just-scheduled no-op transition (e.g. a clock actor step
+    /// that did not fire) from both `execution` and `self.path` so trace indices,
+    /// vector clocks, and `max_branches` remain exact.
+    pub fn discard_last_schedule_step(&mut self, execution: &mut Execution, thread_id: usize) {
+        if execution.schedule_trace.last() != Some(&thread_id) {
+            return;
+        }
+        if self.path.discard_last_step(thread_id) {
+            execution.schedule_trace.pop();
+            execution.step_dpor_vv.pop();
+            execution.step_io_vv.pop();
+            let cur_dpor = execution.threads[thread_id].dpor_vv.get(thread_id);
+            execution.threads[thread_id]
+                .dpor_vv
+                .set(thread_id, cur_dpor.saturating_sub(1));
+            let cur_io = execution.threads[thread_id].io_vv.get(thread_id);
+            execution.threads[thread_id]
+                .io_vv
+                .set(thread_id, cur_io.saturating_sub(1));
+            execution.active_thread = execution.schedule_trace.last().copied().unwrap_or(0);
+        } else {
+            execution.schedule_trace.pop();
+        }
     }
 
     pub fn prefer_next_thread(&mut self, thread_id: usize) {
@@ -221,7 +265,15 @@ impl DporEngine {
         check_resource_group: bool,
         is_attribute_race: bool,
     ) {
-        let current_vv = if use_io_vv {
+        let current_vv = if self.path.branch_active_thread(current_path_id) == Some(thread_id)
+            && current_path_id < execution.step_dpor_vv.len()
+        {
+            if use_io_vv {
+                execution.step_io_vv[current_path_id].clone()
+            } else {
+                execution.step_dpor_vv[current_path_id].clone()
+            }
+        } else if use_io_vv {
             execution.threads[thread_id].io_vv.clone()
         } else {
             execution.threads[thread_id].dpor_vv.clone()
@@ -234,25 +286,43 @@ impl DporEngine {
         let pending_races = &mut self.pending_races;
 
         object_state.for_each_dependent_access(kind, thread_id, |prev_access| {
-            if !prev_access.happens_before(&current_vv) {
-                let skip_inline = has_group
-                    && path.has_cross_group_intermediates(
+            let (earlier_pid, later_pid, later_thread, is_concurrent) =
+                if prev_access.path_id <= current_path_id {
+                    (
                         prev_access.path_id,
                         current_path_id,
+                        thread_id,
+                        !prev_access.happens_before(&current_vv),
+                    )
+                } else {
+                    // Delayed pinned report arrived after a physically later access:
+                    // normalize direction so `prev_path_id < current_path_id`.
+                    (
+                        current_path_id,
+                        prev_access.path_id,
+                        prev_access.thread_id,
+                        !current_vv.partial_le(&prev_access.dpor_vv),
+                    )
+                };
+            if is_concurrent {
+                let skip_inline = has_group
+                    && path.has_cross_group_intermediates(
+                        earlier_pid,
+                        later_pid,
                         resource_groups,
                     );
                 pending_races.push(PendingRace {
-                    prev_path_id: prev_access.path_id,
-                    current_path_id,
-                    thread_id,
+                    prev_path_id: earlier_pid,
+                    current_path_id: later_pid,
+                    thread_id: later_thread,
                     race_object: Some(object_id),
                     inline_skipped: skip_inline,
-                    is_attribute_race,
+                    is_attribute_race: is_attribute_race || prev_access.is_attribute,
                 });
             }
         });
 
-        let access = Access::new(current_path_id, current_vv, thread_id);
+        let access = Access::with_attribute(current_path_id, current_vv, thread_id, is_attribute_race);
         if span_recording {
             object_state.record_access_span(access, kind);
         } else {
@@ -394,7 +464,7 @@ impl DporEngine {
     }
 
     /// Like [`process_io_access`] but uses a specific `path_id`.
-    fn process_io_access_at(
+    pub fn process_io_access_at(
         &mut self,
         execution: &mut Execution,
         thread_id: usize,
@@ -437,8 +507,16 @@ impl DporEngine {
         self.path.mark_synchronization(pid);
         match event {
             SyncEvent::LockAcquire { lock_id } => {
-                if let Some(release_vv) = execution.lock_release_vv.get(&lock_id) {
-                    execution.threads[thread_id].dpor_vv.join(release_vv);
+                if let Some(release_vv) = execution.lock_release_vv.get(&lock_id).cloned() {
+                    execution.threads[thread_id].dpor_vv.join(&release_vv);
+                    // Propagate the acquired happens-before edge to `pid` and any
+                    // already pre-scheduled later steps of `thread_id` (e.g. from
+                    // `before_sync_retry` committing the next step before acquire).
+                    for p in pid..execution.step_dpor_vv.len() {
+                        if self.path.branch_active_thread(p) == Some(thread_id) {
+                            execution.step_dpor_vv[p].join(&release_vv);
+                        }
+                    }
                 }
                 let lock_obj_id = lock_id ^ Self::LOCK_OBJECT_XOR;
                 self.process_io_access_at(execution, thread_id, lock_obj_id, AccessKind::Write, pid);
@@ -446,6 +524,7 @@ impl DporEngine {
                 self.deferred_lock_acquires.push(DeferredLockAcquire {
                     thread_id,
                     path_id: pid,
+                    lock_id,
                 });
             }
             SyncEvent::LockAttempt { lock_id, acquired } => {
@@ -471,6 +550,14 @@ impl DporEngine {
                 // local epoch so post-release accesses remain concurrent with
                 // the acquirer's post-wake accesses.
                 execution.threads[thread_id].dpor_vv.increment(thread_id);
+                let post_epoch = execution.threads[thread_id].dpor_vv.get(thread_id);
+                for p in pid..execution.step_dpor_vv.len() {
+                    if self.path.branch_active_thread(p) == Some(thread_id)
+                        && execution.step_dpor_vv[p].get(thread_id) < post_epoch
+                    {
+                        execution.step_dpor_vv[p].set(thread_id, post_epoch);
+                    }
+                }
                 self.deferred_lock_releases.push(DeferredLockRelease {
                     thread_id,
                     path_id: pid,
@@ -482,6 +569,12 @@ impl DporEngine {
                 let joined_io_vv = execution.threads[joined_thread].io_vv.clone();
                 execution.threads[thread_id].dpor_vv.join(&joined_dpor_vv);
                 execution.threads[thread_id].io_vv.join(&joined_io_vv);
+                for p in pid..execution.step_dpor_vv.len() {
+                    if self.path.branch_active_thread(p) == Some(thread_id) {
+                        execution.step_dpor_vv[p].join(&joined_dpor_vv);
+                        execution.step_io_vv[p].join(&joined_io_vv);
+                    }
+                }
             }
             SyncEvent::ThreadSpawn { child_thread } => {
                 let parent_dpor_vv = execution.threads[thread_id].dpor_vv.clone();
@@ -493,6 +586,25 @@ impl DporEngine {
                 // the child thread.
                 execution.threads[thread_id].dpor_vv.increment(thread_id);
                 execution.threads[thread_id].io_vv.increment(thread_id);
+                let post_dpor = execution.threads[thread_id].dpor_vv.get(thread_id);
+                let post_io = execution.threads[thread_id].io_vv.get(thread_id);
+                for p in pid..execution.step_dpor_vv.len() {
+                    match self.path.branch_active_thread(p) {
+                        Some(t) if t == child_thread => {
+                            execution.step_dpor_vv[p].join(&parent_dpor_vv);
+                            execution.step_io_vv[p].join(&parent_io_vv);
+                        }
+                        Some(t) if t == thread_id => {
+                            if execution.step_dpor_vv[p].get(thread_id) < post_dpor {
+                                execution.step_dpor_vv[p].set(thread_id, post_dpor);
+                            }
+                            if execution.step_io_vv[p].get(thread_id) < post_io {
+                                execution.step_io_vv[p].set(thread_id, post_io);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -550,11 +662,22 @@ impl DporEngine {
         let acquires = std::mem::take(&mut self.deferred_lock_acquires);
         let attempts = std::mem::take(&mut self.deferred_lock_attempts);
 
-        let mut max_acquire_by_thread: Vec<Option<usize>> = vec![None; self.num_threads];
+        // Track which threads actually touched each lock in this execution so
+        // private locks (used by a single thread) do not trigger combinatorial
+        // inter-critical-section wakeups for unrelated threads.
+        let mut threads_by_lock: HashMap<u64, HashSet<usize>> = HashMap::new();
+        let mut acquires_by_thread: Vec<Vec<(usize, u64)>> = vec![Vec::new(); self.num_threads];
         for acq in &acquires {
-            if let Some(slot) = max_acquire_by_thread.get_mut(acq.thread_id) {
-                *slot = Some(slot.map_or(acq.path_id, |prev| prev.max(acq.path_id)));
+            threads_by_lock.entry(acq.lock_id).or_default().insert(acq.thread_id);
+            if let Some(list) = acquires_by_thread.get_mut(acq.thread_id) {
+                list.push((acq.path_id, acq.lock_id));
             }
+        }
+        for rel in &releases {
+            threads_by_lock.entry(rel.lock_id).or_default().insert(rel.thread_id);
+        }
+        for attempt in &attempts {
+            threads_by_lock.entry(attempt.lock_id).or_default().insert(attempt.thread_id);
         }
 
         // Index attempts by lock_id (preserving execution order) to avoid
@@ -565,17 +688,36 @@ impl DporEngine {
         }
 
         for release in &releases {
-            let has_later_acquire = max_acquire_by_thread
+            let later_acquires = acquires_by_thread
                 .get(release.thread_id)
-                .copied()
-                .flatten()
-                .is_some_and(|max_pid| max_pid > release.path_id);
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let has_later_acquire = later_acquires.iter().any(|&(pid, _)| pid > release.path_id);
             if has_later_acquire {
                 let pid = release.path_id + 1;
-                for tid in 0..self.num_threads {
-                    if tid != release.thread_id {
-                        self.path.insert_wakeup(pid, tid);
+                let mut wake_threads: HashSet<usize> = HashSet::new();
+                if let Some(users) = threads_by_lock.get(&release.lock_id) {
+                    for &tid in users {
+                        if tid != release.thread_id {
+                            wake_threads.insert(tid);
+                        }
                     }
+                }
+                for &(acq_pid, acq_lock) in later_acquires {
+                    if acq_pid > release.path_id {
+                        if let Some(users) = threads_by_lock.get(&acq_lock) {
+                            for &tid in users {
+                                if tid != release.thread_id {
+                                    wake_threads.insert(tid);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut sorted_wakes: Vec<usize> = wake_threads.into_iter().collect();
+                sorted_wakes.sort_unstable();
+                for tid in sorted_wakes {
+                    self.path.insert_wakeup(pid, tid);
                 }
             }
 
@@ -1866,10 +2008,11 @@ mod tests {
                         locks_held.remove(&LOCK_Y);
                         engine.process_sync(&mut exec, 0, SyncEvent::LockRelease { lock_id: LOCK_Y }, None);
                         for other in 0..3 {
-                            if other != 0 && exec.threads[other].blocked {
-                                if (other == 1 && pcs[1] == 0) || (other == 2 && pcs[2] == 0) {
-                                    exec.unblock_thread(other);
-                                }
+                            if other != 0
+                                && exec.threads[other].blocked
+                                && ((other == 1 && pcs[1] == 0) || (other == 2 && pcs[2] == 0))
+                            {
+                                exec.unblock_thread(other);
                             }
                         }
                         pcs[0] = 4;
@@ -1878,10 +2021,11 @@ mod tests {
                         locks_held.remove(&LOCK_X);
                         engine.process_sync(&mut exec, 0, SyncEvent::LockRelease { lock_id: LOCK_X }, None);
                         for other in 0..3 {
-                            if other != 0 && exec.threads[other].blocked {
-                                if (other == 1 && pcs[1] == 3) || (other == 2 && pcs[2] == 1) {
-                                    exec.unblock_thread(other);
-                                }
+                            if other != 0
+                                && exec.threads[other].blocked
+                                && ((other == 1 && pcs[1] == 3) || (other == 2 && pcs[2] == 1))
+                            {
+                                exec.unblock_thread(other);
                             }
                         }
                         pcs[0] = 5;
@@ -1908,10 +2052,11 @@ mod tests {
                         locks_held.remove(&LOCK_Y);
                         engine.process_sync(&mut exec, 1, SyncEvent::LockRelease { lock_id: LOCK_Y }, None);
                         for other in 0..3 {
-                            if other != 1 && exec.threads[other].blocked {
-                                if (other == 0 && pcs[0] == 2) || (other == 2 && pcs[2] == 0) {
-                                    exec.unblock_thread(other);
-                                }
+                            if other != 1
+                                && exec.threads[other].blocked
+                                && ((other == 0 && pcs[0] == 2) || (other == 2 && pcs[2] == 0))
+                            {
+                                exec.unblock_thread(other);
                             }
                         }
                         pcs[1] = 3;
@@ -1931,10 +2076,11 @@ mod tests {
                         locks_held.remove(&LOCK_X);
                         engine.process_sync(&mut exec, 1, SyncEvent::LockRelease { lock_id: LOCK_X }, None);
                         for other in 0..3 {
-                            if other != 1 && exec.threads[other].blocked {
-                                if (other == 0 && pcs[0] == 0) || (other == 2 && pcs[2] == 1) {
-                                    exec.unblock_thread(other);
-                                }
+                            if other != 1
+                                && exec.threads[other].blocked
+                                && ((other == 0 && pcs[0] == 0) || (other == 2 && pcs[2] == 1))
+                            {
+                                exec.unblock_thread(other);
                             }
                         }
                         pcs[1] = 5;
@@ -1977,10 +2123,11 @@ mod tests {
                         locks_held.remove(&LOCK_X);
                         engine.process_sync(&mut exec, 2, SyncEvent::LockRelease { lock_id: LOCK_X }, None);
                         for other in 0..3 {
-                            if other != 2 && exec.threads[other].blocked {
-                                if (other == 0 && pcs[0] == 0) || (other == 1 && pcs[1] == 3) {
-                                    exec.unblock_thread(other);
-                                }
+                            if other != 2
+                                && exec.threads[other].blocked
+                                && ((other == 0 && pcs[0] == 0) || (other == 1 && pcs[1] == 3))
+                            {
+                                exec.unblock_thread(other);
                             }
                         }
                         pcs[2] = 5;
@@ -1989,10 +2136,11 @@ mod tests {
                         locks_held.remove(&LOCK_Y);
                         engine.process_sync(&mut exec, 2, SyncEvent::LockRelease { lock_id: LOCK_Y }, None);
                         for other in 0..3 {
-                            if other != 2 && exec.threads[other].blocked {
-                                if (other == 0 && pcs[0] == 2) || (other == 1 && pcs[1] == 0) {
-                                    exec.unblock_thread(other);
-                                }
+                            if other != 2
+                                && exec.threads[other].blocked
+                                && ((other == 0 && pcs[0] == 2) || (other == 1 && pcs[1] == 0))
+                            {
+                                exec.unblock_thread(other);
                             }
                         }
                         pcs[2] = 6;
@@ -2155,5 +2303,115 @@ mod tests {
             exec_count, 1,
             "disjoint private locks have 1 Mazurkiewicz trace, explored {exec_count}"
         );
+    }
+
+    /// Third-pass regression (S1.1, 3-worker oracle): bounded DPOR must reach
+    /// all outcomes reachable within `preemption_bound=1` (3 outcomes) and
+    /// `preemption_bound=2` (14 outcomes) on T0:[a=1,b=1], T1:[b=2,r1=b], T2:[b=3,r2=b].
+    #[test]
+    fn test_third_pass_preemption_bound_three_worker_matches_exhaustive() {
+        const OBJ_A: u64 = 1;
+        const OBJ_B: u64 = 2;
+
+        // Exhaustive enumeration of all schedules within preemption bound.
+        fn exhaustive_outcomes(bound: u32) -> HashSet<(i32, i32, i32)> {
+            let mut out = HashSet::new();
+            fn dfs(
+                pcs: [usize; 3],
+                last: Option<usize>,
+                preempts: u32,
+                bound: u32,
+                state: (i32, i32, i32),
+                out: &mut HashSet<(i32, i32, i32)>,
+            ) {
+                let (b, r1, r2) = state;
+                if pcs == [2, 2, 2] {
+                    out.insert((b, r1, r2));
+                    return;
+                }
+                for tid in 0..3 {
+                    if pcs[tid] >= 2 {
+                        continue;
+                    }
+                    let added = u32::from(last.is_some_and(|p| p != tid && pcs[p] < 2));
+                    if preempts + added > bound {
+                        continue;
+                    }
+                    let mut next_pcs = pcs;
+                    let (mut nb, mut nr1, mut nr2) = (b, r1, r2);
+                    match (tid, pcs[tid]) {
+                        (0, 0) => {}
+                        (0, 1) => nb = 1,
+                        (1, 0) => nb = 2,
+                        (1, 1) => nr1 = b,
+                        (2, 0) => nb = 3,
+                        (2, 1) => nr2 = b,
+                        _ => unreachable!(),
+                    }
+                    next_pcs[tid] += 1;
+                    dfs(next_pcs, Some(tid), preempts + added, bound, (nb, nr1, nr2), out);
+                }
+            }
+            dfs([0, 0, 0], None, 0, bound, (0, -1, -1), &mut out);
+            out
+        }
+
+        for bound in [1u32, 2u32] {
+            let expected = exhaustive_outcomes(bound);
+            let mut engine = DporEngine::new(3, Some(bound), 200, Some(5000), SearchStrategy::Dfs);
+            let mut observed = HashSet::new();
+            loop {
+                let mut exec = engine.begin_execution();
+                let mut pcs = [0usize; 3];
+                let mut b = 0i32;
+                let mut r1 = -1i32;
+                let mut r2 = -1i32;
+                while let Some(tid) = engine.schedule(&mut exec) {
+                    match (tid, pcs[tid]) {
+                        (0, 0) => {
+                            engine.process_access(&mut exec, 0, OBJ_A, AccessKind::Write);
+                            pcs[0] = 1;
+                        }
+                        (0, 1) => {
+                            engine.process_access(&mut exec, 0, OBJ_B, AccessKind::Write);
+                            b = 1;
+                            pcs[0] = 2;
+                            exec.finish_thread(0);
+                        }
+                        (1, 0) => {
+                            engine.process_access(&mut exec, 1, OBJ_B, AccessKind::Write);
+                            b = 2;
+                            pcs[1] = 1;
+                        }
+                        (1, 1) => {
+                            engine.process_access(&mut exec, 1, OBJ_B, AccessKind::Read);
+                            r1 = b;
+                            pcs[1] = 2;
+                            exec.finish_thread(1);
+                        }
+                        (2, 0) => {
+                            engine.process_access(&mut exec, 2, OBJ_B, AccessKind::Write);
+                            b = 3;
+                            pcs[2] = 1;
+                        }
+                        (2, 1) => {
+                            engine.process_access(&mut exec, 2, OBJ_B, AccessKind::Read);
+                            r2 = b;
+                            pcs[2] = 2;
+                            exec.finish_thread(2);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                observed.insert((b, r1, r2));
+                if !engine.next_execution_after(&exec) {
+                    break;
+                }
+            }
+            assert_eq!(
+                observed, expected,
+                "3-worker bounded DPOR (bound={bound}) outcomes mismatch exhaustive"
+            );
+        }
     }
 }

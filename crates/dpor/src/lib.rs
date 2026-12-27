@@ -72,6 +72,12 @@ impl PyDporEngine {
 
     /// Start a new execution. Returns fresh per-execution state.
     fn begin_execution(&mut self, py: Python<'_>) -> PyResult<Py<PyExecution>> {
+        if self.active_execution_id.is_some() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "cannot call begin_execution() while a previous execution is still active; \
+                 call next_execution() first",
+            ));
+        }
         self.next_execution_id = self.next_execution_id.wrapping_add(1);
         let execution_id = self.next_execution_id;
         let execution = Py::new(
@@ -91,6 +97,14 @@ impl PyDporEngine {
     fn schedule(&mut self, execution: &mut PyExecution) -> PyResult<Option<usize>> {
         self.check_execution(execution)?;
         Ok(self.inner.schedule(&mut execution.inner))
+    }
+
+    /// Roll back a just-scheduled no-op transition from both the execution trace
+    /// and the engine's search path.
+    fn discard_last_schedule_step(&mut self, execution: &mut PyExecution, thread_id: usize) -> PyResult<()> {
+        self.check_execution_and_thread(execution, thread_id)?;
+        self.inner.discard_last_schedule_step(&mut execution.inner, thread_id);
+        Ok(())
     }
 
     /// Prefer a runnable thread at the next newly-created scheduling point.
@@ -125,6 +139,7 @@ impl PyDporEngine {
         path_id: usize,
     ) -> PyResult<()> {
         self.check_execution_and_thread(execution, thread_id)?;
+        self.check_path_id(path_id)?;
         let access_kind = Self::parse_access_kind(kind)?;
         self.inner.process_access_at(&mut execution.inner, thread_id, object_id, access_kind, path_id);
         Ok(())
@@ -156,6 +171,7 @@ impl PyDporEngine {
         path_id: usize,
     ) -> PyResult<()> {
         self.check_execution_and_thread(execution, thread_id)?;
+        self.check_path_id(path_id)?;
         let access_kind = Self::parse_access_kind(kind)?;
         self.inner.process_first_access_at(&mut execution.inner, thread_id, object_id, access_kind, path_id);
         Ok(())
@@ -188,6 +204,7 @@ impl PyDporEngine {
         path_id: usize,
     ) -> PyResult<()> {
         self.check_execution_and_thread(execution, thread_id)?;
+        self.check_path_id(path_id)?;
         let access_kind = Self::parse_access_kind(kind)?;
         self.inner.process_synced_io_access_at(&mut execution.inner, thread_id, object_id, access_kind, path_id);
         Ok(())
@@ -209,6 +226,22 @@ impl PyDporEngine {
         Ok(())
     }
 
+    /// Report an I/O access (file/socket) pinned to an explicit `path_id`.
+    fn report_io_access_at(
+        &mut self,
+        execution: &mut PyExecution,
+        thread_id: usize,
+        object_id: u64,
+        kind: &str,
+        path_id: usize,
+    ) -> PyResult<()> {
+        self.check_execution_and_thread(execution, thread_id)?;
+        self.check_path_id(path_id)?;
+        let access_kind = Self::parse_access_kind(kind)?;
+        self.inner.process_io_access_at(&mut execution.inner, thread_id, object_id, access_kind, path_id);
+        Ok(())
+    }
+
     /// Report a synchronization event.
     /// event_type: "lock_acquire", "lock_release", "lock_attempt_ok",
     /// "lock_attempt_fail", "thread_join", "thread_spawn"
@@ -224,6 +257,9 @@ impl PyDporEngine {
         path_id: Option<usize>,
     ) -> PyResult<()> {
         self.check_execution_and_thread(execution, thread_id)?;
+        if let Some(pid) = path_id {
+            self.check_path_id(pid)?;
+        }
         let event = match event_type {
             "lock_acquire" => SyncEvent::LockAcquire { lock_id: sync_id },
             "lock_release" => SyncEvent::LockRelease { lock_id: sync_id },
@@ -354,6 +390,16 @@ impl PyDporEngine {
         self.check_thread_id(thread_id)
     }
 
+    fn check_path_id(&self, path_id: usize) -> PyResult<()> {
+        let pos = self.inner.path.current_position();
+        if path_id >= pos {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "path_id {path_id} out of range for current path position {pos}"
+            )));
+        }
+        Ok(())
+    }
+
     fn parse_access_kind(kind: &str) -> PyResult<AccessKind> {
         match kind {
             "read" => Ok(AccessKind::Read),
@@ -452,6 +498,12 @@ impl PyExecution {
     #[getter]
     fn schedule_trace(&self) -> Vec<usize> {
         self.inner.schedule_trace.clone()
+    }
+
+    /// Get the length of the schedule trace in O(1) without cloning.
+    #[getter]
+    fn schedule_len(&self) -> usize {
+        self.inner.schedule_trace.len()
     }
 
     /// Check if this execution was aborted (deadlock or max_branches).

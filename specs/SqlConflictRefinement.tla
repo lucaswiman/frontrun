@@ -200,9 +200,25 @@ Spec == Init /\ [][Next]_vars
 \* This is trivially true by construction, but the model checker verifies
 \* there's no edge case in the AccessKinds logic.
 
+\* Independent ground-truth SQL semantics (distinct from ReadsTable/WritesTable
+\* under test so mutating WritesTable or RowConflict cannot pass vacuously).
+GroundTruthWrites(op) ==
+    op.stmt_type \in {"INSERT", "UPDATE", "DELETE"}
+
+GroundTruthTableConflict(op1, op2) ==
+    op1.table = op2.table /\ (GroundTruthWrites(op1) \/ GroundTruthWrites(op2))
+
+\* Ground-truth row conflict: same table, at least one real write, AND either
+\* a full-table scan (pk = 0, whether resolved or unresolved) or matching PK.
+GroundTruthRowConflict(op1, op2) ==
+    /\ GroundTruthTableConflict(op1, op2)
+    /\ (op1.pk = 0 \/ op2.pk = 0 \/ op1.pk = op2.pk)
+
 TableLevelSoundness ==
-    (SameTable(op1, op2) /\ AtLeastOneWrite(op1, op2) /\ op1.parsed /\ op2.parsed)
-    => TableConflict(op1, op2)
+    GroundTruthTableConflict(op1, op2) => TableConflict(op1, op2)
+
+RowLevelSoundness ==
+    GroundTruthRowConflict(op1, op2) => RowConflict(op1, op2)
 
 \* INVARIANT 2: Table-level is a refinement of endpoint-level.
 \*
@@ -302,10 +318,14 @@ ConflictSymmetry ==
 \* where resolution fails (e.g., unsupported paramstyle) are handled
 \* conservatively — DPOR will explore the interleaving.
 
+\* INVARIANT 12: Unresolved parameters and resolved full scans (pk=0) are conservative.
+FullScanFallback ==
+    (GroundTruthTableConflict(op1, op2) /\ (op1.pk = 0 \/ op2.pk = 0))
+    => RowConflict(op1, op2)
+
 UnresolvedParamsFallback ==
-    (op1.parsed /\ op2.parsed
-     /\ (~op1.param_resolved \/ ~op2.param_resolved)
-     /\ SameTable(op1, op2) /\ AtLeastOneWrite(op1, op2))
+    (GroundTruthTableConflict(op1, op2)
+     /\ (~op1.param_resolved \/ ~op2.param_resolved))
     => RowConflict(op1, op2)
 
 \* INVARIANT 13: Resolved parameters enable row-level precision.
@@ -329,6 +349,7 @@ ResolvedParamsEnableRowLevel ==
 
 AllInvariants ==
     /\ TableLevelSoundness
+    /\ RowLevelSoundness
     /\ TableRefinesEndpoint
     /\ RowRefinesTable
     /\ RowRefinesEndpoint
@@ -339,6 +360,7 @@ AllInvariants ==
     /\ DifferentRowsIndependent
     /\ SuppressionCorrectness
     /\ ConflictSymmetry
+    /\ FullScanFallback
     /\ UnresolvedParamsFallback
     /\ ResolvedParamsEnableRowLevel
 

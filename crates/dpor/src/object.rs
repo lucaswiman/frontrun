@@ -41,8 +41,11 @@ impl AccessSpan {
     /// Whether this span contains an access at `path_id` whose vector clock is
     /// `>=` `other.dpor_vv` (so any race with `other` is also a race with it).
     fn dominates(&self, other: &Access) -> bool {
-        self.entries()
-            .any(|a| a.path_id == other.path_id && other.dpor_vv.partial_le(&a.dpor_vv))
+        self.entries().any(|a| {
+            a.path_id == other.path_id
+                && other.dpor_vv.partial_le(&a.dpor_vv)
+                && (!other.is_attribute || a.is_attribute)
+        })
     }
 }
 

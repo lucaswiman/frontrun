@@ -18,10 +18,65 @@
 /// The ordering ≺ between siblings determines sleep set removal:
 /// when u.p is explored before u.q (p ≺ q), p is added to the sleep set,
 /// and u.q must remove p from the sleep set (JACM'17 Def 6.1 Property 2).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct WakeupNode {
     thread_id: usize,
+    /// True if a wakeup sequence terminated at this node (so choosing this node
+    /// must also preserve an unconstrained continuation even if longer guided
+    /// sequences were later attached beneath it).
+    is_terminal: bool,
     children: Vec<WakeupNode>,
+}
+
+impl Clone for WakeupNode {
+    fn clone(&self) -> Self {
+        let mut root = WakeupNode {
+            thread_id: self.thread_id,
+            is_terminal: self.is_terminal,
+            children: Vec::new(),
+        };
+        if self.children.is_empty() {
+            return root;
+        }
+        // Iterative post-order deep copy to avoid native stack overflow on deep
+        // linear wakeup chains (e.g. bounded exploration with tens of thousands of steps).
+        let mut stack: Vec<(&WakeupNode, usize, Vec<WakeupNode>)> =
+            vec![(self, 0, Vec::with_capacity(self.children.len()))];
+        while let Some((src, idx, built)) = stack.pop() {
+            if idx < src.children.len() {
+                let child = &src.children[idx];
+                stack.push((src, idx + 1, built));
+                stack.push((child, 0, Vec::with_capacity(child.children.len())));
+            } else {
+                let cloned = WakeupNode {
+                    thread_id: src.thread_id,
+                    is_terminal: src.is_terminal,
+                    children: built,
+                };
+                if let Some((_, _, parent_built)) = stack.last_mut() {
+                    parent_built.push(cloned);
+                } else {
+                    root = cloned;
+                }
+            }
+        }
+        root
+    }
+}
+
+impl Drop for WakeupNode {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        // Iterative drop so releasing a deep chain never overflows the call stack.
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            if !node.children.is_empty() {
+                stack.extend(std::mem::take(&mut node.children));
+            }
+        }
+    }
 }
 
 /// Wakeup tree: an ordered tree of thread-id sequences.
@@ -31,6 +86,10 @@ struct WakeupNode {
 /// reverses a detected race without encountering sleep-set blocking.
 #[derive(Clone, Debug)]
 pub struct WakeupTree {
+    /// True when the parent node extracted to form this subtree was itself a
+    /// terminal wakeup target, so `schedule_preferred` must preserve the
+    /// unconstrained default continuation alongside any forced child sequence.
+    allow_unconstrained: bool,
     /// Children of the implicit root node, in exploration order.
     children: Vec<WakeupNode>,
 }
@@ -38,14 +97,19 @@ pub struct WakeupTree {
 impl WakeupTree {
     /// Create an empty wakeup tree (no branches to explore).
     pub fn empty() -> Self {
-        Self { children: Vec::new() }
+        Self {
+            allow_unconstrained: false,
+            children: Vec::new(),
+        }
     }
 
     /// Create a wakeup tree with a single branch (one thread to explore).
     pub fn singleton(thread_id: usize) -> Self {
         Self {
+            allow_unconstrained: false,
             children: vec![WakeupNode {
                 thread_id,
+                is_terminal: true,
                 children: Vec::new(),
             }],
         }
@@ -54,6 +118,17 @@ impl WakeupTree {
     /// Returns true if this tree has no branches to explore.
     pub fn is_empty(&self) -> bool {
         self.children.is_empty()
+    }
+
+    /// Whether an unconstrained default continuation must be preserved alongside
+    /// the guided children in this subtree.
+    pub fn allows_unconstrained(&self) -> bool {
+        self.allow_unconstrained
+    }
+
+    /// Mark whether an unconstrained default continuation must be preserved.
+    pub fn set_allow_unconstrained(&mut self, allow: bool) {
+        self.allow_unconstrained = allow;
     }
 
     /// Returns the thread IDs at the root level (first steps of each branch).
@@ -86,7 +161,25 @@ impl WakeupTree {
         for child in &self.children {
             if child.thread_id == thread_id {
                 return WakeupTree {
+                    allow_unconstrained: child.is_terminal && !child.children.is_empty(),
                     children: child.children.clone(),
+                };
+            }
+        }
+        WakeupTree::empty()
+    }
+
+    /// Move out the subtree rooted at the first child with `thread_id` in O(1)
+    /// without cloning, leaving the root marker node in place so `contains_thread`
+    /// and `remove_branch` continue to observe `thread_id` until popped.
+    pub fn take_subtree(&mut self, thread_id: usize) -> WakeupTree {
+        for child in &mut self.children {
+            if child.thread_id == thread_id {
+                let children = std::mem::take(&mut child.children);
+                let allow_unconstrained = child.is_terminal && !children.is_empty();
+                return WakeupTree {
+                    allow_unconstrained,
+                    children,
                 };
             }
         }
@@ -127,14 +220,29 @@ impl WakeupTree {
     }
 
     pub fn insert_sequence(&mut self, sequence: &[usize], prefix_covers: bool) -> bool {
+        if sequence.is_empty() {
+            return false;
+        }
+        let last_idx = sequence.len() - 1;
         let mut children = &mut self.children;
         let mut added = false;
-        for &thread_id in sequence {
+        for (step_idx, &thread_id) in sequence.iter().enumerate() {
+            let is_end = step_idx == last_idx;
             let index = match children.iter().position(|child| child.thread_id == thread_id) {
-                Some(i) if prefix_covers && children[i].children.is_empty() => return false,
-                Some(i) => i,
+                Some(i) if prefix_covers && children[i].is_terminal => return false,
+                Some(i) => {
+                    if is_end && !children[i].is_terminal {
+                        children[i].is_terminal = true;
+                        added = true;
+                    }
+                    i
+                }
                 None => {
-                    children.push(WakeupNode { thread_id, children: Vec::new() });
+                    children.push(WakeupNode {
+                        thread_id,
+                        is_terminal: is_end,
+                        children: Vec::new(),
+                    });
                     added = true;
                     children.len() - 1
                 }
@@ -156,23 +264,25 @@ impl WakeupTree {
     /// Get all leaf sequences (for debugging/testing).
     pub fn leaf_sequences(&self) -> Vec<Vec<usize>> {
         let mut result = Vec::new();
-        for child in &self.children {
-            let mut path = vec![child.thread_id];
-            Self::collect_leaves(child, &mut path, &mut result);
-        }
-        result
-    }
-
-    fn collect_leaves(node: &WakeupNode, path: &mut Vec<usize>, result: &mut Vec<Vec<usize>>) {
-        if node.children.is_empty() {
-            result.push(path.clone());
-        } else {
-            for child in &node.children {
-                path.push(child.thread_id);
-                Self::collect_leaves(child, path, result);
+        let mut path = Vec::new();
+        // Iterative pre-order DFS to stay stack-safe on deep chains.
+        let mut stack: Vec<(&[WakeupNode], usize)> = vec![(&self.children, 0)];
+        while let Some((siblings, idx)) = stack.pop() {
+            if idx < siblings.len() {
+                let node = &siblings[idx];
+                stack.push((siblings, idx + 1));
+                path.push(node.thread_id);
+                if node.children.is_empty() {
+                    result.push(path.clone());
+                    path.pop();
+                } else {
+                    stack.push((&node.children, 0));
+                }
+            } else {
                 path.pop();
             }
         }
+        result
     }
 }
 
@@ -287,5 +397,26 @@ mod tests {
         assert_eq!(leaves[0], vec![0, 1]);
         assert_eq!(leaves[1], vec![0, 2, 2]);
         assert_eq!(leaves[2], vec![2, 2, 1]);
+    }
+
+    /// Third-pass regression (S1.9): cloning, querying, and dropping a deep
+    /// linear wakeup chain must be iterative and never overflow a small stack.
+    #[test]
+    fn test_third_pass_deep_wakeup_chain_clone_and_drop_no_stack_overflow() {
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut tree = WakeupTree::empty();
+                let seq: Vec<usize> = (0..15_000).map(|i| i % 2).collect();
+                assert!(tree.insert(&seq));
+                let cloned = tree.clone();
+                let leaves = cloned.leaf_sequences();
+                assert_eq!(leaves.len(), 1);
+                assert_eq!(leaves[0].len(), 15_000);
+                drop(cloned);
+                drop(tree);
+            })
+            .expect("spawn small-stack thread");
+        handle.join().expect("deep WakeupTree clone/drop must not overflow stack");
     }
 }

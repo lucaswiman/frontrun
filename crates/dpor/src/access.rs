@@ -82,11 +82,16 @@ pub struct Access {
     pub path_id: usize,
     pub dpor_vv: VersionVec,
     pub thread_id: usize,
+    pub is_attribute: bool,
 }
 
 impl Access {
     pub fn new(path_id: usize, dpor_vv: VersionVec, thread_id: usize) -> Self {
-        Self { path_id, dpor_vv, thread_id }
+        Self { path_id, dpor_vv, thread_id, is_attribute: false }
+    }
+
+    pub fn with_attribute(path_id: usize, dpor_vv: VersionVec, thread_id: usize, is_attribute: bool) -> Self {
+        Self { path_id, dpor_vv, thread_id, is_attribute }
     }
 
     /// Check if this access happens-before the given vector clock.

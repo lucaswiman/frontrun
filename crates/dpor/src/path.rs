@@ -231,6 +231,30 @@ impl Path {
         self.branches.len()
     }
 
+    pub fn branch_active_thread(&self, position: usize) -> Option<usize> {
+        self.branches.get(position).map(|b| b.active_thread)
+    }
+
+    /// Undo the just-scheduled step at `self.pos - 1` when it was a newly created
+    /// branch with no physical effect (e.g. a no-op clock-actor transition).
+    pub fn discard_last_step(&mut self, thread_id: usize) -> bool {
+        if self.pos == 0 {
+            return false;
+        }
+        let last_idx = self.pos - 1;
+        if self.branches.get(last_idx).map(|b| b.active_thread) != Some(thread_id) {
+            return false;
+        }
+        // Only pop a newly pushed tip branch that has not yet been explored by siblings.
+        if self.pos == self.branches.len() && self.branches[last_idx].explored_steps.is_empty() {
+            self.branches.pop();
+            self.pos -= 1;
+            self.previous_runnable.clear();
+            return true;
+        }
+        false
+    }
+
     pub fn mark_synchronization(&mut self, position: usize) {
         let Some(branch) = self.branches.get_mut(position) else { return };
         if !branch.synchronization {
@@ -316,13 +340,16 @@ impl Path {
         self.previous_runnable.extend_from_slice(runnable);
 
         if self.pos < self.branches.len() {
-            // Replay: propagate sleep set from previous position, then
-            // clear active_accesses for fresh recording.
+            // Replay: verify the planned thread is actually runnable before
+            // advancing state; otherwise signal divergence cleanly.
+            let chosen = self.branches[self.pos].active_thread;
+            if !runnable.contains(&chosen) {
+                return None;
+            }
             self.propagate_sleep(self.pos);
             self.branches[self.pos].active_accesses.clear();
             self.branches[self.pos].synchronization = false;
             self.branches[self.pos].runnable_change = false;
-            let chosen = self.branches[self.pos].active_thread;
             self.pos += 1;
             return Some(chosen);
         }
@@ -335,6 +362,7 @@ impl Path {
         // affects the initial thread choice in step(), not subsequent guided
         // choices within a multi-step wakeup sequence.
         let mut guidance = self.pending_wakeup_subtree.take();
+        let allow_unconstrained = guidance.as_ref().is_some_and(WakeupTree::allows_unconstrained);
         let mut threads = vec![ThreadStatus::Disabled; num_threads];
         for &tid in runnable {
             threads[tid] = ThreadStatus::Pending;
@@ -342,8 +370,9 @@ impl Path {
         let has_prev = !self.branches.is_empty();
         let prev_preemptions = self.branches.last().map_or(0, |b| b.preemptions);
         let prev_runnable = has_prev && runnable.contains(&current_thread);
+        let preemption_bound = self.preemption_bound;
         let within_bound = |tid: usize| -> bool {
-            self.preemption_bound.is_none_or(|bound| {
+            preemption_bound.is_none_or(|bound| {
                 let added = u32::from(prev_runnable && tid != current_thread);
                 prev_preemptions + added <= bound
             })
@@ -361,7 +390,10 @@ impl Path {
         let chosen = guided.or(preference).unwrap_or(fallback);
 
         if let (Some(tree), Some(tid)) = (&mut guidance, guided) {
-            let suffix = tree.subtree(tid);
+            let mut suffix = tree.take_subtree(tid);
+            if allow_unconstrained && chosen == fallback && !suffix.is_empty() {
+                suffix.set_allow_unconstrained(true);
+            }
             if !suffix.is_empty() {
                 self.pending_wakeup_subtree = Some(suffix);
             }
@@ -386,6 +418,19 @@ impl Path {
         self.branches.push(branch);
 
         self.propagate_sleep(self.pos);
+
+        if allow_unconstrained
+            && guided.is_some()
+            && chosen != fallback
+            && within_bound(fallback)
+            && self.can_insert_thread(self.pos, fallback)
+            && !self.branches[self.pos].wakeup.contains_thread(fallback)
+        {
+            // A terminal wakeup target was extended with a forced continuation;
+            // keep the unconstrained default continuation alongside it so
+            // formerly-blocked continuations cannot hide valid normal runs.
+            self.branches[self.pos].wakeup.insert(&[fallback]);
+        }
 
         self.pos += 1;
         Some(chosen)
@@ -600,57 +645,14 @@ impl Path {
 
         while let Some(branch) = self.branches.last_mut() {
             let active = branch.active_thread;
-            if active < branch.threads.len() && branch.threads[active] == ThreadStatus::Active {
-                branch.threads[active] = ThreadStatus::Visited;
-                let accesses = std::mem::take(&mut branch.active_accesses);
-                let trace_status = self
-                    .previous_trace_status
-                    .get(active)
-                    .copied()
-                    .unwrap_or(TraceStatus::Complete);
-                let mut steps = vec![accesses];
-                let mut synchronization = branch.synchronization;
-                let mut runnable_change = branch.runnable_change;
-                if collect_future {
-                    if let Some(later) = popped_by_thread.get(&active) {
-                        steps.extend(later.iter().rev().cloned());
-                    }
-                    if popped_sync_by_thread.get(&active).copied().unwrap_or(false) {
-                        synchronization = true;
-                    }
-                    if popped_runnable_by_thread.get(&active).copied().unwrap_or(false) {
-                        runnable_change = true;
-                    }
-                }
-                branch.explored_steps.insert(
-                    active,
-                    Arc::new(ExploredStep {
-                        steps,
-                        synchronization,
-                        runnable_change,
-                        trace_status,
-                    }),
-                );
-                if active < branch.sleep.len() {
-                    branch.sleep[active] = true;
-                }
-            }
 
-            // Remove current thread from wakeup tree (already explored).
+            // Remove current thread from wakeup tree (already explored) and check
+            // whether this branch has any unexplored sibling BEFORE building an
+            // `ExploredStep` snapshot. When popping a branch with no alternatives,
+            // moving `active_accesses` directly avoids quadratic cloning under
+            // preemption bounding.
             branch.wakeup.remove_branch(active);
 
-            // Find next thread to explore from wakeup tree.
-            // The search strategy controls the sibling ordering ≺.
-            // DFS uses min_thread() (lowest ID first). Other strategies
-            // use permutations over children for exploration diversity.
-            //
-            // Note: changing the ≺ ordering affects sleep set effectiveness
-            // (Def 6.1 Property 2 depends on exploration order) but preserves
-            // soundness — every explored trace is a valid Mazurkiewicz class.
-            // The total trace count may differ from DFS (some redundant classes
-            // explored, some sleep set optimizations lost). This is the right
-            // trade-off for stop_on_first=True where finding the first bug fast
-            // matters more than minimizing total exploration.
             let next_thread = match &self.search_strategy {
                 SearchStrategy::Dfs => branch.wakeup.min_thread(),
                 SearchStrategy::ConflictFirst => branch.wakeup.root_threads().into_iter().max(),
@@ -692,18 +694,48 @@ impl Path {
                 }
             };
             if let Some(next) = next_thread {
-                let subtree = branch.wakeup.subtree(next);
+                if active < branch.threads.len() && branch.threads[active] == ThreadStatus::Active {
+                    branch.threads[active] = ThreadStatus::Visited;
+                    let accesses = std::mem::take(&mut branch.active_accesses);
+                    let trace_status = self
+                        .previous_trace_status
+                        .get(active)
+                        .copied()
+                        .unwrap_or(TraceStatus::Complete);
+                    let mut steps = vec![accesses];
+                    let mut synchronization = branch.synchronization;
+                    let mut runnable_change = branch.runnable_change;
+                    if collect_future {
+                        if let Some(later) = popped_by_thread.get(&active) {
+                            steps.extend(later.iter().rev().cloned());
+                        }
+                        if popped_sync_by_thread.get(&active).copied().unwrap_or(false) {
+                            synchronization = true;
+                        }
+                        if popped_runnable_by_thread.get(&active).copied().unwrap_or(false) {
+                            runnable_change = true;
+                        }
+                    }
+                    branch.explored_steps.insert(
+                        active,
+                        Arc::new(ExploredStep {
+                            steps,
+                            synchronization,
+                            runnable_change,
+                            trace_status,
+                        }),
+                    );
+                    if active < branch.sleep.len() {
+                        branch.sleep[active] = true;
+                    }
+                }
+
+                let subtree = branch.wakeup.take_subtree(next);
                 self.pending_wakeup_subtree =
                     if subtree.is_empty() { None } else { Some(subtree) };
 
                 branch.threads[next] = ThreadStatus::Active;
                 branch.active_thread = next;
-                // Replacing the active thread changes whether this branch's
-                // decision is a preemption, so the count cached in Branch::new
-                // (for the original thread) is now stale. Recompute it against
-                // the previous branch's active thread (finding 3). Deeper
-                // branches built afterward inherit from this corrected value
-                // via schedule().
                 let idx = self.branches.len() - 1;
                 self.recompute_preemptions(idx);
                 self.pos = 0;
@@ -712,18 +744,28 @@ impl Path {
 
             if let Some(mut popped) = self.branches.pop() {
                 if collect_future {
+                    let popped_active = popped.active_thread;
                     if popped.synchronization {
-                        popped_sync_by_thread.insert(popped.active_thread, true);
+                        popped_sync_by_thread.insert(popped_active, true);
                     }
                     if popped.runnable_change {
-                        popped_runnable_by_thread.insert(popped.active_thread, true);
+                        popped_runnable_by_thread.insert(popped_active, true);
                     }
-                    if let Some(step_arc) = popped.explored_steps.remove(&popped.active_thread) {
+                    if popped_active < popped.threads.len()
+                        && popped.threads[popped_active] == ThreadStatus::Active
+                    {
+                        if !popped.active_accesses.is_empty() {
+                            popped_by_thread
+                                .entry(popped_active)
+                                .or_default()
+                                .push(popped.active_accesses);
+                        }
+                    } else if let Some(step_arc) = popped.explored_steps.remove(&popped_active) {
                         if step_arc.synchronization {
-                            popped_sync_by_thread.insert(popped.active_thread, true);
+                            popped_sync_by_thread.insert(popped_active, true);
                         }
                         if step_arc.runnable_change {
-                            popped_runnable_by_thread.insert(popped.active_thread, true);
+                            popped_runnable_by_thread.insert(popped_active, true);
                         }
                         let first_map = match Arc::try_unwrap(step_arc) {
                             Ok(step) => step.steps.into_iter().next(),
@@ -732,7 +774,7 @@ impl Path {
                         if let Some(first) = first_map {
                             if !first.is_empty() {
                                 popped_by_thread
-                                    .entry(popped.active_thread)
+                                    .entry(popped_active)
                                     .or_default()
                                     .push(first);
                             }
@@ -968,18 +1010,56 @@ impl Path {
     }
 
     fn add_conservative_wakeup(&mut self, path_id: usize, thread_id: usize, bound: u32) {
+        // 1. Try scheduling `thread_id` at the nearest earlier preemption-drop
+        // boundary within bound. Restricting to strict preemption-drop points
+        // (`i == 0` or `preemptions_if_chosen(i, t) < preemptions_if_chosen(i + 1, t)`)
+        // avoids sliding the same preemption across independent opcodes once
+        // the boundary has already been explored.
         for i in (0..path_id).rev() {
+            let cost = self.preemptions_if_chosen(i, thread_id);
+            if cost > bound {
+                continue;
+            }
+            if i > 0 && cost >= self.preemptions_if_chosen(i + 1, thread_id) {
+                continue;
+            }
             if !self.can_insert_thread(i, thread_id) {
                 continue;
             }
-            if self.preemptions_if_chosen(i, thread_id) > bound {
-                continue;
-            }
             if self.branches[i].wakeup.contains_thread(thread_id) {
-                return;
+                break;
             }
             self.branches[i].wakeup.insert(&[thread_id]);
-            return;
+            break;
+        }
+
+        // 2. A reversal blocked by the preemption budget can also become reachable
+        // within bound by eliminating an earlier preemption in `0..=path_id`:
+        // start the preempting thread at an earlier strict preemption-drop point
+        // (e.g., pos 0 turns `0110` into `1001` within bound=1).
+        for p in (1..=path_id).rev() {
+            let p_preemptions = self.branches[p].preemptions;
+            if p_preemptions <= self.branches[p - 1].preemptions {
+                continue;
+            }
+            let preemptor = self.branches[p].active_thread;
+            for j in (0..p).rev() {
+                let cost = self.preemptions_if_chosen(j, preemptor);
+                if cost >= p_preemptions {
+                    continue;
+                }
+                if j > 0 && cost >= self.preemptions_if_chosen(j + 1, preemptor) {
+                    continue;
+                }
+                if !self.can_insert_thread(j, preemptor) {
+                    continue;
+                }
+                if self.branches[j].wakeup.contains_thread(preemptor) {
+                    break;
+                }
+                self.branches[j].wakeup.insert(&[preemptor]);
+                break;
+            }
         }
     }
 }
