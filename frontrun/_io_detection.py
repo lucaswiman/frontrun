@@ -430,6 +430,15 @@ def _active_socket_reporter() -> IOReporter | None:
     return get_io_reporter()
 
 
+def _emit_socket_io(resource_id: str | None, kind: str) -> None:  # pyright: ignore[reportUnusedFunction]  # imported by tests/test_endpoint_suppression.py
+    """Report a resolved socket resource ID to the per-thread reporter."""
+    if resource_id is None:
+        return
+    reporter = _active_socket_reporter()
+    if reporter is not None:
+        reporter(resource_id, kind)
+
+
 def _report_socket_io(sock: socket.socket, kind: str) -> None:
     """Report a socket I/O event to the per-thread reporter, if installed."""
     reporter = _active_socket_reporter()
