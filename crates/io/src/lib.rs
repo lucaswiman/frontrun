@@ -1767,4 +1767,167 @@ mod tests {
             );
         }
     }
+
+    /// Third-pass regression (S2.16): `remove_range` must invalidate concurrent
+    /// snapshots for uncached descriptors in `[first, last]`.
+    #[test]
+    fn test_third_pass_fd_map_remove_range_invalidates_uncached_snapshot() {
+        let mut map = FdMap::new();
+        let gen0 = map.generation(7);
+        map.remove_range(5, 10);
+        map.insert_if_gen(7, gen0, FdEntry::Tracked("file:/tmp/stale".to_string()));
+        assert_eq!(
+            map.get(7),
+            None,
+            "remove_range(5, 10) must invalidate an in-flight snapshot for uncached fd 7"
+        );
+    }
+
+    /// Third-pass regression (S2.22): `clear()` must prune accumulated per-fd
+    /// generation entries while still invalidating earlier snapshots.
+    #[test]
+    fn test_third_pass_fd_map_clear_prunes_generations_and_invalidates() {
+        let mut map = FdMap::new();
+        for fd in 10..200 {
+            map.remove(fd);
+        }
+        let gen0 = map.generation(42);
+        map.clear();
+        assert!(
+            map.generations.is_empty(),
+            "clear() must prune per-fd generation storage, still had {} entries",
+            map.generations.len()
+        );
+        map.insert_if_gen(42, gen0, FdEntry::Tracked("file:/tmp/stale".to_string()));
+        assert_eq!(
+            map.get(42),
+            None,
+            "snapshot taken before clear() must still be rejected by insert_if_gen"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    static TEST_PIPE_GUARD: Mutex<()> = Mutex::new(());
+
+    /// Third-pass regression (S2.1): `recvfrom` with a caller buffer smaller than
+    /// the returned `addrlen` must clamp to the original buffer capacity instead
+    /// of reading past `in_len` into trailing memory.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn test_third_pass_recvfrom_truncated_addr_clamps_to_input_capacity() {
+        let _lock = TEST_PIPE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (pipe_fds[0], pipe_fds[1]);
+        frontrun_io_set_pipe_read_fd(rfd);
+        frontrun_io_set_pipe_fd(wfd);
+
+        let srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cli = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+        cli.send_to(b"hi", srv_addr).unwrap();
+
+        // Allocate a full sockaddr_in pre-filled with a sentinel peer (127.0.0.1:9999),
+        // then tell recvfrom the buffer capacity is ONLY 2 bytes. Linux writes only
+        // sa_family (2 bytes) and overwrites addrlen with 16; bytes 2..16 stay sentinel.
+        let mut sentinel: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sentinel.sin_family = AF_INET as libc::sa_family_t;
+        sentinel.sin_port = 9999u16.to_be();
+        sentinel.sin_addr.s_addr = u32::from_be_bytes([127, 0, 0, 1]).to_be();
+        let mut addrlen: socklen_t = 2;
+        let mut buf = [0u8; 16];
+
+        use std::os::fd::AsRawFd;
+        let n = unsafe {
+            linux_intercept::recvfrom(
+                srv.as_raw_fd(),
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len(),
+                0,
+                &mut sentinel as *mut libc::sockaddr_in as *mut sockaddr,
+                &mut addrlen,
+            )
+        };
+        assert_eq!(n, 2);
+        assert_eq!(addrlen as usize, std::mem::size_of::<libc::sockaddr_in>());
+
+        frontrun_io_set_pipe_fd(-1);
+        frontrun_io_set_pipe_read_fd(-1);
+        unsafe { libc::close(wfd) };
+
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let r = unsafe { libc::read(rfd, chunk.as_mut_ptr() as *mut c_void, chunk.len()) };
+            if r <= 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..r as usize]);
+        }
+        unsafe { libc::close(rfd) };
+
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            !text.contains("127.0.0.1:9999"),
+            "recvfrom read past the 2-byte input capacity into sentinel bytes: {text:?}"
+        );
+    }
+
+    /// Third-pass regression (S2.18): zero-length UDP datagrams on unconnected
+    /// sockets must still report the peer address from `recvfrom`.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn test_third_pass_recvfrom_zero_length_datagram_reports_peer() {
+        let _lock = TEST_PIPE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (pipe_fds[0], pipe_fds[1]);
+        frontrun_io_set_pipe_read_fd(rfd);
+        frontrun_io_set_pipe_fd(wfd);
+
+        let srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cli = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+        let cli_addr = cli.local_addr().unwrap();
+        cli.send_to(b"", srv_addr).unwrap();
+
+        let mut src: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut addrlen: socklen_t = std::mem::size_of::<libc::sockaddr_storage>() as socklen_t;
+        let mut buf = [0u8; 16];
+
+        use std::os::fd::AsRawFd;
+        let n = unsafe {
+            linux_intercept::recvfrom(
+                srv.as_raw_fd(),
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len(),
+                0,
+                &mut src as *mut libc::sockaddr_storage as *mut sockaddr,
+                &mut addrlen,
+            )
+        };
+        assert_eq!(n, 0);
+
+        frontrun_io_set_pipe_fd(-1);
+        frontrun_io_set_pipe_read_fd(-1);
+        unsafe { libc::close(wfd) };
+
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let r = unsafe { libc::read(rfd, chunk.as_mut_ptr() as *mut c_void, chunk.len()) };
+            if r <= 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..r as usize]);
+        }
+        unsafe { libc::close(rfd) };
+
+        let text = String::from_utf8(out).unwrap();
+        let expected = format!("socket:127.0.0.1:{}", cli_addr.port());
+        assert!(
+            text.contains(&expected),
+            "zero-length UDP recvfrom must report peer {expected}, got: {text:?}"
+        );
+    }
 }

@@ -1750,4 +1750,410 @@ mod tests {
             "bounded DPOR (bound=1) must reverse grouped race [0, 2] to [2, 0]; got {orders:?}"
         );
     }
+
+    /// Third-pass regression (S1.1): preemption_bound=1 must reach schedule `1001`
+    /// (which uses 1 preemption) on T0:[W(a), W(b)], T1:[W(b=2), R(b)].
+    #[test]
+    fn test_third_pass_preemption_bound_1_reaches_1001() {
+        const OBJ_A: u64 = 1;
+        const OBJ_B: u64 = 2;
+        for strategy in [
+            SearchStrategy::Dfs,
+            SearchStrategy::ConflictFirst,
+            SearchStrategy::BitReversal { seed: 0 },
+            SearchStrategy::RoundRobin { seed: 0 },
+            SearchStrategy::Stride { seed: 0 },
+        ] {
+            let mut engine = DporEngine::new(2, Some(1), 100, None, strategy.clone());
+            let mut saw_r_eq_1 = false;
+            loop {
+                let mut exec = engine.begin_execution();
+                let mut pcs = [0usize; 2];
+                let mut b = 0i32;
+                let mut r = -1i32;
+                while let Some(tid) = engine.schedule(&mut exec) {
+                    match (tid, pcs[tid]) {
+                        (0, 0) => {
+                            engine.process_access(&mut exec, 0, OBJ_A, AccessKind::Write);
+                            pcs[0] = 1;
+                        }
+                        (0, 1) => {
+                            engine.process_access(&mut exec, 0, OBJ_B, AccessKind::Write);
+                            b = 1;
+                            pcs[0] = 2;
+                            exec.finish_thread(0);
+                        }
+                        (1, 0) => {
+                            engine.process_access(&mut exec, 1, OBJ_B, AccessKind::Write);
+                            b = 2;
+                            pcs[1] = 1;
+                        }
+                        (1, 1) => {
+                            engine.process_access(&mut exec, 1, OBJ_B, AccessKind::Read);
+                            r = b;
+                            pcs[1] = 2;
+                            exec.finish_thread(1);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                if r == 1 {
+                    saw_r_eq_1 = true;
+                }
+                if !engine.next_execution_after(&exec) {
+                    break;
+                }
+            }
+            assert!(
+                saw_r_eq_1,
+                "preemption_bound=1 with {strategy:?} missed reachable 1-preemption schedule 1001 (r=1)"
+            );
+        }
+    }
+
+    /// Third-pass regression (S1.2): unbounded DFS must reach completed outcome (1, 1)
+    /// on the 3-thread, 2-mutex program where T2 runs to completion first.
+    #[test]
+    fn test_third_pass_unbounded_dfs_3thread_2mutex_reaches_1_1() {
+        const LOCK_X: u64 = 10;
+        const LOCK_Y: u64 = 11;
+        const OBJ_A: u64 = 100;
+        const OBJ_B: u64 = 101;
+
+        let mut engine = DporEngine::new(3, None, 200, Some(2000), SearchStrategy::Dfs);
+        let mut saw_1_1 = false;
+
+        loop {
+            let mut exec = engine.begin_execution();
+            let mut pcs = [0usize; 3];
+            let mut locks_held: HashMap<u64, usize> = HashMap::new();
+            let mut a = 0i32;
+            let mut b = 0i32;
+            let mut r0 = -1i32;
+            let mut r1 = -1i32;
+
+            while let Some(tid) = engine.schedule(&mut exec) {
+                match (tid, pcs[tid]) {
+                    // T0: acq X, r0 = a, acq Y, rel Y, rel X
+                    (0, 0) => {
+                        if let Some(&h) = locks_held.get(&LOCK_X) {
+                            if h != 0 {
+                                exec.block_thread(0);
+                                continue;
+                            }
+                        }
+                        locks_held.insert(LOCK_X, 0);
+                        engine.process_sync(&mut exec, 0, SyncEvent::LockAcquire { lock_id: LOCK_X }, None);
+                        pcs[0] = 1;
+                    }
+                    (0, 1) => {
+                        engine.process_access(&mut exec, 0, OBJ_A, AccessKind::Read);
+                        r0 = a;
+                        pcs[0] = 2;
+                    }
+                    (0, 2) => {
+                        if let Some(&h) = locks_held.get(&LOCK_Y) {
+                            if h != 0 {
+                                exec.block_thread(0);
+                                continue;
+                            }
+                        }
+                        locks_held.insert(LOCK_Y, 0);
+                        engine.process_sync(&mut exec, 0, SyncEvent::LockAcquire { lock_id: LOCK_Y }, None);
+                        pcs[0] = 3;
+                    }
+                    (0, 3) => {
+                        locks_held.remove(&LOCK_Y);
+                        engine.process_sync(&mut exec, 0, SyncEvent::LockRelease { lock_id: LOCK_Y }, None);
+                        for other in 0..3 {
+                            if other != 0 && exec.threads[other].blocked {
+                                if (other == 1 && pcs[1] == 0) || (other == 2 && pcs[2] == 0) {
+                                    exec.unblock_thread(other);
+                                }
+                            }
+                        }
+                        pcs[0] = 4;
+                    }
+                    (0, 4) => {
+                        locks_held.remove(&LOCK_X);
+                        engine.process_sync(&mut exec, 0, SyncEvent::LockRelease { lock_id: LOCK_X }, None);
+                        for other in 0..3 {
+                            if other != 0 && exec.threads[other].blocked {
+                                if (other == 1 && pcs[1] == 3) || (other == 2 && pcs[2] == 1) {
+                                    exec.unblock_thread(other);
+                                }
+                            }
+                        }
+                        pcs[0] = 5;
+                        exec.finish_thread(0);
+                    }
+                    // T1: acq Y, r1 = b, rel Y, acq X, rel X
+                    (1, 0) => {
+                        if let Some(&h) = locks_held.get(&LOCK_Y) {
+                            if h != 1 {
+                                exec.block_thread(1);
+                                continue;
+                            }
+                        }
+                        locks_held.insert(LOCK_Y, 1);
+                        engine.process_sync(&mut exec, 1, SyncEvent::LockAcquire { lock_id: LOCK_Y }, None);
+                        pcs[1] = 1;
+                    }
+                    (1, 1) => {
+                        engine.process_access(&mut exec, 1, OBJ_B, AccessKind::Read);
+                        r1 = b;
+                        pcs[1] = 2;
+                    }
+                    (1, 2) => {
+                        locks_held.remove(&LOCK_Y);
+                        engine.process_sync(&mut exec, 1, SyncEvent::LockRelease { lock_id: LOCK_Y }, None);
+                        for other in 0..3 {
+                            if other != 1 && exec.threads[other].blocked {
+                                if (other == 0 && pcs[0] == 2) || (other == 2 && pcs[2] == 0) {
+                                    exec.unblock_thread(other);
+                                }
+                            }
+                        }
+                        pcs[1] = 3;
+                    }
+                    (1, 3) => {
+                        if let Some(&h) = locks_held.get(&LOCK_X) {
+                            if h != 1 {
+                                exec.block_thread(1);
+                                continue;
+                            }
+                        }
+                        locks_held.insert(LOCK_X, 1);
+                        engine.process_sync(&mut exec, 1, SyncEvent::LockAcquire { lock_id: LOCK_X }, None);
+                        pcs[1] = 4;
+                    }
+                    (1, 4) => {
+                        locks_held.remove(&LOCK_X);
+                        engine.process_sync(&mut exec, 1, SyncEvent::LockRelease { lock_id: LOCK_X }, None);
+                        for other in 0..3 {
+                            if other != 1 && exec.threads[other].blocked {
+                                if (other == 0 && pcs[0] == 0) || (other == 2 && pcs[2] == 1) {
+                                    exec.unblock_thread(other);
+                                }
+                            }
+                        }
+                        pcs[1] = 5;
+                        exec.finish_thread(1);
+                    }
+                    // T2: acq Y, acq X, a = 1, b = 1, rel X, rel Y
+                    (2, 0) => {
+                        if let Some(&h) = locks_held.get(&LOCK_Y) {
+                            if h != 2 {
+                                exec.block_thread(2);
+                                continue;
+                            }
+                        }
+                        locks_held.insert(LOCK_Y, 2);
+                        engine.process_sync(&mut exec, 2, SyncEvent::LockAcquire { lock_id: LOCK_Y }, None);
+                        pcs[2] = 1;
+                    }
+                    (2, 1) => {
+                        if let Some(&h) = locks_held.get(&LOCK_X) {
+                            if h != 2 {
+                                exec.block_thread(2);
+                                continue;
+                            }
+                        }
+                        locks_held.insert(LOCK_X, 2);
+                        engine.process_sync(&mut exec, 2, SyncEvent::LockAcquire { lock_id: LOCK_X }, None);
+                        pcs[2] = 2;
+                    }
+                    (2, 2) => {
+                        engine.process_access(&mut exec, 2, OBJ_A, AccessKind::Write);
+                        a = 1;
+                        pcs[2] = 3;
+                    }
+                    (2, 3) => {
+                        engine.process_access(&mut exec, 2, OBJ_B, AccessKind::Write);
+                        b = 1;
+                        pcs[2] = 4;
+                    }
+                    (2, 4) => {
+                        locks_held.remove(&LOCK_X);
+                        engine.process_sync(&mut exec, 2, SyncEvent::LockRelease { lock_id: LOCK_X }, None);
+                        for other in 0..3 {
+                            if other != 2 && exec.threads[other].blocked {
+                                if (other == 0 && pcs[0] == 0) || (other == 1 && pcs[1] == 3) {
+                                    exec.unblock_thread(other);
+                                }
+                            }
+                        }
+                        pcs[2] = 5;
+                    }
+                    (2, 5) => {
+                        locks_held.remove(&LOCK_Y);
+                        engine.process_sync(&mut exec, 2, SyncEvent::LockRelease { lock_id: LOCK_Y }, None);
+                        for other in 0..3 {
+                            if other != 2 && exec.threads[other].blocked {
+                                if (other == 0 && pcs[0] == 2) || (other == 1 && pcs[1] == 0) {
+                                    exec.unblock_thread(other);
+                                }
+                            }
+                        }
+                        pcs[2] = 6;
+                        exec.finish_thread(2);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            let all_done = pcs[0] == 5 && pcs[1] == 5 && pcs[2] == 6;
+            if all_done && (r0, r1) == (1, 1) {
+                saw_1_1 = true;
+                break;
+            }
+            if !engine.next_execution_after(&exec) {
+                break;
+            }
+        }
+
+        assert!(saw_1_1, "unbounded DFS missed reachable mutex-protected outcome (1, 1)");
+    }
+
+    /// Third-pass regression (S1.5): delayed pinned reports delivered in reverse
+    /// path_id order must still normalize prev_path_id < current_path_id and reverse.
+    #[test]
+    fn test_third_pass_delayed_pinned_report_reversed_arrival_reverses() {
+        let mut engine = DporEngine::new(2, None, 100, None, SearchStrategy::Dfs);
+        let mut exec = engine.begin_execution();
+        assert_eq!(engine.schedule(&mut exec), Some(0));
+        exec.finish_thread(0);
+        assert_eq!(engine.schedule(&mut exec), Some(1));
+        exec.finish_thread(1);
+
+        // Deliver T1's access at pid=1 BEFORE T0's access at pid=0.
+        engine.process_access_at(&mut exec, 1, 37, AccessKind::Write, 1);
+        engine.process_access_at(&mut exec, 0, 37, AccessKind::Write, 0);
+
+        assert!(
+            engine.next_execution_after(&exec),
+            "reversed arrival of pinned accesses at pid 1 then pid 0 must still schedule reversal"
+        );
+    }
+
+    /// Third-pass regression (S1.6): replay must never return a disabled thread.
+    #[test]
+    fn test_third_pass_replay_does_not_schedule_disabled_thread() {
+        let mut engine = DporEngine::new(2, None, 100, None, SearchStrategy::Dfs);
+        let mut exec1 = engine.begin_execution();
+        assert_eq!(engine.schedule(&mut exec1), Some(0));
+        engine.process_access(&mut exec1, 0, 7, AccessKind::Write);
+        exec1.finish_thread(0);
+        assert_eq!(engine.schedule(&mut exec1), Some(1));
+        engine.process_access(&mut exec1, 1, 7, AccessKind::Write);
+        exec1.finish_thread(1);
+
+        assert!(engine.next_execution_after(&exec1));
+
+        // Next execution plans T1 at pos 0, but T1 is blocked.
+        let mut exec2 = engine.begin_execution();
+        exec2.block_thread(1);
+        let chosen = engine.schedule(&mut exec2);
+        assert_ne!(
+            chosen,
+            Some(1),
+            "replay must not schedule disabled thread 1 when runnable is [0]"
+        );
+    }
+
+    /// Third-pass regression (S1.7): a pinned access reported after a LockRelease
+    /// at an earlier pre-release path_id must use the pre-release vector clock.
+    #[test]
+    fn test_third_pass_pinned_access_uses_pre_sync_clock() {
+        const LOCK_L: u64 = 50;
+        const OBJ_X: u64 = 8;
+
+        let mut engine = DporEngine::new(2, None, 100, None, SearchStrategy::Dfs);
+        let mut exec = engine.begin_execution();
+
+        // pid 0: T0 acquires L
+        assert_eq!(engine.schedule(&mut exec), Some(0));
+        engine.process_sync(&mut exec, 0, SyncEvent::LockAcquire { lock_id: LOCK_L }, Some(0));
+        // pid 1: T0 executes write(X), but report is delayed until after release
+        assert_eq!(engine.schedule(&mut exec), Some(0));
+        // pid 2: T0 releases L
+        assert_eq!(engine.schedule(&mut exec), Some(0));
+        engine.process_sync(&mut exec, 0, SyncEvent::LockRelease { lock_id: LOCK_L }, Some(2));
+        // Delayed report of pid 1's write(X) arrives after release
+        engine.process_access_at(&mut exec, 0, OBJ_X, AccessKind::Write, 1);
+        exec.finish_thread(0);
+
+        // pid 3: T1 acquires L and reads X
+        assert_eq!(engine.schedule(&mut exec), Some(1));
+        engine.process_sync(&mut exec, 1, SyncEvent::LockAcquire { lock_id: LOCK_L }, Some(3));
+        engine.process_access_at(&mut exec, 1, OBJ_X, AccessKind::Read, 3);
+        exec.finish_thread(1);
+
+        let attr_races: Vec<_> = engine
+            .pending_races()
+            .iter()
+            .filter(|r| r.is_attribute_race && r.race_object == Some(OBJ_X))
+            .collect();
+        assert!(
+            attr_races.is_empty(),
+            "delayed pinned pre-release write must not falsely race with post-acquire read: {attr_races:?}"
+        );
+    }
+
+    /// Third-pass regression (S1.8): attribute-race classification must be
+    /// symmetric between `process_access` and `process_first_access`.
+    #[test]
+    fn test_third_pass_attribute_race_classification_is_symmetric() {
+        let mut engine_wr = DporEngine::new(2, None, 100, None, SearchStrategy::Dfs);
+        let mut exec_wr = engine_wr.begin_execution();
+        assert_eq!(engine_wr.schedule(&mut exec_wr), Some(0));
+        engine_wr.process_access(&mut exec_wr, 0, 99, AccessKind::Write);
+        exec_wr.finish_thread(0);
+        assert_eq!(engine_wr.schedule(&mut exec_wr), Some(1));
+        engine_wr.process_first_access(&mut exec_wr, 1, 99, AccessKind::Read);
+        exec_wr.finish_thread(1);
+
+        let mut engine_rw = DporEngine::new(2, None, 100, None, SearchStrategy::Dfs);
+        let mut exec_rw = engine_rw.begin_execution();
+        assert_eq!(engine_rw.schedule(&mut exec_rw), Some(0));
+        engine_rw.process_first_access(&mut exec_rw, 0, 99, AccessKind::Read);
+        exec_rw.finish_thread(0);
+        assert_eq!(engine_rw.schedule(&mut exec_rw), Some(1));
+        engine_rw.process_access(&mut exec_rw, 1, 99, AccessKind::Write);
+        exec_rw.finish_thread(1);
+
+        let wr_attr = engine_wr.pending_races().iter().filter(|r| r.is_attribute_race).count();
+        let rw_attr = engine_rw.pending_races().iter().filter(|r| r.is_attribute_race).count();
+        assert_eq!(wr_attr, 1, "Write then span-Read must classify as an attribute race");
+        assert_eq!(rw_attr, 1, "span-Read then Write must classify as an attribute race");
+    }
+
+    /// Third-pass regression (S1.10): two threads each acquiring/releasing only
+    /// their own private lock must explore 1 trace, not C(2n, n).
+    #[test]
+    fn test_third_pass_unrelated_private_locks_do_not_explode() {
+        let (acq, rel) = ("lock_acquire", "lock_release");
+        let ops = [
+            vec![
+                (acq, 1), (rel, 1),
+                (acq, 1), (rel, 1),
+                (acq, 1), (rel, 1),
+                (acq, 1), (rel, 1),
+                (acq, 1), (rel, 1),
+            ],
+            vec![
+                (acq, 2), (rel, 2),
+                (acq, 2), (rel, 2),
+                (acq, 2), (rel, 2),
+                (acq, 2), (rel, 2),
+                (acq, 2), (rel, 2),
+            ],
+        ];
+        let mut engine = DporEngine::new(2, None, 200, Some(500), SearchStrategy::Dfs);
+        let (exec_count, _) = explore_lock_program(&mut engine, &ops, |_, _| false);
+        assert_eq!(
+            exec_count, 1,
+            "disjoint private locks have 1 Mazurkiewicz trace, explored {exec_count}"
+        );
+    }
 }
