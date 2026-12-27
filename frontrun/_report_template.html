@@ -397,7 +397,7 @@ class DporTimeline extends HTMLElement {
         // Perpendicular
         const px = -uy, py = ux;
 
-        const failColor = (!exec.invariant_held || exec.was_deadlock);
+        const failColor = (exec.invariant_held === false || exec.was_deadlock);
         const transColor = failColor ? '#f38ba8' : '#f9e2af';
 
         transitionLines += `<line x1="${fromX}" y1="${fromY}" x2="${toX}" y2="${toY}" stroke="${transColor}" stroke-width="2" stroke-dasharray="4,3"/>`;
@@ -418,7 +418,7 @@ class DporTimeline extends HTMLElement {
       const spEntry = switchSet.get(row.realIdx);
       if (spEntry) {
         const [sp, spIdx] = spEntry;
-        const color = (!exec.invariant_held || exec.was_deadlock) ? 'var(--red)' : 'var(--blue)';
+        const color = (exec.invariant_held === false || exec.was_deadlock) ? 'var(--red)' : (exec.invariant_held === null ? 'var(--yellow)' : 'var(--blue)');
         // Place circle at the departure end of the transition (top of gap)
         const spY = row.isTransitionEnd
           ? headerHeight + row.transitionStartY * stepHeight

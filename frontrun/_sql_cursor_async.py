@@ -210,7 +210,10 @@ async def _report_and_execute_sql_async(
             if native is not None:
                 # The cancelled await left its operation in aiosqlite's FIFO.
                 # Drain it before inspecting the physical transaction state.
-                await db_obj._execute(lambda: None)
+                try:
+                    await db_obj._execute(lambda: None)
+                except BaseException:
+                    pass
                 if not getattr(native, "in_transaction", True):
                     store = tx_store()
                     conn_obj = _connection_for_db_object(db_obj)
@@ -627,16 +630,23 @@ def _patch_psycopg_async() -> None:
                 if lock_timeout_ms is not None:
                     was_autocommit = conn.autocommit
                     try:
-                        await conn.set_autocommit(True)
-                        lt_sql = f"SET lock_timeout = '{int(lock_timeout_ms)}ms'"
-                        suppress_sql_write(lt_sql)
-                        async with conn.cursor() as cur:
-                            if orig_cur_exec is not None:
-                                await orig_cur_exec(cur, lt_sql)
-                            else:
-                                await cur.execute(lt_sql)
-                    finally:
-                        await conn.set_autocommit(was_autocommit)
+                        try:
+                            await conn.set_autocommit(True)
+                            lt_sql = f"SET lock_timeout = '{int(lock_timeout_ms)}ms'"
+                            suppress_sql_write(lt_sql)
+                            async with conn.cursor() as cur:
+                                if orig_cur_exec is not None:
+                                    await orig_cur_exec(cur, lt_sql)
+                                else:
+                                    await cur.execute(lt_sql)
+                        finally:
+                            await conn.set_autocommit(was_autocommit)
+                    except BaseException:
+                        try:
+                            await conn.close()
+                        except BaseException:
+                            pass
+                        raise
                 return conn
 
             connection_cls.connect = classmethod(_cls_connect)
@@ -717,7 +727,14 @@ def _patch_asyncpg() -> None:
                 if lock_timeout_ms is not None:
                     lt_sql = f"SET lock_timeout = '{int(lock_timeout_ms)}ms'"
                     suppress_sql_write(lt_sql)
-                    await orig_conn_execute(conn, lt_sql)
+                    try:
+                        await orig_conn_execute(conn, lt_sql)
+                    except BaseException:
+                        try:
+                            await conn.close()
+                        except BaseException:
+                            pass
+                        raise
                 return conn
 
             return wrap_method_metadata(_patched_connect, orig, name="connect")

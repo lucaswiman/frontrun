@@ -190,9 +190,7 @@ def test_peek_bool_jump_fallthrough_pops_shadow_stack(opname: str) -> None:
 
         frame.f_lasti = 2  # fallthrough offset
         _process_opcode(frame, scheduler, 0)
-        assert shadow.stack == [sentinel_below], (
-            f"{opname} fallthrough must pop peeked operand; got {shadow.stack!r}"
-        )
+        assert shadow.stack == [sentinel_below], f"{opname} fallthrough must pop peeked operand; got {shadow.stack!r}"
 
         # Case 2: jump target (offset 0 -> offset 4) must keep peeked container.
         shadow_jump = ShadowStack()
@@ -411,9 +409,7 @@ def test_lifo_queue_duplicate_item_pops_latest_producer_hb_seq() -> None:
 
         popped = q._try_get_nowait()
         assert popped is x
-        assert q._last_get_seq[0] == seq2, (
-            f"CooperativeLifoQueue popped FIFO seq {seq1} instead of LIFO seq {seq2}"
-        )
+        assert q._last_get_seq[0] == seq2, f"CooperativeLifoQueue popped FIFO seq {seq1} instead of LIFO seq {seq2}"
     finally:
         set_sync_reporter(None)
         clear_context()

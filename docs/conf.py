@@ -104,7 +104,12 @@ def _run_example(example_file: str, report_path: str, extra_args: list[str] | No
         print(f"Generated DPOR example report: {report_path}")
     except Exception as exc:
         if os.environ.get("FRONTRUN_STRICT_DOCS") == "1":
-            raise RuntimeError(f"Failed to generate DPOR example report {report_path} from {example_file}") from exc
+            msg = f"Failed to generate DPOR example report {report_path} from {example_file}"
+            if isinstance(exc, subprocess.CalledProcessError):
+                details = [part.strip() for part in (exc.stdout, exc.stderr) if part and part.strip()]
+                if details:
+                    msg = f"{msg}\n" + "\n".join(details)
+            raise RuntimeError(msg) from exc
         print(f"Warning: skipping {os.path.basename(example_file)} ({exc})")
 
 

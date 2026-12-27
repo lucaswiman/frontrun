@@ -67,8 +67,10 @@ def _parse_sqlglot_one(sql: str) -> Any | None:
     except ImportError:
         return None
 
+    from frontrun._sql_parsing import _has_unquoted_backtick
+
     dialects: tuple[str | None, ...]
-    if "`" in sql:
+    if _has_unquoted_backtick(sql):
         dialects = ("mysql", None)
     elif "FOR SYSTEM_TIME" in sql.upper():
         dialects = (None, "tsql", "mysql")

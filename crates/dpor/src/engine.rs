@@ -242,8 +242,6 @@ impl DporEngine {
                 .io_vv
                 .set(thread_id, cur_io.saturating_sub(1));
             execution.active_thread = execution.schedule_trace.last().copied().unwrap_or(0);
-        } else {
-            execution.schedule_trace.pop();
         }
     }
 

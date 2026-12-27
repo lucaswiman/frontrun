@@ -21,7 +21,7 @@
 //!   propagation across scheduling points (needed for Algorithm 2 line 16:
 //!   `Sleep' = {q ∈ sleep(E) | E ⊢ p♦q}`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::access::AccessKind;
@@ -496,7 +496,9 @@ impl Path {
                 TraceStatus::Incomplete if prev_any_sync || !prev_accesses.is_empty() => return false,
                 _ => {}
             }
-            if (step.opaque_sync && prev_sync) || (step.synchronization && prev_opaque_sync) {
+            if (step.opaque_sync && prev_any_sync)
+                || ((step.synchronization || step.runnable_change) && prev_opaque_sync)
+            {
                 return false;
             }
             if (step.synchronization || step.runnable_change)
@@ -669,6 +671,7 @@ impl Path {
         let mut popped_sync_by_thread: HashMap<usize, bool> = HashMap::new();
         let mut popped_opaque_sync_by_thread: HashMap<usize, bool> = HashMap::new();
         let mut popped_runnable_by_thread: HashMap<usize, bool> = HashMap::new();
+        let mut truncated_after_intervention: HashSet<usize> = HashSet::new();
 
         while let Some(branch) = self.branches.last_mut() {
             let active = branch.active_thread;
@@ -724,7 +727,7 @@ impl Path {
                 if active < branch.threads.len() && branch.threads[active] == ThreadStatus::Active {
                     branch.threads[active] = ThreadStatus::Visited;
                     let accesses = std::mem::take(&mut branch.active_accesses);
-                    let trace_status = self
+                    let mut trace_status = self
                         .previous_trace_status
                         .get(active)
                         .copied()
@@ -734,17 +737,20 @@ impl Path {
                     let mut opaque_sync = branch.opaque_sync;
                     let mut runnable_change = branch.runnable_change;
                     if collect_future {
-                        if let Some(later) = popped_by_thread.get(&active) {
-                            steps.extend(later.iter().rev().cloned());
+                        if let Some(later) = popped_by_thread.remove(&active) {
+                            steps.extend(later.into_iter().rev());
                         }
-                        if popped_sync_by_thread.get(&active).copied().unwrap_or(false) {
+                        if popped_sync_by_thread.remove(&active).unwrap_or(false) {
                             synchronization = true;
                         }
-                        if popped_opaque_sync_by_thread.get(&active).copied().unwrap_or(false) {
+                        if popped_opaque_sync_by_thread.remove(&active).unwrap_or(false) {
                             opaque_sync = true;
                         }
-                        if popped_runnable_by_thread.get(&active).copied().unwrap_or(false) {
+                        if popped_runnable_by_thread.remove(&active).unwrap_or(false) {
                             runnable_change = true;
+                        }
+                        if truncated_after_intervention.contains(&active) {
+                            trace_status = TraceStatus::Incomplete;
                         }
                     }
                     branch.explored_steps.insert(
@@ -774,9 +780,37 @@ impl Path {
                 return true;
             }
 
-            if let Some(mut popped) = self.branches.pop() {
+            if let Some(popped) = self.branches.pop() {
                 if collect_future {
                     let popped_active = popped.active_thread;
+                    // Branches are popped in reverse chronological order. Any
+                    // other thread whose later steps were already collected did
+                    // not run contiguously from the backtrack point because
+                    // `popped_active` intervened before those steps; discard
+                    // them and mark that thread truncated so its ExploredStep
+                    // is downgraded to TraceStatus::Incomplete.
+                    popped_by_thread.retain(|&tid, _| {
+                        if tid == popped_active {
+                            true
+                        } else {
+                            truncated_after_intervention.insert(tid);
+                            false
+                        }
+                    });
+                    for map in [
+                        &mut popped_sync_by_thread,
+                        &mut popped_opaque_sync_by_thread,
+                        &mut popped_runnable_by_thread,
+                    ] {
+                        map.retain(|&tid, _| {
+                            if tid == popped_active {
+                                true
+                            } else {
+                                truncated_after_intervention.insert(tid);
+                                false
+                            }
+                        });
+                    }
                     if popped.synchronization {
                         popped_sync_by_thread.insert(popped_active, true);
                     }
@@ -788,35 +822,12 @@ impl Path {
                     }
                     if popped_active < popped.threads.len()
                         && popped.threads[popped_active] == ThreadStatus::Active
+                        && !popped.active_accesses.is_empty()
                     {
-                        if !popped.active_accesses.is_empty() {
-                            popped_by_thread
-                                .entry(popped_active)
-                                .or_default()
-                                .push(popped.active_accesses);
-                        }
-                    } else if let Some(step_arc) = popped.explored_steps.remove(&popped_active) {
-                        if step_arc.synchronization {
-                            popped_sync_by_thread.insert(popped_active, true);
-                        }
-                        if step_arc.opaque_sync {
-                            popped_opaque_sync_by_thread.insert(popped_active, true);
-                        }
-                        if step_arc.runnable_change {
-                            popped_runnable_by_thread.insert(popped_active, true);
-                        }
-                        let first_map = match Arc::try_unwrap(step_arc) {
-                            Ok(step) => step.steps.into_iter().next(),
-                            Err(shared) => shared.steps.first().cloned(),
-                        };
-                        if let Some(first) = first_map {
-                            if !first.is_empty() {
-                                popped_by_thread
-                                    .entry(popped_active)
-                                    .or_default()
-                                    .push(first);
-                            }
-                        }
+                        popped_by_thread
+                            .entry(popped_active)
+                            .or_default()
+                            .push(popped.active_accesses);
                     }
                 }
             }

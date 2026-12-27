@@ -150,14 +150,18 @@ class _ReplayAsyncScheduler(_AsyncSchedulerBase):
         self._lock_blocked.pop(event.actor_id, None)
         self._event_blocked.discard(event.actor_id)
 
-    def _replay_advance_clock(self, target: float | None = None) -> None:
-        """Advance the virtual clock during replay and wake due deadlines."""
+    def _replay_advance_clock(self, target: float | None = None) -> bool:
+        """Advance the virtual clock during replay and wake due deadlines.
+
+        Returns ``True`` if any timeout-kind deadline fired.
+        """
         clock = self.virtual_clock
         if clock is None:
-            return
-        advance_and_dispatch(
+            return False
+        due = advance_and_dispatch(
             self._deadlines, clock, target, on_sleep=self._on_clock_sleep, on_timeout=self._on_clock_timeout
         )
+        return any(event.kind == "timeout" for event in due)
 
     def add_timeout_deadline(self, task_id: int, deadline: float, token: object) -> None:
         self._deadlines.add_timeout(task_id, deadline, token)
@@ -245,9 +249,14 @@ class _ReplayAsyncScheduler(_AsyncSchedulerBase):
                             # Every live task is asleep or blocked: only a finite deadline can move time.
                             next_deadline = self._deadlines.next_deadline()
                             if next_deadline is not None:
-                                self._replay_advance_clock(next_deadline)
+                                fired_timeout = self._replay_advance_clock(next_deadline)
                                 self._condition.notify_all()
-                                continue
+                                if not fired_timeout or task_id not in self._sleepers:
+                                    continue
+                                # A virtual timeout fired at next_deadline while we are still sleeping:
+                                # fall through to self._condition.wait() so the event loop delivers
+                                # CancelledError and runs the timed-out task's handler at next_deadline
+                                # before advancing time further.
                             if self._expected_deadlock:
                                 description = (
                                     "all unfinished replay tasks are blocked on perpetual sleeps or primitives"
@@ -288,6 +297,7 @@ class _ReplayAsyncScheduler(_AsyncSchedulerBase):
                 finally:
                     self._sleepers.pop(task_id, None)
                     self._deadlines.cancel_sleep(task_id)
+                    self._condition.notify_all()
         finally:
             _in_scheduler_pause.set(depth)
 

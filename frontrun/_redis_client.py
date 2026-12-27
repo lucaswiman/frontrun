@@ -740,9 +740,11 @@ def _needs_coarse_fallback(cmd_name: str, cmd_args: tuple[object, ...], access: 
         cmd_args = (rest, *cmd_args)
         upper = first
 
-    if upper in _STATELESS_NO_ACCESS_CMDS or upper == "SELECT":
+    if upper in _STATELESS_NO_ACCESS_CMDS or upper in ("SELECT", "INFO"):
         # Stateless by curation; SELECT's state effect is fully captured by
-        # live db-scope tracking (_record_client_select).
+        # live db-scope tracking (_record_client_select), and INFO's section
+        # sensitivity (bare INFO / KEYSPACE / ALL -> keyspace="write"; CPU /
+        # SERVER -> no access) is explicitly modeled in parse_redis_access().
         return False
 
     recognized = upper in _RECOGNIZED_NO_SPEC_CMDS or upper in _COMMAND_KEY_SPECS

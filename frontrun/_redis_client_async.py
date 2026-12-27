@@ -67,14 +67,15 @@ async def _dispatch_async(
     _in_scheduler_pause.set(depth + 1)
     try:
         with _suppress_endpoint_io(suppress_native_tid=False):
-            return await original_method(self, *args, **kwargs)
+            result = await original_method(self, *args, **kwargs)
     finally:
         _in_scheduler_pause.set(depth)
         if dpor_ctx is not None and task_id is not None:
             on_task_yielded = getattr(scheduler, "on_task_yielded", None)
             if on_task_yielded is not None:
                 on_task_yielded(task_id)
-        await _real_asyncio_sleep(0)
+    await _real_asyncio_sleep(0)
+    return result
 
 
 async def _intercept_execute_command_async(

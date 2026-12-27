@@ -467,9 +467,11 @@ class TestKeyspaceIntentLock:
         assert result.keyspace == "write"
 
     def test_plain_server_command_no_keyspace(self) -> None:
-        # PING/INFO etc. do not touch the keyspace.
+        # PING and non-data INFO sections do not touch the keyspace;
+        # bare INFO returns all sections including KEYSPACE/STATS/MEMORY.
         assert parse_redis_access("PING", ()).keyspace is None
-        assert parse_redis_access("INFO", ()).keyspace is None
+        assert parse_redis_access("INFO", ("CPU",)).keyspace is None
+        assert parse_redis_access("INFO", ()).keyspace == "write"
 
     def test_transaction_control_no_keyspace(self) -> None:
         assert parse_redis_access("MULTI", ()).keyspace is None

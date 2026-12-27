@@ -138,6 +138,12 @@ class DporBytecodeRunner:
         queue_get_wait_tag = 0x5147_4554_0000_0000
         queue_put_wait_tag = 0x5150_5554_0000_0000
 
+        def _sem_permit_sync_id(stable_lock_id: int, permit_seq: int) -> int:
+            return sem_permit_tag ^ (_stable_str_key(f"sem:{stable_lock_id}:{permit_seq}") & 0x00FF_FFFF_FFFF_FFFF)
+
+        def _queue_item_sync_id(stable_lock_id: int, item_seq: int) -> int:
+            return queue_item_tag ^ (_stable_str_key(f"queue:{stable_lock_id}:{item_seq}") & 0x00FF_FFFF_FFFF_FFFF)
+
         def _execution_schedule_len() -> int:
             sln = getattr(execution, "schedule_len", None)
             return sln if isinstance(sln, int) else len(execution.schedule_trace)
@@ -205,6 +211,7 @@ class DporBytecodeRunner:
             # (e.g., redis.Redis.__del__) that acquire cooperative locks
             # will fall back to real blocking instead of re-entering the
             # scheduler.  See defect #7.
+            prev_machinery = getattr(_scheduler_tls, "_in_dpor_machinery", False)
             _scheduler_tls._in_dpor_machinery = True
             try:
                 if event == "lock_wait":
@@ -244,9 +251,8 @@ class DporBytecodeRunner:
                             else None
                         )
                         _record_lock_event_locked(_acq_idx, "acquire", stable_lock_id, _trace_len_acq)
-                    new_depth = getattr(_dpor_tls, "lock_depth", 0) + 1
-                    _dpor_tls.lock_depth = new_depth
-                    with scheduler._condition:
+                        new_depth = getattr(_dpor_tls, "lock_depth", 0) + 1
+                        _dpor_tls.lock_depth = new_depth
                         scheduler._lock_depth_by_thread[thread_id] = new_depth
                     return
                 if event == "lock_release":
@@ -268,12 +274,9 @@ class DporBytecodeRunner:
                             else None
                         )
                         _record_lock_event_locked(_rel_idx, "release", stable_lock_id, _trace_len_rel)
-                    new_depth = max(0, getattr(_dpor_tls, "lock_depth", 1) - 1)
-                    _dpor_tls.lock_depth = new_depth
-                    # Update lock depth and wake threads that may now be schedulable.
-                    with scheduler._condition:
+                        new_depth = max(0, getattr(_dpor_tls, "lock_depth", 1) - 1)
+                        _dpor_tls.lock_depth = new_depth
                         scheduler._lock_depth_by_thread[thread_id] = new_depth
-                        scheduler._condition.notify_all()
                     return
                 if event == "sem_acquire":
                     permit_seq = lock_obj._pop_last_acquire_permit(thread_id)  # type: ignore[attr-defined]
@@ -293,11 +296,10 @@ class DporBytecodeRunner:
                         else:
                             engine.report_io_access(execution, thread_id, stable_lock_id ^ sem_order_xor, "write")
                         if permit_seq is not None:
-                            permit_sync_id = sem_permit_tag | ((stable_lock_id & 0xFFFF) << 16) | (permit_seq & 0xFFFF)
+                            permit_sync_id = _sem_permit_sync_id(stable_lock_id, permit_seq)
                             engine.report_sync(execution, thread_id, "lock_acquire", permit_sync_id, _saved_path_id)
-                    new_depth = getattr(_dpor_tls, "lock_depth", 0) + 1
-                    _dpor_tls.lock_depth = new_depth
-                    with scheduler._condition:
+                        new_depth = getattr(_dpor_tls, "lock_depth", 0) + 1
+                        _dpor_tls.lock_depth = new_depth
                         scheduler._lock_depth_by_thread[thread_id] = new_depth
                     return
                 if event == "sem_release":
@@ -308,13 +310,11 @@ class DporBytecodeRunner:
                             execution.unblock_thread(waiter)
                         _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
                         for pseq in permit_seqs:
-                            permit_sync_id = sem_permit_tag | ((stable_lock_id & 0xFFFF) << 16) | (pseq & 0xFFFF)
+                            permit_sync_id = _sem_permit_sync_id(stable_lock_id, pseq)
                             engine.report_sync(execution, thread_id, "lock_release", permit_sync_id, _saved_path_id)
-                    new_depth = max(0, getattr(_dpor_tls, "lock_depth", 1) - 1)
-                    _dpor_tls.lock_depth = new_depth
-                    with scheduler._condition:
+                        new_depth = max(0, getattr(_dpor_tls, "lock_depth", 1) - 1)
+                        _dpor_tls.lock_depth = new_depth
                         scheduler._lock_depth_by_thread[thread_id] = new_depth
-                        scheduler._condition.notify_all()
                     return
                 # Cooperative Event machinery (see CooperativeEvent): waiters
                 # engine-block until set().  Wake happens-before edges use
@@ -417,13 +417,11 @@ class DporBytecodeRunner:
                         _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
                         _report_sync_state(q_key, "write", _saved_path_id)
                         if item_seq is not None:
-                            item_sync_id = queue_item_tag | ((stable_lock_id & 0xFFFF) << 16) | (item_seq & 0xFFFF)
+                            item_sync_id = _queue_item_sync_id(stable_lock_id, item_seq)
                             engine.report_sync(execution, thread_id, "lock_release", item_sync_id, _saved_path_id)
                         waiters = scheduler._lock_waiters.pop(get_wait_key, set())
                         for waiter in waiters:
                             execution.unblock_thread(waiter)
-                    with scheduler._condition:
-                        scheduler._condition.notify_all()
                     return
                 if event == "queue_get":
                     q_key = _make_object_key(stable_lock_id, "__queue_state__")
@@ -433,13 +431,11 @@ class DporBytecodeRunner:
                         _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
                         _report_sync_state(q_key, "write", _saved_path_id)
                         if item_seq is not None:
-                            item_sync_id = queue_item_tag | ((stable_lock_id & 0xFFFF) << 16) | (item_seq & 0xFFFF)
+                            item_sync_id = _queue_item_sync_id(stable_lock_id, item_seq)
                             engine.report_sync(execution, thread_id, "lock_acquire", item_sync_id, _saved_path_id)
                         waiters = scheduler._lock_waiters.pop(put_wait_key, set())
                         for waiter in waiters:
                             execution.unblock_thread(waiter)
-                    with scheduler._condition:
-                        scheduler._condition.notify_all()
                     return
                 # Cooperative Condition (real clock): a waiter engine-blocks
                 # until a notify() serves its ticket.  No wake edges are
@@ -470,7 +466,7 @@ class DporBytecodeRunner:
                     _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
                     engine.report_sync(execution, thread_id, event, stable_lock_id, _saved_path_id)
             finally:
-                _scheduler_tls._in_dpor_machinery = False
+                _scheduler_tls._in_dpor_machinery = prev_machinery
 
         set_sync_reporter(_sync_reporter)
         # Access sink: exploration records the access trace for possible

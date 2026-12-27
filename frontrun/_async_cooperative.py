@@ -25,6 +25,7 @@ import asyncio.locks
 import asyncio.timeouts
 import functools
 import inspect
+import itertools
 import types
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
@@ -173,11 +174,12 @@ def _in_real_timed_wait() -> bool:
     if task is None:
         return False
     scheduled = getattr(loop, "_scheduled", None)
-    if scheduled is None:
+    ready = getattr(loop, "_ready", None)
+    if scheduled is None and ready is None:
         return False
     timeout_cls = asyncio.timeouts.Timeout
     wait_for_waiters: set[Any] = set()
-    for handle in scheduled:
+    for handle in itertools.chain(scheduled or (), ready or ()):
         if handle.cancelled():
             continue
         callback = getattr(handle, "_callback", None)
@@ -578,6 +580,18 @@ class _CooperativeAsyncLock:
                 # dies by deadlock timeout: a false deadlock counterexample.
                 if scheduler is not None:
                     await scheduler.kick_stalled_schedule(task_id)
+                    if self._lock.locked():
+                        # If the previous holder released and another task
+                        # acquired the lock while kick_stalled_schedule yielded,
+                        # _wake_next_waiter may have unblocked us and cleared
+                        # _lock_blocked[task_id].  Re-establish both before
+                        # entering self._lock.acquire().
+                        scheduler.execution.block_thread(task_id)
+                        new_owner = self._owner
+                        if new_owner is None:
+                            new_owner = next((w for w in self._waiters if w != task_id), None)
+                        if new_owner is not None:
+                            scheduler._lock_blocked[task_id] = new_owner
                 result = await self._lock.acquire()
             finally:
                 _in_scheduler_pause.set(depth)
@@ -1558,7 +1572,7 @@ class _CooperativeAsyncBoundedSemaphore(_CooperativeAsyncSemaphore):
             self._real_semaphore.release()
             self._value += 1
             return
-        if self._value >= self._bound_value:
+        if self._value + len(self._granted) >= self._bound_value:
             raise ValueError("BoundedSemaphore released too many times")
         super().release()
 

@@ -209,6 +209,9 @@ class DporScheduler:
         # re-entering while this thread already holds an exclusive IO or sync
         # turn (e.g. redis-py ConnectionPool._lock inside before_io..after_io).
         self._nested_sync_depth: int = 0
+        # Nesting depth for before_io re-entering while this thread already
+        # holds an exclusive IO or sync turn.
+        self._nested_io_depth: int = 0
 
         # Row-lock registry: resource_id → thread_id holding the lock.
         # SELECT FOR UPDATE is exclusive — only one thread can hold it at a time.
@@ -686,12 +689,18 @@ class DporScheduler:
         """Block until it's this thread's turn. Returns False when done."""
         return self._report_and_wait(None, thread_id)
 
+    def notify_sync_waiters(self) -> None:
+        """Wake scheduler waiters after releasing a cooperative primitive's internal lock."""
+        with self._condition:
+            self._condition.notify_all()
+
     def before_sync_retry(self, thread_id: int) -> bool:
         """Wait for a turn and keep it through one external sync probe."""
         from frontrun._cooperative import _scheduler_tls
 
         with self._condition:
             self._release_replay_turn_unlocked(thread_id)
+            prev_machinery = getattr(_scheduler_tls, "_in_dpor_machinery", False)
             _scheduler_tls._in_dpor_machinery = True
             try:
                 while True:
@@ -748,7 +757,7 @@ class DporScheduler:
                         self._condition.notify_all()
                         return False
             finally:
-                _scheduler_tls._in_dpor_machinery = False
+                _scheduler_tls._in_dpor_machinery = prev_machinery
 
     def after_sync_retry(self, thread_id: int) -> None:
         with self._condition:
@@ -768,10 +777,11 @@ class DporScheduler:
     def release_nested_turn(self, thread_id: int) -> None:
         """Yield an active IO/sync turn when a nested cooperative lock is genuinely contended."""
         with self._condition:
-            if self._nested_sync_depth > 0 and (
+            if (self._nested_sync_depth > 0 or self._nested_io_depth > 0) and (
                 self._active_io_thread == thread_id or self._active_sync_thread == thread_id
             ):
                 self._nested_sync_depth = 0
+                self._nested_io_depth = 0
                 next_thread: int | None = None
                 if self._active_io_thread == thread_id:
                     self._active_io_thread = None
@@ -871,14 +881,14 @@ class DporScheduler:
         _preload_events = self._preload_bridge.drain(thread_id)
         if not _preload_events:
             return
-        _native_tid = native_tid if native_tid is not None else threading.get_native_id()
-        _is_suppressed_socket_tid = is_tid_suppressed(_native_tid) or is_redis_tid_suppressed(_native_tid)
+        # Only suppress by endpoint (active SQL/Redis connection); do not
+        # re-filter by live TID suppression state at drain time, or earlier
+        # unsuppressed socket events already buffered for this thread would be
+        # dropped if drained while inside _suppress_endpoint_io().
         _preload_events = [
             ev
             for ev in _preload_events
-            if not is_sql_endpoint_suppressed(ev[2])
-            and not is_redis_endpoint_suppressed(ev[2])
-            and not (_is_suppressed_socket_tid and ev[2].startswith("socket:"))
+            if not is_sql_endpoint_suppressed(ev[2]) and not is_redis_endpoint_suppressed(ev[2])
         ]
         if not _preload_events:
             return
@@ -908,6 +918,7 @@ class DporScheduler:
             # Set reentrancy guard so GC-triggered __del__ (e.g.,
             # redis.Redis.__del__) won't re-enter the scheduler.
             # See defect #7.
+            prev_machinery = getattr(_scheduler_tls, "_in_dpor_machinery", False)
             _scheduler_tls._in_dpor_machinery = True
             try:
                 # Merge LD_PRELOAD I/O events (C-level send/recv from e.g.
@@ -1017,7 +1028,7 @@ class DporScheduler:
                         self._condition.notify_all()
                         return False
             finally:
-                _scheduler_tls._in_dpor_machinery = False
+                _scheduler_tls._in_dpor_machinery = prev_machinery
 
     def before_io(self, thread_id: int, resource_id: str) -> bool:
         """Enter an explicit Python-level I/O boundary.
@@ -1030,11 +1041,15 @@ class DporScheduler:
 
         with self._condition:
             self._release_replay_turn_unlocked(thread_id)
+            prev_machinery = getattr(_scheduler_tls, "_in_dpor_machinery", False)
             _scheduler_tls._in_dpor_machinery = True
             try:
                 while True:
                     if self._finished or self._error:
                         return False
+                    if self._active_io_thread == thread_id or getattr(self, "_active_sync_thread", None) == thread_id:
+                        self._nested_io_depth = getattr(self, "_nested_io_depth", 0) + 1
+                        return True
                     if self._reschedule_done_current_unlocked():
                         continue
 
@@ -1093,7 +1108,7 @@ class DporScheduler:
                         self._condition.notify_all()
                         return False
             finally:
-                _scheduler_tls._in_dpor_machinery = False
+                _scheduler_tls._in_dpor_machinery = prev_machinery
 
     def after_io(self, thread_id: int, resource_id: str) -> None:
         """Called immediately after an IO command completes.
@@ -1102,6 +1117,11 @@ class DporScheduler:
         the next thread chosen at before_io().
         """
         with self._condition:
+            if (
+                self._active_io_thread == thread_id or self._active_sync_thread == thread_id
+            ) and self._nested_io_depth > 0:
+                self._nested_io_depth -= 1
+                return
             self._io_trace.append((thread_id, resource_id))
             if self._active_io_thread == thread_id:
                 self._active_io_thread = None
@@ -1121,6 +1141,7 @@ class DporScheduler:
             # __del__ that releases a cooperative lock would call back into the
             # scheduler and try to re-acquire the non-reentrant self._condition
             # on this thread → self-deadlock.  See defect #7.
+            prev_machinery = getattr(_scheduler_tls, "_in_dpor_machinery", False)
             _scheduler_tls._in_dpor_machinery = True
             try:
                 self._threads_done.add(thread_id)
@@ -1147,10 +1168,12 @@ class DporScheduler:
                     self._active_sync_thread = None
                     self._next_thread_after_sync = None
                     self._nested_sync_depth = 0
+                    self._nested_io_depth = 0
                 if self._active_io_thread == thread_id:
                     self._active_io_thread = None
                     self._next_thread_after_io = None
                     self._nested_sync_depth = 0
+                    self._nested_io_depth = 0
                 if self._turn_owner == thread_id:
                     self._turn_owner = None
                 # If the done thread was the current one, schedule next
@@ -1167,7 +1190,7 @@ class DporScheduler:
                     _purge_spin_schedulers(self)
                 self._condition.notify_all()
             finally:
-                _scheduler_tls._in_dpor_machinery = False
+                _scheduler_tls._in_dpor_machinery = prev_machinery
 
     def on_traced_access(self, thread_id: int, obj: Any, name: Any, kind: str, key: int) -> None:
         """Access-sink callback: record an anchorable access (exploration).
@@ -1592,6 +1615,7 @@ class DporScheduler:
                         self._active_sync_thread = None
                         self._next_thread_after_sync = None
                         self._nested_sync_depth = 0
+                        self._nested_io_depth = 0
                     # Yield scheduling to the holder if it is runnable; otherwise
                     # ask the engine for another runnable thread so we don't stall
                     # handing the turn to a done/blocked/sleeping holder.
@@ -2164,11 +2188,15 @@ class _IOAnchoredReplayScheduler(DporScheduler):
         from frontrun._cooperative import _scheduler_tls
 
         with self._condition:
+            prev_machinery = getattr(_scheduler_tls, "_in_dpor_machinery", False)
             _scheduler_tls._in_dpor_machinery = True
             try:
                 while True:
                     if self._finished or self._error:
                         return False
+                    if self._active_io_thread == thread_id or getattr(self, "_active_sync_thread", None) == thread_id:
+                        self._nested_io_depth = getattr(self, "_nested_io_depth", 0) + 1
+                        return True
 
                     self._wake_scheduled_sleeper()
                     self._replay_wake_current_timed_waiter()
@@ -2231,15 +2259,22 @@ class _IOAnchoredReplayScheduler(DporScheduler):
                         self._condition.notify_all()
                         return False
             finally:
-                _scheduler_tls._in_dpor_machinery = False
+                _scheduler_tls._in_dpor_machinery = prev_machinery
 
     def after_io(self, thread_id: int, resource_id: str) -> None:
         from frontrun._cooperative import _scheduler_tls
 
         with self._condition:
+            prev_machinery = getattr(_scheduler_tls, "_in_dpor_machinery", False)
             _scheduler_tls._in_dpor_machinery = True
             try:
                 if self._finished or self._error:
+                    return
+                nested_io_depth = getattr(self, "_nested_io_depth", 0)
+                if (
+                    self._active_io_thread == thread_id or getattr(self, "_active_sync_thread", None) == thread_id
+                ) and nested_io_depth > 0:
+                    self._nested_io_depth = nested_io_depth - 1
                     return
                 if self._active_io_thread == thread_id:
                     self._active_io_thread = None
@@ -2249,7 +2284,7 @@ class _IOAnchoredReplayScheduler(DporScheduler):
                         self._finished = True
                 self._condition.notify_all()
             finally:
-                _scheduler_tls._in_dpor_machinery = False
+                _scheduler_tls._in_dpor_machinery = prev_machinery
 
     def _wait_for_turn(self, thread_id: int) -> bool:
         with self._condition:

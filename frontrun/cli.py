@@ -98,8 +98,9 @@ def _build_env(preload_lib: Path | None) -> dict[str, str]:
     existing_path = env.get("PATH", "")
     if existing_path:
         path_parts = existing_path.split(os.pathsep)
-        if venv_bin not in path_parts:
-            env["PATH"] = f"{venv_bin}{os.pathsep}{existing_path}"
+        if not path_parts or path_parts[0] != venv_bin:
+            remaining = [p for p in path_parts if p != venv_bin]
+            env["PATH"] = os.pathsep.join([venv_bin, *remaining])
     else:
         env["PATH"] = venv_bin
 
@@ -111,7 +112,8 @@ def _build_env(preload_lib: Path | None) -> dict[str, str]:
         preload_var = "DYLD_INSERT_LIBRARIES" if system == "Darwin" else "LD_PRELOAD"
         existing = env.get(preload_var, "")
         if existing:
-            entries = [e for e in re.split(r"[:\s]+", existing) if e and e != lib_str]
+            raw_entries = existing.split(":") if system == "Darwin" else re.split(r"[:\s]+", existing)
+            entries = [e for e in raw_entries if e and e != lib_str]
             env[preload_var] = ":".join([lib_str, *entries])
         else:
             env[preload_var] = lib_str

@@ -114,7 +114,7 @@ def test_html_report_truncated_execution_not_colored_red() -> None:
     )
 
 
-def test_relay_dpor_scheduler_mark_done_exact_depth_not_early_exit() -> None:
+def test_relay_dpor_scheduler_mark_done_pre_scheduled_step_accounting() -> None:
     class _FakeEngine:
         def schedule(self, execution: _FakeExecution) -> int | None:
             runnable = execution.runnable_threads()
@@ -131,19 +131,29 @@ def test_relay_dpor_scheduler_mark_done_exact_depth_not_early_exit() -> None:
         def finish_thread(self, thread_id: int) -> None:
             self._done.add(thread_id)
 
-    # Exact depth (len(trace) == initial_tree_depth) is NOT an early exit.
-    exact_sched = _RelayDporScheduler(
+    # Exiting after executing the last planned step (so the next step was
+    # already pre-scheduled, len(trace) > initial_tree_depth) is NOT an early exit.
+    completed_sched = _RelayDporScheduler(
+        _FakeEngine(),
+        _FakeExecution([0, 1, 0]),
+        num_threads=2,
+        initial_tree_depth=2,
+    )
+    completed_sched.mark_done(0)
+    assert completed_sched._early_replay_exit is False
+
+    # Exiting while still sitting on the pre-scheduled last prefix step
+    # (len(trace) == initial_tree_depth) IS an early exit: that step never ran.
+    unexecuted_last_sched = _RelayDporScheduler(
         _FakeEngine(),
         _FakeExecution([0, 1]),
         num_threads=2,
         initial_tree_depth=2,
     )
-    exact_sched.mark_done(1)
-    assert exact_sched._early_replay_exit is False, (
-        "mark_done at len(trace) == initial_tree_depth should not flag _early_replay_exit"
-    )
+    unexecuted_last_sched.mark_done(1)
+    assert unexecuted_last_sched._early_replay_exit is True
 
-    # Strictly shallower (len(trace) < initial_tree_depth) IS an early exit.
+    # Strictly shallower (len(trace) < initial_tree_depth) IS also an early exit.
     shallow_sched = _RelayDporScheduler(
         _FakeEngine(),
         _FakeExecution([0]),

@@ -38,9 +38,7 @@ def _pairs_conflict(
     right: list[tuple[str, str]],
 ) -> bool:
     return any(
-        res_l == res_r and _access_kinds_conflict(kind_l, kind_r)
-        for res_l, kind_l in left
-        for res_r, kind_r in right
+        res_l == res_r and _access_kinds_conflict(kind_l, kind_r) for res_l, kind_l in left for res_r, kind_r in right
     )
 
 
@@ -116,8 +114,7 @@ def test_real_sql_cursor_scoped_access_conflicts_with_raw_pg_wire_sql_write() ->
                 f"with unscoped raw PG wire sql_write ({raw_wire_pairs})"
             )
             assert not _pairs_conflict(db1_pairs, db2_pairs), (
-                f"DBAPI accesses on different db_scopes for {sql!r} must not conflict: "
-                f"db1={db1_pairs}, db2={db2_pairs}"
+                f"DBAPI accesses on different db_scopes for {sql!r} must not conflict: db1={db1_pairs}, db2={db2_pairs}"
             )
     finally:
         set_io_reporter(None)
@@ -137,17 +134,13 @@ def test_suppressed_sql_write_consumed_once_and_cleared_on_unregister() -> None:
         sql1 = "UPDATE accounts SET balance = 1"
         suppress_sql_write(sql1, tid=fake_tid)
 
-        bridge.listener(
-            PreloadIOEvent(kind="sql_write", resource_id=sql1, fd=10, pid=os.getpid(), tid=fake_tid)
-        )
+        bridge.listener(PreloadIOEvent(kind="sql_write", resource_id=sql1, fd=10, pid=os.getpid(), tid=fake_tid))
         first = bridge.drain(0)
         assert first == [], f"First sql_write should be suppressed, got {first}"
 
         failures: list[str] = []
 
-        bridge.listener(
-            PreloadIOEvent(kind="sql_write", resource_id=sql1, fd=10, pid=os.getpid(), tid=fake_tid)
-        )
+        bridge.listener(PreloadIOEvent(kind="sql_write", resource_id=sql1, fd=10, pid=os.getpid(), tid=fake_tid))
         second = bridge.drain(0)
         if not second:
             failures.append("Second identical sql_write was suppressed (must be consumed once)")
@@ -157,9 +150,7 @@ def test_suppressed_sql_write_consumed_once_and_cleared_on_unregister() -> None:
         bridge.unregister_thread(fake_tid)
         bridge.register_thread(fake_tid, 0)
 
-        bridge.listener(
-            PreloadIOEvent(kind="sql_write", resource_id=sql2, fd=10, pid=os.getpid(), tid=fake_tid)
-        )
+        bridge.listener(PreloadIOEvent(kind="sql_write", resource_id=sql2, fd=10, pid=os.getpid(), tid=fake_tid))
         after_unregister = bridge.drain(0)
         if not after_unregister:
             failures.append("Suppressed sql_write survived _PreloadBridge.unregister_thread")

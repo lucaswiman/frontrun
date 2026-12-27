@@ -28,7 +28,8 @@ import os
 import selectors
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 from frontrun._real_threading import lock as real_lock
 
@@ -42,6 +43,7 @@ class PreloadIOEvent:
     fd: int
     pid: int
     tid: int
+    syscall_tid_checked: bool = field(default=False, compare=False)
 
 
 # Callback type for I/O event listeners.
@@ -99,37 +101,101 @@ def _parse_event_line(line: str) -> PreloadIOEvent | None:
             fd=int(parts[2]),
             pid=int(parts[3]),
             tid=int(parts[4]),
+            syscall_tid_checked=is_preload_socket_suppress_active(),
         )
     except ValueError:
         return None
 
 
 # ---------------------------------------------------------------------------
-# Direct pipe-fd setters via ctypes
+# Direct preload C API helpers via ctypes
 # ---------------------------------------------------------------------------
 
+_symbol_lock = real_lock()
+_symbols_resolved = False
+_fn_set_pipe_fd: Any = None
+_fn_set_pipe_read_fd: Any = None
+_fn_set_thread_bypass: Any = None
+_fn_set_socket_suppress: Any = None
 
-def _call_preload_fd_setter(symbol_name: str, fd: int) -> bool:
-    """Invoke a ``void (*)(int)`` setter exported by the preload library."""
-    try:
-        lib = ctypes.CDLL(None)
-        func = getattr(lib, symbol_name)
-        func.argtypes = [ctypes.c_int]
-        func.restype = None
-        func(fd)
-        return True
-    except (OSError, AttributeError):
-        return False
+
+def _resolve_preload_symbols() -> None:
+    """Resolve exported ``libfrontrun_io`` C functions once."""
+    global _symbols_resolved, _fn_set_pipe_fd, _fn_set_pipe_read_fd
+    global _fn_set_thread_bypass, _fn_set_socket_suppress
+    if _symbols_resolved:
+        return
+    with _symbol_lock:
+        if _symbols_resolved:
+            return
+        try:
+            lib = ctypes.CDLL(None)
+        except OSError:
+            _symbols_resolved = True
+            return
+        for name in (
+            "frontrun_io_set_pipe_fd",
+            "frontrun_io_set_pipe_read_fd",
+            "frontrun_io_set_thread_bypass",
+            "frontrun_io_set_socket_suppress",
+        ):
+            try:
+                func = getattr(lib, name)
+                func.argtypes = [ctypes.c_int]
+                func.restype = None
+            except (OSError, AttributeError):
+                func = None
+            if name == "frontrun_io_set_pipe_fd":
+                _fn_set_pipe_fd = func
+            elif name == "frontrun_io_set_pipe_read_fd":
+                _fn_set_pipe_read_fd = func
+            elif name == "frontrun_io_set_thread_bypass":
+                _fn_set_thread_bypass = func
+            elif name == "frontrun_io_set_socket_suppress":
+                _fn_set_socket_suppress = func
+        _symbols_resolved = True
 
 
 def _set_preload_pipe_fd(fd: int) -> bool:
     """Directly set the pipe write fd in the LD_PRELOAD library."""
-    return _call_preload_fd_setter("frontrun_io_set_pipe_fd", fd)
+    _resolve_preload_symbols()
+    if _fn_set_pipe_fd is None:
+        return False
+    _fn_set_pipe_fd(fd)
+    return True
 
 
 def _set_preload_pipe_read_fd(fd: int) -> bool:
     """Tell the LD_PRELOAD library which fd is the pipe read end."""
-    return _call_preload_fd_setter("frontrun_io_set_pipe_read_fd", fd)
+    _resolve_preload_symbols()
+    if _fn_set_pipe_read_fd is None:
+        return False
+    _fn_set_pipe_read_fd(fd)
+    return True
+
+
+def _set_preload_thread_bypass(enabled: bool) -> bool:
+    """Toggle per-thread interception bypass in the LD_PRELOAD library."""
+    _resolve_preload_symbols()
+    if _fn_set_thread_bypass is None:
+        return False
+    _fn_set_thread_bypass(1 if enabled else 0)
+    return True
+
+
+def set_preload_socket_suppress(delta: int) -> bool:
+    """Adjust the current thread's synchronous socket suppression depth."""
+    _resolve_preload_symbols()
+    if _fn_set_socket_suppress is None:
+        return False
+    _fn_set_socket_suppress(delta)
+    return True
+
+
+def is_preload_socket_suppress_active() -> bool:
+    """Return True when ``frontrun_io_set_socket_suppress`` is loaded and available."""
+    _resolve_preload_symbols()
+    return _fn_set_socket_suppress is not None
 
 
 # ---------------------------------------------------------------------------
@@ -339,17 +405,19 @@ class IOEventDispatcher:
 
     def _reader_loop(self) -> None:
         """Background thread: wait for pipe data via selectors, then read and dispatch."""
-        read_fd = self._read_fd
-        if read_fd is None:
-            return
+        _set_preload_thread_bypass(True)
+        selector: selectors.BaseSelector | None = None
         try:
-            selector = selectors.DefaultSelector()
-            selector.register(read_fd, selectors.EVENT_READ)
-        except (OSError, ValueError) as exc:
-            if not self._stopped:
-                self._record_error(f"selector init error: {type(exc).__name__}: {exc}")
-            return
-        try:
+            read_fd = self._read_fd
+            if read_fd is None:
+                return
+            try:
+                selector = selectors.DefaultSelector()
+                selector.register(read_fd, selectors.EVENT_READ)
+            except (OSError, ValueError) as exc:
+                if not self._stopped:
+                    self._record_error(f"selector init error: {type(exc).__name__}: {exc}")
+                return
             while True:
                 try:
                     ready = selector.select(timeout=0.05)
@@ -366,11 +434,16 @@ class IOEventDispatcher:
                 _events, _got_data, eof = self._read_parse_dispatch()
                 if eof:
                     break
+        except Exception as exc:
+            if not self._stopped:
+                self._record_error(f"reader loop error: {type(exc).__name__}: {exc}")
         finally:
-            try:
-                selector.close()
-            except Exception:
-                pass
+            if selector is not None:
+                try:
+                    selector.close()
+                except Exception:
+                    pass
+            _set_preload_thread_bypass(False)
 
     def poll(self) -> None:
         """Synchronously flush pipe data and dispatch events."""

@@ -334,7 +334,8 @@ _NO_KEY_CMDS: frozenset[str] = frozenset(
 #   effect is handled by live db-candidate tracking in ``_redis_client``
 #   (mirroring SELECT), not by an access record.
 # * Pure introspection/diagnostics (read-only, not data-plane): COMMAND,
-#   INFO, LATENCY, LOLWUT, MONITOR, ROLE, SLOWLOG, TIME, PFSELFTEST.
+#   LATENCY, LOLWUT, MONITOR, ROLE, SLOWLOG, TIME, PFSELFTEST.  (INFO is
+#   section-modeled instead because bare INFO includes KEYSPACE/STATS/MEMORY.)
 # * Persistence-plane only — serializes state to disk; no command can
 #   observe a resulting data difference: BGREWRITEAOF, BGSAVE, LASTSAVE,
 #   SAVE.
@@ -361,7 +362,6 @@ _STATELESS_NO_ACCESS_CMDS: frozenset[str] = frozenset(
         "COMMAND",
         "ECHO",
         "HELLO",
-        "INFO",
         "LASTSAVE",
         "LATENCY",
         "LOLWUT",

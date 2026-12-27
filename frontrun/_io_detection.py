@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from frontrun import _real_threading as _rt
+from frontrun._preload_io import set_preload_socket_suppress
 
 # ---------------------------------------------------------------------------
 # Per-thread IO reporter callback (set by scheduler)
@@ -86,6 +87,7 @@ class EndpointIOSuppression:
         depth = state[2] if state is not None and state[0] == thread_ident and state[1] == task_id else 0
         token = _endpoint_io_suppression_state.set((thread_ident, task_id, depth + 1))
         tid_added = False
+        preload_suppressed = False
         tid = 0
         try:
             if suppress_native_tid:
@@ -94,8 +96,12 @@ class EndpointIOSuppression:
                     self._tid_depths[tid] = self._tid_depths.get(tid, 0) + 1
                     self.tids.add(tid)
                     tid_added = True
+                set_preload_socket_suppress(1)
+                preload_suppressed = True
             yield
         finally:
+            if preload_suppressed:
+                set_preload_socket_suppress(-1)
             if tid_added:
                 with self.lock:
                     cur = self._tid_depths.get(tid, 0)

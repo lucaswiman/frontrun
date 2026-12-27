@@ -144,7 +144,7 @@ impl ObjectState {
     /// Record the **latest** access per thread (single-entry semantics):
     /// each new access replaces the previous one, unless an out-of-order pinned
     /// report arrives with an older `path_id`.
-    pub fn record_access(&mut self, access: Access, kind: AccessKind) {
+    pub fn record_access(&mut self, mut access: Access, kind: AccessKind) {
         let thread_id = access.thread_id;
         let slots = self.slots_for_mut(kind);
         if thread_id >= slots.len() {
@@ -153,6 +153,9 @@ impl ObjectState {
         if let Some(existing) = &slots[thread_id] {
             if access.path_id < existing.first.path_id {
                 return;
+            }
+            if existing.first.path_id == access.path_id {
+                access.is_attribute |= existing.first.is_attribute;
             }
         }
         slots[thread_id] = Some(AccessSpan::new(access));
@@ -164,7 +167,7 @@ impl ObjectState {
     /// that writes a row and later reads it back (UPDATE ... ; SELECT ...)
     /// would drop the later read, and for Python memory a second
     /// `LOAD_GLOBAL` of the same name would drop the re-read.
-    pub fn record_access_span(&mut self, access: Access, kind: AccessKind) {
+    pub fn record_access_span(&mut self, mut access: Access, kind: AccessKind) {
         let thread_id = access.thread_id;
         let slots = self.slots_for_mut(kind);
         if thread_id >= slots.len() {
@@ -178,8 +181,14 @@ impl ObjectState {
                         span.last = Some(prev_first);
                     }
                 } else if span.first.path_id == access.path_id {
+                    access.is_attribute |= span.first.is_attribute;
                     span.first = access;
                 } else if span.last.as_ref().is_none_or(|last| access.path_id >= last.path_id) {
+                    if let Some(last) = &span.last {
+                        if last.path_id == access.path_id {
+                            access.is_attribute |= last.is_attribute;
+                        }
+                    }
                     span.last = Some(access);
                 }
             }

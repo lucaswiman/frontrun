@@ -330,11 +330,12 @@ def parse_redis_access(cmd_name: str, cmd_args: tuple[object, ...]) -> RedisAcce
     else:
         upper = cmd_name.upper()
     result = _parse_redis_access_keys(upper, cmd_args)
-    if result.keyspace is None and cmd_args:
-        first_arg_upper = _arg_str(cmd_args[0]).upper()
-        if (upper == "INFO" and first_arg_upper in _DATA_DEPENDENT_INFO_SECTIONS) or (
-            upper == "CLUSTER" and first_arg_upper in _DATA_DEPENDENT_CLUSTER_SUBS
+    if result.keyspace is None:
+        if upper == "INFO" and (
+            not cmd_args or any(_arg_str(a).upper() in _DATA_DEPENDENT_INFO_SECTIONS for a in cmd_args)
         ):
+            return result._replace(keyspace="write")
+        if upper == "CLUSTER" and cmd_args and _arg_str(cmd_args[0]).upper() in _DATA_DEPENDENT_CLUSTER_SUBS:
             return result._replace(keyspace="write")
     # Use the *normalized* command for keyspace classification (compound names
     # like "XGROUP CREATE" are split above, and our keyspace sets only contain

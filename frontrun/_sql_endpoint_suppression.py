@@ -17,10 +17,12 @@ import struct
 import sys
 import threading
 import weakref
+from collections import deque
 from collections.abc import Generator, Iterator
 from typing import Any
 
 from frontrun._io_detection import EndpointIOSuppression, format_socket_peer_resource_id
+from frontrun._preload_io import set_preload_socket_suppress
 from frontrun._sql_params import resolve_parameters
 from frontrun._trace_format import build_call_chain
 from frontrun._tracing import should_trace_file as _should_trace_file
@@ -33,6 +35,8 @@ __all__ = [
     "_suppress_lock",
     "_suppress_tids",
     "clear_permanent_suppressions",
+    "clear_suppressed_sql_writes_for_tid",
+    "consume_suppressed_sql_write",
     "get_active_sql_io_context",
     "is_sql_endpoint_suppressed",
     "is_sql_write_suppressed",
@@ -54,7 +58,7 @@ _suppress_lock = _endpoint_io_suppression.lock
 _ACTIVE_SQL_IO_CONTEXTS: dict[int, tuple[str | None, list[str] | None]] = {}
 
 _suppressed_sql_endpoints: set[str] = set()
-_suppressed_sql_writes: dict[int, set[str]] = {}
+_suppressed_sql_writes: dict[int, deque[frozenset[str]]] = {}
 
 # Reference-counted connect-time native-TID suppression (nesting-safe).
 _permanently_suppressed_tid_depths: dict[int, int] = {}
@@ -145,15 +149,17 @@ _libc_getpeername_resolved = False
 def _get_libc_getpeername() -> Any:
     global _libc_getpeername, _libc_getpeername_resolved
     if not _libc_getpeername_resolved:
-        try:
-            libc = ctypes.CDLL(None)
-            fn = libc.getpeername
-            fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
-            fn.restype = ctypes.c_int
-            _libc_getpeername = fn
-        except (OSError, AttributeError):
-            _libc_getpeername = None
-        _libc_getpeername_resolved = True
+        with _suppress_lock:
+            if not _libc_getpeername_resolved:
+                try:
+                    libc = ctypes.CDLL(None)
+                    fn = libc.getpeername
+                    fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+                    fn.restype = ctypes.c_int
+                    _libc_getpeername = fn
+                except (OSError, AttributeError):
+                    _libc_getpeername = None
+                _libc_getpeername_resolved = True
     return _libc_getpeername
 
 
@@ -306,31 +312,42 @@ def suppress_sql_write(
             candidates.add(resolve_parameters(operation, parameters, paramstyle))
         except Exception:
             pass
+    candidate_set = frozenset(candidates)
     with _suppress_lock:
-        bucket = _suppressed_sql_writes.setdefault(tid, set())
-        if len(bucket) >= _MAX_SUPPRESSED_SQL_WRITES:
-            bucket.clear()
-        bucket.update(candidates)
+        bucket = _suppressed_sql_writes.get(tid)
+        if bucket is None:
+            bucket = deque(maxlen=_MAX_SUPPRESSED_SQL_WRITES)
+            _suppressed_sql_writes[tid] = bucket
+        bucket.append(candidate_set)
 
 
 def suppress_tid_permanently(tid: int | None = None) -> None:
     """Increment connect-time native-thread suppression depth (nesting-safe)."""
+    current_tid = threading.get_native_id()
     if tid is None:
-        tid = threading.get_native_id()
+        tid = current_tid
     with _suppress_lock:
         _permanently_suppressed_tid_depths[tid] = _permanently_suppressed_tid_depths.get(tid, 0) + 1
+    if tid == current_tid:
+        set_preload_socket_suppress(1)
 
 
 def unsuppress_tid_permanently(tid: int | None = None) -> None:
     """Decrement connect-time native-thread suppression depth."""
+    current_tid = threading.get_native_id()
     if tid is None:
-        tid = threading.get_native_id()
+        tid = current_tid
+    decremented = False
     with _suppress_lock:
         depth = _permanently_suppressed_tid_depths.get(tid, 0)
-        if depth <= 1:
-            _permanently_suppressed_tid_depths.pop(tid, None)
-        else:
-            _permanently_suppressed_tid_depths[tid] = depth - 1
+        if depth > 0:
+            decremented = True
+            if depth == 1:
+                _permanently_suppressed_tid_depths.pop(tid, None)
+            else:
+                _permanently_suppressed_tid_depths[tid] = depth - 1
+    if decremented and tid == current_tid:
+        set_preload_socket_suppress(-1)
 
 
 def is_sql_endpoint_suppressed(resource_id: str) -> bool:
@@ -340,22 +357,49 @@ def is_sql_endpoint_suppressed(resource_id: str) -> bool:
 
 
 def is_sql_write_suppressed(resource_id: str, tid: int | None = None) -> bool:
-    """Check if a raw ``sql_write`` resource has a SQL-level model for *tid*."""
+    """Check if a raw ``sql_write`` resource has a SQL-level model for *tid* (non-mutating)."""
     if tid is None:
         tid = threading.get_native_id()
     with _suppress_lock:
         bucket = _suppressed_sql_writes.get(tid)
-        return bucket is not None and resource_id in bucket
+        return bucket is not None and any(resource_id in candidates for candidates in bucket)
+
+
+def consume_suppressed_sql_write(resource_id: str, tid: int | None = None) -> bool:
+    """Consume and return True if *resource_id* matches a pending suppressed ``sql_write`` for *tid*."""
+    if tid is None:
+        tid = threading.get_native_id()
+    with _suppress_lock:
+        bucket = _suppressed_sql_writes.get(tid)
+        if not bucket:
+            return False
+        for idx, candidates in enumerate(bucket):
+            if resource_id in candidates:
+                del bucket[idx]
+                if not bucket:
+                    _suppressed_sql_writes.pop(tid, None)
+                return True
+        return False
+
+
+def clear_suppressed_sql_writes_for_tid(tid: int) -> None:
+    """Clear any unconsumed suppressed ``sql_write`` entries for *tid*."""
+    with _suppress_lock:
+        _suppressed_sql_writes.pop(tid, None)
 
 
 def clear_permanent_suppressions() -> None:
     """Clear all permanent SQL and Redis suppressions (between DPOR executions)."""
+    current_tid = threading.get_native_id()
     with _suppress_lock:
+        perm_depth = _permanently_suppressed_tid_depths.pop(current_tid, 0)
         _permanently_suppressed_tid_depths.clear()
         _suppressed_sql_endpoints.clear()
         _suppressed_sql_writes.clear()
         _ACTIVE_SQL_IO_CONTEXTS.clear()
         _conn_endpoint_cache.clear()
+    if perm_depth > 0:
+        set_preload_socket_suppress(-perm_depth)
     from frontrun._redis_client import clear_permanent_redis_suppressions
 
     clear_permanent_redis_suppressions()

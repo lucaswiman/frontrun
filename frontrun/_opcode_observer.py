@@ -88,11 +88,12 @@ class ShadowStack:
     to identify which object is being accessed.
     """
 
-    __slots__ = ("last_opcode", "stack")
+    __slots__ = ("last_opcode", "pending_fallthrough_pop_offset", "stack")
 
     def __init__(self) -> None:
         self.stack: list[Any] = []
         self.last_opcode: str | None = None
+        self.pending_fallthrough_pop_offset: int | None = None
 
     def push(self, val: Any) -> None:
         self.stack.append(val)
@@ -107,6 +108,7 @@ class ShadowStack:
     def clear(self) -> None:
         self.stack.clear()
         self.last_opcode = None
+        self.pending_fallthrough_pop_offset = None
 
 
 # ---------------------------------------------------------------------------
@@ -240,6 +242,7 @@ def unwind_shadow_stack_for_exception(code: Any, offset: int, frame: Any, schedu
         return
     depth, push_lasti = entry
     shadow = scheduler.get_shadow_stack(id(frame))
+    shadow.pending_fallthrough_pop_offset = None
     if len(shadow.stack) > depth:
         del shadow.stack[depth:]
     else:
@@ -1209,6 +1212,15 @@ def _is_shared_opcode(code: Any, instruction_offset: int) -> bool:
     return fast[3]
 
 
+def _next_instruction_offset(code: Any, offset: int) -> int | None:
+    """Return the smallest instruction offset strictly greater than *offset*."""
+    next_offset: int | None = None
+    for candidate in _get_fast_instructions(code):
+        if candidate > offset and (next_offset is None or candidate < next_offset):
+            next_offset = candidate
+    return next_offset
+
+
 def _process_opcode(
     frame: Any,
     scheduler: Any,
@@ -1222,6 +1234,11 @@ def _process_opcode(
     op, instr_arg, instr_argval, _, precomputed_effect, is_subscr_binop, is_inplace_binop = fast
 
     shadow = scheduler.get_shadow_stack(id(frame))
+    pending_pop_offset = shadow.pending_fallthrough_pop_offset
+    if pending_pop_offset is not None:
+        shadow.pending_fallthrough_pop_offset = None
+        if frame.f_lasti == pending_pop_offset:
+            shadow.pop()
     previous_opcode = shadow.last_opcode
     shadow.last_opcode = op
     engine = scheduler.engine
@@ -1572,13 +1589,7 @@ def _process_opcode(
             _report_access(engine, execution, thread_id, val, "__cmethods__", elock, sids, "read")
             if recorder is not None:
                 recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name="__bool__", obj=val)
-        if precomputed_effect is not None:
-            for _ in range(max(0, -precomputed_effect)):
-                shadow.pop()
-            for _ in range(max(0, precomputed_effect)):
-                shadow.push(None)
-        else:
-            shadow.clear()
+        shadow.pending_fallthrough_pop_offset = _next_instruction_offset(code, frame.f_lasti)
 
     elif op == "UNPACK_SEQUENCE":
         iterable = shadow.pop()

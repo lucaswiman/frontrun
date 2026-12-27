@@ -76,7 +76,7 @@ Always use `make test-<version>` to run tests. This builds the DPOR extension an
 
 Integration tests require additional packages and services:
 
-- `make build-integration-3.14` / `make build-integration-3.11` — install redis, sqlalchemy, django, psycopg2-binary, asyncpg, greenlet
+- `make build-integration-3.14` / `make build-integration-3.11` — install redis, sqlalchemy, django, psycopg2-binary, psycopg[binary], asyncpg, greenlet, flask, flask-caching
 - `make test-integration-3.14` — run integration tests only
 - Redis and Postgres are available but not running by default. Start them with:
   - `redis-server --daemonize yes`

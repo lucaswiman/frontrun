@@ -89,16 +89,16 @@ class AsyncRowLockProtocol:
             if self._host._error is None:
                 self._host.report_task_sync(task_id, "lock_release", lock_id)
             for waiter, future in self.waiters.get(res_id, []):
-                # Mirror _unblock_primitive_waiter: make the woken waiter
-                # immediately runnable in both the engine and replay view so
-                # the next scheduling step can pick it before its coroutine
-                # resumes.
-                self._host._event_blocked.discard(waiter)
-                self._host._lock_blocked.pop(waiter, None)
-                self._host.execution.unblock_thread(waiter)
                 if not future.done():
+                    # Mirror _unblock_primitive_waiter: make the woken waiter
+                    # immediately runnable in both the engine and replay view so
+                    # the next scheduling step can pick it before its coroutine
+                    # resumes.
+                    self._host._event_blocked.discard(waiter)
+                    self._host._lock_blocked.pop(waiter, None)
+                    self._host.execution.unblock_thread(waiter)
                     future.set_result(None)
-                woke_any = True
+                    woke_any = True
         if woke_any:
             notify = getattr(self._host, "_notify_waiters_soon", None)
             if notify is not None:

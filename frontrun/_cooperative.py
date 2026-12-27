@@ -422,6 +422,18 @@ def _note_spin_release(resource_id: int) -> None:
             note(resource_id)
 
 
+def _notify_sync_waiters() -> None:
+    """Wake scheduler waiters outside primitive internal locks to avoid AB-BA deadlocks."""
+    if _in_dpor_machinery():
+        return
+    ctx = get_context()
+    if ctx is None:
+        return
+    notify = getattr(ctx[0], "notify_sync_waiters", None)
+    if notify is not None:
+        notify()
+
+
 def _record_holding(thread_id: int, object_id: int) -> None:
     """Add a holding edge for a just-acquired lock.
 
@@ -707,6 +719,7 @@ class CooperativeLock:
                         graph.remove_holding(owner, self._object_id)
                 self._lock.release()
                 self._report("lock_release")
+            _notify_sync_waiters()
             _note_spin_release(self._object_id)
         finally:
             if reserved_turn:
@@ -1021,6 +1034,7 @@ class CooperativeRLock:
                     if not acquired_during_dpor_machinery:
                         self._report("lock_release")
                 if not acquired_during_dpor_machinery:
+                    _notify_sync_waiters()
                     _note_spin_release(self._object_id)
             finally:
                 if reserved_turn:
@@ -1097,9 +1111,8 @@ class CooperativeSemaphore:
         self._lock = real_lock()
         self._object_id = id(self)
 
-    def _report(self, event: str) -> None:
-        if not _in_dpor_machinery():
-            _report_sync_event(self, event)
+    def _report(self, event: str) -> bool:
+        return not _in_dpor_machinery() and _report_sync_event(self, event)
 
     def _pop_last_acquire_permit(self, thread_id: int) -> int | None:
         return self._last_acquire_permit_seq.pop(thread_id, None)
@@ -1235,6 +1248,9 @@ class CooperativeSemaphore:
                             pass
                         else:
                             self._report("lock_wait")
+                        release_nested = getattr(scheduler, "release_nested_turn", None)
+                        if release_nested is not None:
+                            release_nested(thread_id)
                     finally:
                         after_sync_retry(thread_id)
                     if clock is None and deadline is not None:
@@ -1277,7 +1293,7 @@ class CooperativeSemaphore:
             if note_spin is not None:
                 note_spin(thread_id, self._object_id, False)
 
-    def _release_permits_locked(self, n: int) -> None:
+    def _release_permits_locked(self, n: int) -> bool:
         """Increment counter and record per-permit release tokens (caller holds ``self._lock``)."""
         self._value += n
         ctx = get_context()
@@ -1288,10 +1304,10 @@ class CooperativeSemaphore:
                 self._released_permits.append(self._next_permit_seq)
                 seqs.append(self._next_permit_seq)
             self._last_release_permit_seqs[ctx[1]] = seqs
-            self._report("sem_release")
-        else:
-            # Release outside DPOR (e.g. setup) creates initial-style permits with no HB edge.
-            self._initial_permits += n
+            return self._report("sem_release")
+        # Release outside DPOR (e.g. setup) creates initial-style permits with no HB edge.
+        self._initial_permits += n
+        return False
 
     def release(self, n: int = 1) -> None:
         if n < 1:
@@ -1302,7 +1318,9 @@ class CooperativeSemaphore:
                 self._initial_permits += n
             return
         with self._lock:
-            self._release_permits_locked(n)
+            reported = self._release_permits_locked(n)
+        if reported:
+            _notify_sync_waiters()
         _note_spin_release(self._object_id)
 
     def __enter__(self) -> "CooperativeSemaphore":
@@ -1352,7 +1370,9 @@ class CooperativeBoundedSemaphore(CooperativeSemaphore):
         with self._lock:
             if self._value + n > self._initial_value:
                 raise ValueError("Semaphore released too many times")
-            self._release_permits_locked(n)
+            reported = self._release_permits_locked(n)
+        if reported:
+            _notify_sync_waiters()
         _note_spin_release(self._object_id)
 
     def __repr__(self) -> str:
@@ -1456,6 +1476,9 @@ class CooperativeEvent:
                             self._report("event_wake")
                             return True
                         self._report("event_wait")
+                        release_nested = getattr(scheduler, "release_nested_turn", None)
+                        if release_nested is not None:
+                            release_nested(thread_id)
                     finally:
                         after_sync_retry(thread_id)
             finally:
@@ -1700,6 +1723,9 @@ class CooperativeCondition:
                     if self._ticket_served(my_ticket):
                         return True
                     self._report("cond_wait")
+                    release_nested = getattr(scheduler, "release_nested_turn", None)
+                    if release_nested is not None:
+                        release_nested(thread_id)
                 finally:
                     after_sync_retry(thread_id)
         finally:
@@ -2020,6 +2046,9 @@ class CooperativeQueue:
     def _is_full_for_wait(self) -> bool:
         return self._queue.full()
 
+    def _pop_item_seq(self, seqs: deque[int | None]) -> int | None:
+        return seqs.popleft()
+
     def _try_get_nowait(self, *, report_empty_probe: bool = False) -> Any:
         with self._hb_lock:
             try:
@@ -2029,17 +2058,20 @@ class CooperativeQueue:
                     self._report_join("queue_state_read")
                 raise
             seqs = self._item_seqs_by_id.get(id(item))
-            item_seq = seqs.popleft() if seqs else None
+            item_seq = self._pop_item_seq(seqs) if seqs else None
             if seqs is not None and not seqs:
                 self._item_seqs_by_id.pop(id(item), None)
             ctx = get_context()
             if ctx is not None:
                 self._last_get_seq[ctx[1]] = item_seq
-            if not self._report_join("queue_get"):
+            reported = self._report_join("queue_get")
+            if not reported:
                 for tid, sched in list(self._engine_blocked_putters.items()):
                     clear = getattr(sched, "clear_engine_block", None)
                     if clear is not None:
                         clear(tid)
+        if reported:
+            _notify_sync_waiters()
         _note_spin_release(self._object_id)
         return item
 
@@ -2059,11 +2091,14 @@ class CooperativeQueue:
             else:
                 item_seq = None
             self._item_seqs_by_id.setdefault(id(item), deque()).append(item_seq)
-            if not self._report_join("queue_put"):
+            reported = self._report_join("queue_put")
+            if not reported:
                 for tid, sched in list(self._engine_blocked_getters.items()):
                     clear = getattr(sched, "clear_engine_block", None)
                     if clear is not None:
                         clear(tid)
+        if reported:
+            _notify_sync_waiters()
         _note_spin_release(self._object_id)
 
     def is_set(self) -> bool:
@@ -2122,6 +2157,9 @@ class CooperativeQueue:
                             return self._try_get_nowait()
                         except queue.Empty:
                             self._report_join("queue_get_wait")
+                            release_nested = getattr(scheduler, "release_nested_turn", None)
+                            if release_nested is not None:
+                                release_nested(thread_id)
                     finally:
                         after_sync_retry(thread_id)
             finally:
@@ -2203,6 +2241,9 @@ class CooperativeQueue:
                             return
                         except queue.Full:
                             self._report_join("queue_put_wait")
+                            release_nested = getattr(scheduler, "release_nested_turn", None)
+                            if release_nested is not None:
+                                release_nested(thread_id)
                     finally:
                         after_sync_retry(thread_id)
             finally:
@@ -2302,6 +2343,9 @@ class CooperativeQueue:
                             self._report_join("event_wake")
                             return
                         self._report_join("event_wait")
+                        release_nested = getattr(scheduler, "release_nested_turn", None)
+                        if release_nested is not None:
+                            release_nested(thread_id)
                     finally:
                         after_sync_retry(thread_id)
             finally:
@@ -2337,6 +2381,9 @@ class CooperativeLifoQueue(CooperativeQueue):
     """LifoQueue variant of the cooperative queue."""
 
     _queue_factory = staticmethod(make_real_lifo_queue)
+
+    def _pop_item_seq(self, seqs: deque[int | None]) -> int | None:
+        return seqs.pop()
 
 
 class CooperativePriorityQueue(CooperativeQueue):

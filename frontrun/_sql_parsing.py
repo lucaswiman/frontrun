@@ -30,6 +30,7 @@ class LockIntent(enum.Enum):
     UPDATE = "UPDATE"
     SHARE = "SHARE"
     UPDATE_SKIP_LOCKED = "UPDATE_SKIP_LOCKED"
+    SHARE_SKIP_LOCKED = "SHARE_SKIP_LOCKED"
 
 
 class TxOp(enum.Enum):
@@ -134,14 +135,25 @@ def _strip_quotes(name: str) -> str:
 
 
 def _merge_lock_intent(a: LockIntent | None, b: LockIntent | None) -> LockIntent | None:
-    """Merge two lock intents, preferring UPDATE > UPDATE_SKIP_LOCKED > SHARE."""
+    """Merge two lock intents, preferring UPDATE > UPDATE_SKIP_LOCKED > SHARE > SHARE_SKIP_LOCKED."""
     if a is LockIntent.UPDATE or b is LockIntent.UPDATE:
         return LockIntent.UPDATE
     if a is LockIntent.UPDATE_SKIP_LOCKED or b is LockIntent.UPDATE_SKIP_LOCKED:
         return LockIntent.UPDATE_SKIP_LOCKED
     if a is LockIntent.SHARE or b is LockIntent.SHARE:
         return LockIntent.SHARE
+    if a is LockIntent.SHARE_SKIP_LOCKED or b is LockIntent.SHARE_SKIP_LOCKED:
+        return LockIntent.SHARE_SKIP_LOCKED
     return None
+
+
+def _has_unquoted_backtick(sql: str) -> bool:
+    """Return True if *sql* contains a backtick outside string literals/comments."""
+    if "`" not in sql:
+        return False
+    from frontrun._sql_params import _split_literal_segments
+
+    return any("`" in text for text, is_lit in _split_literal_segments(sql) if not is_lit)
 
 
 def _strip_sql_comments(sql: str) -> str:
@@ -586,7 +598,7 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
     expressions: list[Any] | None = None
     # Skip the default dialect parse when backticks are present (mysql handles
     # backtick identifiers directly, avoiding a wasted parse pass).
-    if "`" in sql:
+    if _has_unquoted_backtick(sql):
         try:
             expressions = sqlglot.parse(sql, read="mysql")
         except (sqlglot_errors.ParseError, sqlglot_errors.TokenError):
@@ -630,17 +642,18 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
         """Extract merged lock intent across all ``exp.Lock`` clauses in *root*."""
         merged: LockIntent | None = None
         for lock_node in root.find_all(exp.Lock):
+            skip_locked = lock_node.args.get("wait") is False
             if lock_node.args.get("update"):
-                intent = LockIntent.UPDATE_SKIP_LOCKED if lock_node.args.get("wait") is False else LockIntent.UPDATE
+                intent = LockIntent.UPDATE_SKIP_LOCKED if skip_locked else LockIntent.UPDATE
             else:
-                intent = LockIntent.SHARE
+                intent = LockIntent.SHARE_SKIP_LOCKED if skip_locked else LockIntent.SHARE
                 kind_val = lock_node.args.get("kind")
                 if kind_val:
                     kind_upper = str(kind_val).upper()
                     if "UPDATE" in kind_upper:
-                        intent = LockIntent.UPDATE
+                        intent = LockIntent.UPDATE_SKIP_LOCKED if skip_locked else LockIntent.UPDATE
                     elif "SHARE" in kind_upper:
-                        intent = LockIntent.SHARE
+                        intent = LockIntent.SHARE_SKIP_LOCKED if skip_locked else LockIntent.SHARE
             merged = _merge_lock_intent(merged, intent)
         return merged
 

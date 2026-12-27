@@ -159,6 +159,11 @@ def test_async_redis_dispatch_does_not_mask_error_with_cancelled_error() -> None
 
         with pytest.raises(RuntimeError, match="boom"):
             await _dispatch_async(failing_original, None, True)
+        # Clear the self-cancel we queued inside failing_original so asyncio.run()
+        # exits cleanly after verifying RuntimeError propagated unmasked.
+        task = asyncio.current_task()
+        assert task is not None
+        task.uncancel()
 
     asyncio.run(scenario())
 

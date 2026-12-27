@@ -401,6 +401,13 @@ def _report_single_sql_access(
             "write" if is_opaque else "read",
             track_row_lock=False,
         )
+        if dpor_ctx is not None and db_scope is not None:
+            _report_or_buffer(
+                reporter,
+                _sql_database_resource_id(db_scope=None),
+                "weak_write" if is_opaque else "weak_read",
+                track_row_lock=False,
+            )
         reported = True
         if not has_parsed_access:
             return True
@@ -446,10 +453,10 @@ def _report_single_sql_access(
         # SELECT ... FOR UPDATE / FOR SHARE acquires blocking row locks;
         # SKIP LOCKED and NOWAIT do not block in PostgreSQL, so they still
         # report conflict accesses without queuing a blocking DPOR row lock.
-        is_skip_locked = access.lock_intent is LockIntent.UPDATE_SKIP_LOCKED
+        is_skip_locked = access.lock_intent in (LockIntent.UPDATE_SKIP_LOCKED, LockIntent.SHARE_SKIP_LOCKED)
         is_nowait = _has_nowait_lock(access.ast)
         lock_update = access.lock_intent in (LockIntent.UPDATE, LockIntent.UPDATE_SKIP_LOCKED)
-        lock_share = access.lock_intent is LockIntent.SHARE
+        lock_share = access.lock_intent in (LockIntent.SHARE, LockIntent.SHARE_SKIP_LOCKED)
         force_immediate_lock = lock_update or lock_share
         track_locks = not (is_skip_locked or is_nowait)
 
@@ -458,6 +465,7 @@ def _report_single_sql_access(
         # aggregate reads and table-level writes, independent of other weak_read
         # / weak_write on disjoint rows).  Row-level reads emit weak_read.
         reported_bridges: dict[str, str] = {}
+        reported_unscoped_mirrors: dict[str, str] = {}
 
         def report_or_buffer(
             table: str,
@@ -504,6 +512,20 @@ def _report_single_sql_access(
                     )
                     reported_bridges[table] = bridge_kind
 
+            if dpor_ctx is not None and db_scope is not None:
+                unscoped_kind = "weak_write" if (kind == "write" or not bridge_as_read) else "weak_read"
+                prev_unscoped = reported_unscoped_mirrors.get(table)
+                if prev_unscoped is None or _BRIDGE_KIND_RANK[unscoped_kind] > _BRIDGE_KIND_RANK[prev_unscoped]:
+                    _report_or_buffer(
+                        reporter,
+                        _sql_resource_id(table, [], db_scope=None),
+                        unscoped_kind,
+                        force_immediate=force_immediate_lock,
+                        report_immediately=report_immediately,
+                        track_row_lock=False,
+                    )
+                    reported_unscoped_mirrors[table] = unscoped_kind
+
             for row_preds in rows:
                 # Only translate a single-column predicate to a captured INSERT
                 # alias; collapsing composite predicates (e.g. id=1 AND tenant_id=10
@@ -529,7 +551,7 @@ def _report_single_sql_access(
         # held SQLite shared-cache read lock at ROLLBACK time.
         for table in access.read_tables:
             is_pure_read = table not in access.write_tables
-            if is_skip_locked:
+            if is_skip_locked or is_nowait:
                 kind = "write"
             elif (lock_update or lock_share) and dpor_ctx is not None:
                 kind = "weak_read"
@@ -710,7 +732,9 @@ def _report_sql_access(
         last_idx = len(access.statements) - 1
         for idx, stmt in enumerate(access.statements):
             is_tx_end = stmt.tx_op in (TxOp.COMMIT, TxOp.ROLLBACK)
-            if is_tx_end:
+            if stmt.tx_op is TxOp.BEGIN:
+                seen_tx_end = False
+            elif is_tx_end:
                 seen_tx_end = True
             stmt_defer = defer_tx_lock_release and (is_tx_end or (seen_tx_end and stmt.tx_op is not None))
             if _report_single_sql_access(
@@ -1571,6 +1595,12 @@ def patch_sql() -> None:
                                     _lt_cur.close()
                             finally:
                                 conn.autocommit = _was_autocommit
+                        except BaseException:
+                            try:
+                                conn.close()
+                            except BaseException:
+                                pass
+                            raise
                         finally:
                             _usr()
                     return conn

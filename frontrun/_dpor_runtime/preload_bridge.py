@@ -12,10 +12,25 @@ from frontrun._sql_db_scope import _normalize_table_identity
 from frontrun._sql_endpoint_suppression import (
     _clear_active_sql_io_context,
     _clear_all_active_sql_io_contexts,
+    clear_suppressed_sql_writes_for_tid,
+    consume_suppressed_sql_write,
     get_active_sql_io_context,
     is_sql_endpoint_suppressed,
-    is_sql_write_suppressed,
     is_tid_suppressed,
+)
+
+_share_skip_locked = getattr(_sql_parsing.LockIntent, "SHARE_SKIP_LOCKED", None)
+_ROW_LOCK_INTENTS: tuple[_sql_parsing.LockIntent, ...] = (
+    (
+        _sql_parsing.LockIntent.UPDATE,
+        _sql_parsing.LockIntent.UPDATE_SKIP_LOCKED,
+        _share_skip_locked,
+    )
+    if isinstance(_share_skip_locked, _sql_parsing.LockIntent)
+    else (
+        _sql_parsing.LockIntent.UPDATE,
+        _sql_parsing.LockIntent.UPDATE_SKIP_LOCKED,
+    )
 )
 
 
@@ -37,9 +52,9 @@ def _sql_write_to_dpor_accesses(raw_sql: str, *, db_scope: str | None = None) ->
     db_resource = f"sql:__database__{scope_suffix}"
 
     write_sources = set(access.write_tables)
-    # Row-locking SELECTs (FOR UPDATE / FOR NO KEY UPDATE, including SKIP LOCKED
-    # and NOWAIT) contend on lock ownership like writes.
-    if access.lock_intent in (_sql_parsing.LockIntent.UPDATE, _sql_parsing.LockIntent.UPDATE_SKIP_LOCKED):
+    # Row-locking SELECTs (FOR UPDATE / FOR NO KEY UPDATE / SHARE SKIP LOCKED,
+    # including NOWAIT) contend on lock ownership like writes.
+    if access.lock_intent in _ROW_LOCK_INTENTS:
         write_sources.update(access.read_tables)
     write_tables = sorted({_normalize_table_identity(t) for t in write_sources})
     write_set = set(write_tables)
@@ -111,6 +126,7 @@ class _PreloadBridge:
             if not self._tid_to_dpor:
                 self._active = False
         _clear_active_sql_io_context(os_tid)
+        clear_suppressed_sql_writes_for_tid(os_tid)
 
     def clear(self) -> None:
         """Clear all mappings and pending events (between executions)."""
@@ -131,12 +147,13 @@ class _PreloadBridge:
             is_sql_endpoint_suppressed(event.resource_id) or is_redis_endpoint_suppressed(event.resource_id)
         ):
             return
-        if event.kind == "sql_write" and is_sql_write_suppressed(event.resource_id, event.tid):
+        if event.kind == "sql_write" and consume_suppressed_sql_write(event.resource_id, event.tid):
             return
-        if is_socket and is_tid_suppressed(event.tid):
-            return
-        if is_socket and is_redis_tid_suppressed(event.tid):
-            return
+        if is_socket and not getattr(event, "syscall_tid_checked", False):
+            if is_tid_suppressed(event.tid):
+                return
+            if is_redis_tid_suppressed(event.tid):
+                return
 
         if event.kind == "sql_write":
             mapped = _sql_write_to_dpor_accesses(event.resource_id)

@@ -166,6 +166,9 @@ fn interception_active() -> bool {
     if !READY.load(Ordering::Acquire) {
         return false;
     }
+    if THREAD_BYPASS.try_with(|b| b.get()).unwrap_or(false) {
+        return false;
+    }
     !FORKED_CHILD.load(Ordering::Acquire) && PIPE_FD.load(Ordering::Acquire) >= 0
 }
 
@@ -474,6 +477,37 @@ mod raw_syscall {
 
 thread_local! {
     static IN_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static THREAD_BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SOCKET_SUPPRESS_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Enable or disable interception on the current thread only.
+///
+/// Used by Python's `frontrun-io-reader` background thread so reading and
+/// dispatching pipe events never re-enters `FD_MAP` or logs self-traffic.
+#[no_mangle]
+pub extern "C" fn frontrun_io_set_thread_bypass(enabled: c_int) {
+    let _ = THREAD_BYPASS.try_with(|b| b.set(enabled != 0));
+}
+
+/// Adjust the current thread's synchronous socket-suppression depth.
+///
+/// When depth > 0, `log_event()` drops `socket:*` events atomically at syscall
+/// time while leaving `file:*` and `sql_write` events untouched.
+/// Passing `0` resets the depth to `0`.
+#[no_mangle]
+pub extern "C" fn frontrun_io_set_socket_suppress(delta: c_int) {
+    let _ = SOCKET_SUPPRESS_DEPTH.try_with(|d| {
+        let cur = d.get();
+        let next = if delta > 0 {
+            cur.saturating_add(delta as u32)
+        } else if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs())
+        } else {
+            0
+        };
+        d.set(next);
+    });
 }
 
 struct ReentrancyGuard;
@@ -750,6 +784,25 @@ unsafe fn snapshot_send_prefix(buf: *const c_void, len: size_t) -> Option<Vec<u8
     Some(out)
 }
 
+/// Snapshot a `send()` buffer prefix only when `fd` is a tracked socket and
+/// we are not already inside a hook. Saves/restores `errno` and holds
+/// `ReentrancyGuard` across the `FD_MAP` / `getpeername()` lookup.
+///
+/// # Safety
+/// `buf` must be valid for `len` bytes for the duration of the copy.
+unsafe fn snapshot_send_prefix_for_fd(fd: c_int, buf: *const c_void, len: size_t) -> Option<Vec<u8>> {
+    if fd < 0 || is_pipe_fd(fd) || buf.is_null() || len == 0 || len > MAX_PG_INSPECT_BYTES {
+        return None;
+    }
+    let _guard = ReentrancyGuard::enter()?;
+    let _errno = ErrnoGuard::save();
+    let resource = get_or_map_fd(fd)?;
+    if !resource.starts_with("socket:") {
+        return None;
+    }
+    snapshot_send_prefix(buf, len)
+}
+
 /// Try to extract SQL from a snapshotted PostgreSQL wire-protocol `send()` buffer.
 /// Reports a `sql_write` event if SQL is found, otherwise falls back
 /// to the standard `report_fd_io(fd, "write")` path.
@@ -798,6 +851,14 @@ fn escape_resource(resource: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn log_event(kind: &str, resource: &str, fd: c_int) {
+    // Drop suppressed socket events synchronously at syscall time (before
+    // writing to the pipe). `file:` and `sql_write` events are never dropped.
+    if kind != "sql_write"
+        && resource.starts_with("socket:")
+        && SOCKET_SUPPRESS_DEPTH.try_with(|d| d.get() > 0).unwrap_or(false)
+    {
+        return;
+    }
     // Snapshot generation before fd; write_pipe_record rechecks both under
     // PIPE_WRITE_LOCK so frontrun_io_set_pipe_fd(-1) is an exact barrier.
     let pipe_gen = PIPE_GEN.load(Ordering::Acquire);
@@ -1149,7 +1210,7 @@ mod linux_intercept {
         };
 
         let prefix = if interception_active() {
-            snapshot_send_prefix(buf, len)
+            snapshot_send_prefix_for_fd(fd, buf, len)
         } else {
             None
         };
@@ -1453,7 +1514,7 @@ mod macos_intercept {
         flags: c_int,
     ) -> ssize_t {
         let prefix = if interception_active() {
-            snapshot_send_prefix(buf, len)
+            snapshot_send_prefix_for_fd(fd, buf, len)
         } else {
             None
         };
@@ -1902,8 +1963,131 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
     static TEST_PIPE_GUARD: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn test_thread_bypass_disables_interception_active() {
+        let _lock = TEST_PIPE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (pipe_fds[0], pipe_fds[1]);
+        frontrun_io_set_pipe_read_fd(rfd);
+        frontrun_io_set_pipe_fd(wfd);
+
+        assert!(interception_active());
+        frontrun_io_set_thread_bypass(1);
+        assert!(!interception_active());
+        // Bypass must be per-thread only.
+        let other_active = std::thread::spawn(interception_active).join().unwrap();
+        assert!(other_active);
+        frontrun_io_set_thread_bypass(0);
+        assert!(interception_active());
+
+        frontrun_io_set_pipe_fd(-1);
+        frontrun_io_set_pipe_read_fd(-1);
+        unsafe {
+            libc::close(wfd);
+            libc::close(rfd);
+        }
+    }
+
+    #[test]
+    fn test_socket_suppress_depth_drops_socket_only() {
+        let _lock = TEST_PIPE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (pipe_fds[0], pipe_fds[1]);
+        frontrun_io_set_pipe_read_fd(rfd);
+        frontrun_io_set_pipe_fd(wfd);
+
+        // Nested increment: depth 0 -> 1 -> 2 -> 1 (still suppressed) -> 0 (unsuppressed).
+        frontrun_io_set_socket_suppress(1);
+        log_event("write", "socket:127.0.0.1:5432", 10);
+        log_event("write", "file:/tmp/kept.txt", 11);
+        log_event("sql_write", "UPDATE accounts SET balance = 1", 10);
+
+        frontrun_io_set_socket_suppress(1);
+        frontrun_io_set_socket_suppress(-1);
+        // Depth is still 1, so socket event must still be dropped.
+        log_event("read", "socket:127.0.0.1:5432", 10);
+
+        frontrun_io_set_socket_suppress(-1);
+        // Depth is now 0, so socket event must be emitted.
+        log_event("write", "socket:127.0.0.1:9999", 10);
+
+        // Extra decrement must saturate at 0 rather than wrapping.
+        frontrun_io_set_socket_suppress(-5);
+        log_event("read", "socket:127.0.0.1:8888", 10);
+
+        frontrun_io_set_pipe_fd(-1);
+        frontrun_io_set_pipe_read_fd(-1);
+        unsafe { libc::close(wfd) };
+
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let r = unsafe { libc::read(rfd, chunk.as_mut_ptr() as *mut c_void, chunk.len()) };
+            if r <= 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..r as usize]);
+        }
+        unsafe { libc::close(rfd) };
+
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("socket:127.0.0.1:5432"), "suppressed socket leaked: {text:?}");
+        assert!(text.contains("file:/tmp/kept.txt"), "file event dropped: {text:?}");
+        assert!(
+            text.contains("UPDATE accounts SET balance = 1"),
+            "sql_write event dropped: {text:?}"
+        );
+        assert!(text.contains("socket:127.0.0.1:9999"), "post-restore socket missing: {text:?}");
+        assert!(
+            text.contains("socket:127.0.0.1:8888"),
+            "saturated decrement suppressed socket: {text:?}"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_send_prefix_for_fd_skips_reentrant_and_non_socket() {
+        let _lock = TEST_PIPE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (pipe_fds[0], pipe_fds[1]);
+        let payload = b"Q\x00\x00\x00\x0eSELECT 1;\x00";
+
+        // Non-socket fd must return None without dereferencing payload.
+        assert_eq!(
+            unsafe { snapshot_send_prefix_for_fd(wfd, payload.as_ptr() as *const c_void, payload.len()) },
+            None
+        );
+
+        // Connected TCP socket should snapshot bytes normally.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let _accepted = listener.accept().unwrap();
+        use std::os::fd::AsRawFd;
+        let sock_fd = client.as_raw_fd();
+
+        assert_eq!(
+            unsafe { snapshot_send_prefix_for_fd(sock_fd, payload.as_ptr() as *const c_void, payload.len()) },
+            Some(payload.to_vec())
+        );
+
+        // While ReentrancyGuard is held on this thread, must return None.
+        let _guard = ReentrancyGuard::enter().expect("enter guard");
+        assert_eq!(
+            unsafe { snapshot_send_prefix_for_fd(sock_fd, payload.as_ptr() as *const c_void, payload.len()) },
+            None
+        );
+        drop(_guard);
+
+        unsafe {
+            libc::close(wfd);
+            libc::close(rfd);
+        }
+    }
 
     /// Third-pass regression (S2.1): `recvfrom` with a caller buffer smaller than
     /// the returned `addrlen` must clamp to the original buffer capacity instead

@@ -123,7 +123,7 @@ async def frontrun_wait_for(awaitable: Coroutine[Any, Any, _T] | Awaitable[_T], 
     external cancellation or strand the condition lock during abort cleanup).
     """
     current = asyncio.current_task()
-    if current is not None and current.cancelling() > 0:
+    if current is not None and getattr(current, "_must_cancel", current.cancelling() > 0):
         # A cancellation queued *before* entering asyncio.timeout() (e.g. a
         # virtual timeout firing inside AwaitScheduler.sleep_until and calling
         # inner.cancel() on the currently running task) is snapshotted into

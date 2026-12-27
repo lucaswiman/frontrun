@@ -82,7 +82,7 @@ class TestPre313ContainerBoolOpcodes:
             ("POP_JUMP_IF_FALSE", 0),
             ("POP_JUMP_FORWARD_IF_FALSE", 0),
             ("UNARY_NOT", 1),
-            ("JUMP_IF_FALSE_OR_POP", 0),
+            ("JUMP_IF_FALSE_OR_POP", 1),
         ],
     )
     def test_process_opcode_reports_container_read(

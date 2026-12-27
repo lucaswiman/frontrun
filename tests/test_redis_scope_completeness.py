@@ -47,7 +47,7 @@ _SERVER_KEYSPACE_WRITE = ("redis:server-keyspace:server=redis:source:6379", "wri
 
 # Commands handled by dedicated report-time logic rather than the key-spec
 # table or the classification sets imported above.
-_SPECIAL_MODELED = frozenset({"WATCH", "SELECT", "PUBSUB", "SORT", "SORT_RO"})
+_SPECIAL_MODELED = frozenset({"WATCH", "SELECT", "PUBSUB", "SORT", "SORT_RO", "INFO"})
 
 
 def _ok(*_args: Any, **_kwargs: Any) -> str:

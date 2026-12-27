@@ -41,6 +41,7 @@ from frontrun._dpor_core import (
 from frontrun._dpor_runtime._shared import _dpor_tls, _make_object_key
 from frontrun._dpor_runtime.scheduler import DporScheduler
 from frontrun._opcode_observer import StableObjectIds
+from frontrun._sql_db_scope import _normalize_table_identity
 
 from . import protocol as proto
 from .coordinator import (
@@ -88,6 +89,12 @@ class _RelayDporScheduler(DporScheduler):
         if self._initial_tree_depth > 0:
             with self._engine_lock:
                 trace = self.execution.schedule_trace
+                # DporScheduler pre-schedules step k into schedule_trace BEFORE
+                # thread_id executes its operation at step k (which then
+                # pre-schedules step k+1). Exiting while len(trace) <=
+                # _initial_tree_depth with trace[-1] == thread_id therefore
+                # means thread_id terminated without executing that planned
+                # replay-prefix step.
                 if trace and len(trace) <= self._initial_tree_depth and trace[-1] == thread_id:
                     self._early_replay_exit = True
         super().mark_done(thread_id)
@@ -209,6 +216,7 @@ def _parse_sql_rid(rid: str) -> tuple[str, str | None, str | None, tuple[str, ..
 
     colset: tuple[str, ...] | None = None
     if rest.startswith("(("):
+        col_names: list[str] | None = None
         try:
             parsed = ast.literal_eval(rest)
         except (ValueError, SyntaxError):
@@ -218,7 +226,29 @@ def _parse_sql_rid(rid: str) -> tuple[str, str | None, str | None, tuple[str, ..
             and parsed
             and all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in parsed)
         ):
-            colset = tuple(sorted(item[0] for item in parsed))
+            col_names = [item[0] for item in parsed]
+        else:
+            try:
+                expr = ast.parse(rest, mode="eval").body
+            except SyntaxError:
+                expr = None
+            if isinstance(expr, ast.Tuple) and expr.elts:
+                extracted: list[str] = []
+                for elt in expr.elts:
+                    if (
+                        isinstance(elt, ast.Tuple)
+                        and len(elt.elts) == 2
+                        and isinstance(elt.elts[0], ast.Constant)
+                        and isinstance(elt.elts[0].value, str)
+                    ):
+                        extracted.append(elt.elts[0].value)
+                    else:
+                        extracted = []
+                        break
+                if extracted:
+                    col_names = extracted
+        if col_names is not None:
+            colset = tuple(sorted(col_names))
     return table, temporal, db_scope, colset
 
 
@@ -352,11 +382,12 @@ def _relay_loop(
                     access_kind = msg["kind"]
                     parsed_sql = _parse_sql_rid(rid)
                     if parsed_sql is not None:
-                        table, temporal, db_scope, colset = parsed_sql
+                        table, _temporal, db_scope, colset = parsed_sql
+                        norm_table = _normalize_table_identity(table)
                         if colset is not None:
                             with scheduler._engine_lock:
-                                primary = table_colsets.setdefault((db_scope, table), colset)
-                            table_rid = _sql_table_rid(table, temporal, db_scope)
+                                primary = table_colsets.setdefault((db_scope, norm_table), colset)
+                            table_rid = _sql_table_rid(norm_table, None, db_scope)
                             table_key = _make_object_key(hash(table_rid), table_rid)
                             if colset != primary:
                                 # Non-primary predicate column set: promote to a
@@ -364,14 +395,14 @@ def _relay_loop(
                                 # references to the same physical row conflict.
                                 pending_io.append((table_key, "write", True))
                             else:
-                                # Primary column set: emit a weak/normal read
-                                # bridge matching _sql_cursor so mismatched
-                                # non-primary writes conflict while preserving
-                                # row-level independence for primary accesses.
-                                bridge_kind = "weak_read" if access_kind in ("weak_read", "weak_write") else "read"
+                                # Primary column set: emit a weak bridge
+                                # matching _sql_cursor so mismatched non-primary
+                                # writes and table-level reads/writes conflict
+                                # while preserving disjoint-row independence.
+                                bridge_kind = "weak_write" if access_kind in ("write", "weak_write") else "weak_read"
                                 pending_io.append((table_key, bridge_kind, True))
                             if table_key not in registered_groups:
-                                table_group = f"sql:{table}"
+                                table_group = f"sql:{norm_table}"
                                 group_key = hash(table_group) & 0xFFFFFFFFFFFFFFFF
                                 with scheduler._engine_lock:
                                     scheduler.engine.register_resource_group(table_key, group_key)
@@ -384,8 +415,11 @@ def _relay_loop(
                     # membership check so a recurring access doesn't re-split
                     # and re-hash.
                     if rid.startswith("sql:") and obj_key not in registered_groups:
-                        parts = rid.split(":")
-                        table_group = f"sql:{parts[1]}" if len(parts) >= 2 else rid
+                        if parsed_sql is not None:
+                            table_group = f"sql:{_normalize_table_identity(parsed_sql[0])}"
+                        else:
+                            parts = rid.split(":")
+                            table_group = f"sql:{_normalize_table_identity(parts[1])}" if len(parts) >= 2 else rid
                         group_key = hash(table_group) & 0xFFFFFFFFFFFFFFFF
                         with scheduler._engine_lock:
                             scheduler.engine.register_resource_group(obj_key, group_key)

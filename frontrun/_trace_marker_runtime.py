@@ -132,7 +132,7 @@ def build_trace_function(
     """Build a trace function that blocks execution when markers are reached."""
     _last_current_line_marker: dict[int, tuple[str, int]] = {}
     _last_prev_line_fired: dict[int, tuple[str, int, int, int]] = {}
-    _active_inline_span: dict[int, tuple[str, int, int]] = {}
+    _active_inline_span: dict[int, tuple[str, int, int, int]] = {}
     # Last executed (filename, lineno) per frame id, so we can tell whether the
     # physically-preceding line actually ran (vs. was skipped) — see finding 8.
     _last_executed: dict[int, tuple[str, int]] = {}
@@ -169,7 +169,7 @@ def build_trace_function(
                 _last_executed[frame_id] = (filename, lineno)
                 active_inline = _active_inline_span.get(frame_id)
                 if active_inline is not None and (
-                    active_inline[0] != filename or not (active_inline[1] <= lineno <= active_inline[2])
+                    active_inline[0] != filename or not (active_inline[2] <= lineno <= active_inline[3])
                 ):
                     _active_inline_span.pop(frame_id, None)
                     active_inline = None
@@ -188,11 +188,11 @@ def build_trace_function(
                     # after evaluating its arguments; single-line statements
                     # (span_end == span_start) are never suppressed so tight
                     # single-line loops still fire on every iteration.
-                    if active_inline is not None and active_inline[2] > active_inline[1]:
+                    if active_inline is not None and active_inline[1] == lineno and active_inline[3] > active_inline[2]:
                         return trace_function
                     span_start, span_end = _get_multiline_stmt_span(filename, lineno)
                     if span_end > span_start:
-                        _active_inline_span[frame_id] = (filename, span_start, span_end)
+                        _active_inline_span[frame_id] = (filename, lineno, span_start, span_end)
                     _last_current_line_marker[frame_id] = (filename, lineno)
                     _last_prev_line_fired.pop(frame_id, None)
                 _wait_for_marker(coordinator, execution_name, marker_name)
