@@ -122,6 +122,20 @@ async def frontrun_wait_for(awaitable: Coroutine[Any, Any, _T] | Awaitable[_T], 
     caller's task rather than wrapping it in a child Task (which can swallow
     external cancellation or strand the condition lock during abort cleanup).
     """
+    current = asyncio.current_task()
+    if current is not None and current.cancelling() > 0:
+        # A cancellation queued *before* entering asyncio.timeout() (e.g. a
+        # virtual timeout firing inside AwaitScheduler.sleep_until and calling
+        # inner.cancel() on the currently running task) is snapshotted into
+        # Timeout._cancelling and converted into TimeoutError if the timeout
+        # expires on the same tick.  Yield once before arming the timeout so
+        # any pending CancelledError propagates cleanly.
+        try:
+            await _real_asyncio_sleep(0)
+        except BaseException:
+            if asyncio.iscoroutine(awaitable):
+                awaitable.close()
+            raise
     token = _in_frontrun_timer.set(True)
     try:
         async with _real_asyncio_timeout(timeout):

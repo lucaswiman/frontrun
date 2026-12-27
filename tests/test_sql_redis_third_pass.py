@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import sys
+import threading
 import types
 import uuid
 from types import SimpleNamespace
@@ -104,6 +105,11 @@ def _clean_state() -> Any:
     prev_schema = get_schema()
     _reset_state()
     yield
+    # aiosqlite 0.22 resolves close() after queuing its worker stop.  Join
+    # already-closing non-daemon workers before the global leak check runs.
+    for thread in threading.enumerate():
+        if "_connection_worker_thread" in thread.name:
+            thread.join(timeout=1.0)
     _reset_state()
     register_schema(prev_schema)
     _sql_cursor.unpatch_sql()
