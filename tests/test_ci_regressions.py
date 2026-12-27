@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import os
+import sysconfig
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -527,7 +529,8 @@ class _FakeConn:
         pass
 """
         ns: dict[str, Any] = {}
-        exec(compile(driver_code, "/usr/lib/python3.14/site-packages/fake_pg_driver.py", "exec"), ns)
+        driver_path = os.path.join(sysconfig.get_path("purelib"), "fake_pg_driver.py")
+        exec(compile(driver_code, driver_path, "exec"), ns)
         traced_cur_cls = sql_cursor._make_traced_cursor_class(ns["_FakeCursor"], "pyformat")
         traced_conn_cls = sql_cursor._get_traced_connection_class(ns["_FakeConn"], "pyformat")
 

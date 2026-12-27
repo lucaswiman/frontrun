@@ -699,9 +699,24 @@ impl DporEngine {
                 .get(release.thread_id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let has_later_acquire = later_acquires.iter().any(|&(pid, _)| pid > release.path_id);
-            if has_later_acquire {
-                let pid = release.path_id + 1;
+            let next_acq_pid = later_acquires
+                .iter()
+                .filter(|&&(pid, _)| pid > release.path_id)
+                .map(|&(pid, _)| pid)
+                .min();
+            if let Some(next_acq_pid) = next_acq_pid {
+                // Advance past uninterrupted pure steps of `release.thread_id`
+                // between `release.path_id + 1` and `next_acq_pid` so the
+                // inter-critical-section wakeup lands at `next_acq_pid` (or the
+                // first intervening sync/other-thread step) and deduplicates
+                // with `next_acq_pid`'s LockAcquire wakeup instead of spawning
+                // redundant branches on intervening private opcodes.
+                let mut pid = release.path_id + 1;
+                while pid < next_acq_pid
+                    && self.path.branch_is_pure_thread_step(pid, release.thread_id)
+                {
+                    pid += 1;
+                }
                 let mut wake_threads: HashSet<usize> = HashSet::new();
                 if let Some(users) = threads_by_lock.get(&release.lock_id) {
                     for &tid in users {
@@ -2437,10 +2452,80 @@ mod tests {
             let ops = [ops_t.clone(), ops_t];
             let mut engine = DporEngine::new(2, None, 200, Some(500), SearchStrategy::Dfs);
             let (exec_count, _) = explore_lock_program(&mut engine, &ops, |_, _| false);
-            let upper = (1u64 << n) * 2;
-            assert!(
-                exec_count <= upper,
-                "N={n} disjoint shared locks exploded: expected <= {upper}, explored {exec_count}"
+            assert_eq!(
+                exec_count,
+                1u64 << n,
+                "N={n} disjoint shared locks should explore exact 2^N Mazurkiewicz traces, explored {exec_count}"
+            );
+        }
+
+        // Also verify with intervening private steps between lock_release(L_i)
+        // and lock_acquire(L_{i+1}) (like Python loop bytecode between commits):
+        // deferred lock-release wakeups must advance to next_acq_pid and
+        // deduplicate, keeping exact 2^N traces.
+        for n in [2usize, 3usize] {
+            let mut engine = DporEngine::new(2, None, 200, Some(500), SearchStrategy::Dfs);
+            let mut exec_count = 0u64;
+            loop {
+                let mut exec = engine.begin_execution();
+                let mut pcs = [0usize; 2];
+                let mut locks_held: HashMap<u64, usize> = HashMap::new();
+                // Per row: 0=acq, 1=rel, 2=private_step (except after last row)
+                let total_steps = n * 3 - 1;
+                loop {
+                    for tid in 0..2 {
+                        if pcs[tid] >= total_steps {
+                            exec.finish_thread(tid);
+                        }
+                    }
+                    if exec.runnable_threads().is_empty() {
+                        break;
+                    }
+                    let Some(chosen) = engine.schedule(&mut exec) else {
+                        break;
+                    };
+                    let pc = pcs[chosen];
+                    let row = (pc / 3) as u64 + 1;
+                    match pc % 3 {
+                        0 => {
+                            if let Some(&holder) = locks_held.get(&row) {
+                                if holder != chosen {
+                                    exec.block_thread(chosen);
+                                    continue;
+                                }
+                            }
+                            locks_held.insert(row, chosen);
+                            engine.process_sync(&mut exec, chosen, SyncEvent::LockAcquire { lock_id: row }, None);
+                        }
+                        1 => {
+                            locks_held.remove(&row);
+                            engine.process_sync(&mut exec, chosen, SyncEvent::LockRelease { lock_id: row }, None);
+                            for tid in 0..2 {
+                                if tid != chosen && exec.threads[tid].blocked && pcs[tid] % 3 == 0 {
+                                    let wait_row = (pcs[tid] / 3) as u64 + 1;
+                                    if wait_row == row {
+                                        exec.unblock_thread(tid);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            // Private per-thread object read (models LOAD_ATTR on private cursor)
+                            let private_obj = 10_000 + chosen as u64;
+                            engine.process_access(&mut exec, chosen, private_obj, AccessKind::Read);
+                        }
+                    }
+                    pcs[chosen] += 1;
+                }
+                exec_count += 1;
+                if !engine.next_execution_after(&exec) {
+                    break;
+                }
+            }
+            assert_eq!(
+                exec_count,
+                1u64 << n,
+                "N={n} disjoint shared locks with intervening private steps must explore exact 2^N traces, got {exec_count}"
             );
         }
     }

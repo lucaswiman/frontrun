@@ -242,6 +242,14 @@ impl Path {
         self.branches.get(position).map(|b| b.active_thread)
     }
 
+    /// True if branch `position` was executed by `thread_id` without any
+    /// synchronization event or runnable-set change.
+    pub fn branch_is_pure_thread_step(&self, position: usize, thread_id: usize) -> bool {
+        self.branches.get(position).is_some_and(|b| {
+            b.active_thread == thread_id && !b.synchronization && !b.runnable_change
+        })
+    }
+
     /// Undo the just-scheduled step at `self.pos - 1` when it was a newly created
     /// branch with no physical effect (e.g. a no-op clock-actor transition).
     pub fn discard_last_step(&mut self, thread_id: usize) -> bool {
