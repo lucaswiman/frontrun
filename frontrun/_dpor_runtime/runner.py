@@ -130,6 +130,17 @@ class DporBytecodeRunner:
         # XOR masks matching Rust DporEngine constants for virtual lock objects.
         lock_object_xor = 0x4C4F_434B_4C4F_434B  # "LOCKLOCK"
         lock_release_xor = 0x524C_5345_524C_5345  # "RLSERLSE"
+        # Disjoint high-bit domain tags for per-permit Semaphore and per-item
+        # Queue sync IDs so they never collide with StableObjectIds or RowLocks.
+        sem_permit_tag = 0x5345_4D50_0000_0000  # "SEMP" << 32
+        sem_order_xor = 0x5345_4D4F_5244_4552  # "SEMORDER"
+        queue_item_tag = 0x5155_4555_0000_0000  # "QUEU" << 32
+        queue_get_wait_tag = 0x5147_4554_0000_0000
+        queue_put_wait_tag = 0x5150_5554_0000_0000
+
+        def _execution_schedule_len() -> int:
+            sln = getattr(execution, "schedule_len", None)
+            return sln if isinstance(sln, int) else len(execution.schedule_trace)
 
         def _register_lock_in_reverse_map(stable_id: int, lock_obj: object) -> None:
             """Register virtual lock objects in the reverse map for human-readable race info."""
@@ -167,6 +178,12 @@ class DporBytecodeRunner:
             )
             _append_unique_lock_event(scheduler._lock_event_collector, lock_event)
 
+        def _report_sync_state(obj_key: int, kind: str, path_id: int | None) -> None:
+            if path_id is not None and hasattr(engine, "report_first_access_at"):
+                engine.report_first_access_at(execution, thread_id, obj_key, kind, path_id)
+            else:
+                engine.report_first_access(execution, thread_id, obj_key, kind)
+
         def _sync_reporter(event: str, obj_id: int, lock_obj: object) -> None:
             from frontrun._cooperative import _scheduler_tls
 
@@ -195,7 +212,7 @@ class DporBytecodeRunner:
                         scheduler._lock_waiters.setdefault(stable_lock_id, set()).add(thread_id)
                         execution.block_thread(thread_id)
                         _trace_len_wait = (
-                            len(execution.schedule_trace) if scheduler._lock_event_collector is not None else 0
+                            _execution_schedule_len() if scheduler._lock_event_collector is not None else 0
                         )
                         _wait_idx = (
                             _lock_event_schedule_index(scheduler, thread_id, _trace_len_wait)
@@ -204,7 +221,14 @@ class DporBytecodeRunner:
                         )
                         _record_lock_event_locked(_wait_idx, "wait", stable_lock_id, _trace_len_wait)
                     return
+                if event == "lock_probe":
+                    state_key = _make_object_key(stable_lock_id, "__lock_state__")
+                    with engine_lock:
+                        _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
+                        _report_sync_state(state_key, "read", _saved_path_id)
+                    return
                 if event == "lock_acquire":
+                    state_key = _make_object_key(stable_lock_id, "__lock_state__")
                     with engine_lock:
                         waiter_set = scheduler._lock_waiters.get(stable_lock_id)
                         if waiter_set is not None and thread_id in waiter_set:
@@ -212,9 +236,8 @@ class DporBytecodeRunner:
                             execution.unblock_thread(thread_id)
                         _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
                         engine.report_sync(execution, thread_id, "lock_acquire", stable_lock_id, _saved_path_id)
-                        _trace_len_acq = (
-                            len(execution.schedule_trace) if scheduler._lock_event_collector is not None else 0
-                        )
+                        _report_sync_state(state_key, "write", _saved_path_id)
+                        _trace_len_acq = _execution_schedule_len() if scheduler._lock_event_collector is not None else 0
                         _acq_idx = (
                             _lock_event_schedule_index(scheduler, thread_id, _trace_len_acq)
                             if scheduler._lock_event_collector is not None
@@ -227,15 +250,18 @@ class DporBytecodeRunner:
                         scheduler._lock_depth_by_thread[thread_id] = new_depth
                     return
                 if event == "lock_release":
+                    state_key = _make_object_key(stable_lock_id, "__lock_state__")
                     with engine_lock:
                         waiters = scheduler._lock_waiters.pop(stable_lock_id, set())
                         for waiter in waiters:
                             execution.unblock_thread(waiter)
                         _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
+                        # Record __lock_state__ write BEFORE lock_release advances the
+                        # releaser's clock so subsequent acquirers see it as ordered,
+                        # while un-acquired Lock.locked() observers still race with it.
+                        _report_sync_state(state_key, "write", _saved_path_id)
                         engine.report_sync(execution, thread_id, "lock_release", stable_lock_id, _saved_path_id)
-                        _trace_len_rel = (
-                            len(execution.schedule_trace) if scheduler._lock_event_collector is not None else 0
-                        )
+                        _trace_len_rel = _execution_schedule_len() if scheduler._lock_event_collector is not None else 0
                         _rel_idx = (
                             _lock_event_schedule_index(scheduler, thread_id, _trace_len_rel)
                             if scheduler._lock_event_collector is not None
@@ -249,6 +275,47 @@ class DporBytecodeRunner:
                         scheduler._lock_depth_by_thread[thread_id] = new_depth
                         scheduler._condition.notify_all()
                     return
+                if event == "sem_acquire":
+                    permit_seq = lock_obj._pop_last_acquire_permit(thread_id)  # type: ignore[attr-defined]
+                    with engine_lock:
+                        waiter_set = scheduler._lock_waiters.get(stable_lock_id)
+                        if waiter_set is not None and thread_id in waiter_set:
+                            waiter_set.discard(thread_id)
+                            execution.unblock_thread(thread_id)
+                        _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
+                        # Always record contention ordering on io_vv so DPOR explores
+                        # alternative acquirer orders, while only joining dpor_vv when
+                        # consuming a released permit (never for initial permits!).
+                        if _saved_path_id is not None and hasattr(engine, "report_io_access_at"):
+                            engine.report_io_access_at(
+                                execution, thread_id, stable_lock_id ^ sem_order_xor, "write", _saved_path_id
+                            )
+                        else:
+                            engine.report_io_access(execution, thread_id, stable_lock_id ^ sem_order_xor, "write")
+                        if permit_seq is not None:
+                            permit_sync_id = sem_permit_tag | ((stable_lock_id & 0xFFFF) << 16) | (permit_seq & 0xFFFF)
+                            engine.report_sync(execution, thread_id, "lock_acquire", permit_sync_id, _saved_path_id)
+                    new_depth = getattr(_dpor_tls, "lock_depth", 0) + 1
+                    _dpor_tls.lock_depth = new_depth
+                    with scheduler._condition:
+                        scheduler._lock_depth_by_thread[thread_id] = new_depth
+                    return
+                if event == "sem_release":
+                    permit_seqs = lock_obj._pop_last_release_permits(thread_id)  # type: ignore[attr-defined]
+                    with engine_lock:
+                        waiters = scheduler._lock_waiters.pop(stable_lock_id, set())
+                        for waiter in waiters:
+                            execution.unblock_thread(waiter)
+                        _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
+                        for pseq in permit_seqs:
+                            permit_sync_id = sem_permit_tag | ((stable_lock_id & 0xFFFF) << 16) | (pseq & 0xFFFF)
+                            engine.report_sync(execution, thread_id, "lock_release", permit_sync_id, _saved_path_id)
+                    new_depth = max(0, getattr(_dpor_tls, "lock_depth", 1) - 1)
+                    _dpor_tls.lock_depth = new_depth
+                    with scheduler._condition:
+                        scheduler._lock_depth_by_thread[thread_id] = new_depth
+                        scheduler._condition.notify_all()
+                    return
                 # Cooperative Event machinery (see CooperativeEvent): waiters
                 # engine-block until set().  Wake happens-before edges use
                 # per-waiter sync ids (like the virtual clock's wake edges) so
@@ -256,7 +323,8 @@ class DporBytecodeRunner:
                 # lock_depth bookkeeping above is deliberately not touched.
                 if event == "event_wait":
                     with engine_lock:
-                        if lock_obj.is_set():  # type: ignore[attr-defined]
+                        check_fn = getattr(lock_obj, "_is_set_for_waiter", None)
+                        if check_fn(thread_id) if check_fn is not None else lock_obj.is_set():  # type: ignore[attr-defined]
                             # set() already ran (serialized by engine_lock):
                             # blocking now would be a lost wakeup.
                             return
@@ -298,15 +366,11 @@ class DporBytecodeRunner:
                 if event in ("event_read", "event_write"):
                     state_key = _make_object_key(stable_lock_id, "__event_state__")
                     with engine_lock:
-                        # Use report_first_access (non-attribute race) so synthetic
-                        # event state conflicts drive DPOR exploration without
-                        # tripping error_on_any_race=True.
-                        engine.report_first_access(
-                            execution,
-                            thread_id,
-                            state_key,
-                            "read" if event == "event_read" else "write",
-                        )
+                        _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
+                        # Use report_first_access_at (non-attribute race, pinned to the
+                        # thread's current step) so synthetic event state conflicts drive
+                        # DPOR exploration without tripping error_on_any_race=True.
+                        _report_sync_state(state_key, "read" if event == "event_read" else "write", _saved_path_id)
                     return
                 if event == "event_wake":
                     with engine_lock:
@@ -323,29 +387,59 @@ class DporBytecodeRunner:
                             _saved_path_id,
                         )
                     return
-                if event == "queue_put":
+                if event in ("queue_state_read", "queue_state_write"):
+                    q_key = _make_object_key(stable_lock_id, "__queue_state__")
                     with engine_lock:
                         _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
-                        for peer in range(scheduler.num_threads):
-                            if peer != thread_id:
-                                engine.report_sync(
-                                    execution,
-                                    thread_id,
-                                    "lock_release",
-                                    _event_wake_sync_id(stable_lock_id, peer),
-                                    _saved_path_id,
-                                )
+                        _report_sync_state(q_key, "read" if event == "queue_state_read" else "write", _saved_path_id)
+                    return
+                if event == "queue_get_wait":
+                    wait_key = queue_get_wait_tag | (stable_lock_id & 0xFFFF_FFFF)
+                    with engine_lock:
+                        if not lock_obj._is_empty_for_wait():  # type: ignore[attr-defined]
+                            return
+                        scheduler._lock_waiters.setdefault(wait_key, set()).add(thread_id)
+                        execution.block_thread(thread_id)
+                    return
+                if event == "queue_put_wait":
+                    wait_key = queue_put_wait_tag | (stable_lock_id & 0xFFFF_FFFF)
+                    with engine_lock:
+                        if not lock_obj._is_full_for_wait():  # type: ignore[attr-defined]
+                            return
+                        scheduler._lock_waiters.setdefault(wait_key, set()).add(thread_id)
+                        execution.block_thread(thread_id)
+                    return
+                if event == "queue_put":
+                    q_key = _make_object_key(stable_lock_id, "__queue_state__")
+                    item_seq = lock_obj._pop_last_put_seq(thread_id)  # type: ignore[attr-defined]
+                    get_wait_key = queue_get_wait_tag | (stable_lock_id & 0xFFFF_FFFF)
+                    with engine_lock:
+                        _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
+                        _report_sync_state(q_key, "write", _saved_path_id)
+                        if item_seq is not None:
+                            item_sync_id = queue_item_tag | ((stable_lock_id & 0xFFFF) << 16) | (item_seq & 0xFFFF)
+                            engine.report_sync(execution, thread_id, "lock_release", item_sync_id, _saved_path_id)
+                        waiters = scheduler._lock_waiters.pop(get_wait_key, set())
+                        for waiter in waiters:
+                            execution.unblock_thread(waiter)
+                    with scheduler._condition:
+                        scheduler._condition.notify_all()
                     return
                 if event == "queue_get":
+                    q_key = _make_object_key(stable_lock_id, "__queue_state__")
+                    item_seq = lock_obj._pop_last_get_seq(thread_id)  # type: ignore[attr-defined]
+                    put_wait_key = queue_put_wait_tag | (stable_lock_id & 0xFFFF_FFFF)
                     with engine_lock:
                         _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
-                        engine.report_sync(
-                            execution,
-                            thread_id,
-                            "lock_acquire",
-                            _event_wake_sync_id(stable_lock_id, thread_id),
-                            _saved_path_id,
-                        )
+                        _report_sync_state(q_key, "write", _saved_path_id)
+                        if item_seq is not None:
+                            item_sync_id = queue_item_tag | ((stable_lock_id & 0xFFFF) << 16) | (item_seq & 0xFFFF)
+                            engine.report_sync(execution, thread_id, "lock_acquire", item_sync_id, _saved_path_id)
+                        waiters = scheduler._lock_waiters.pop(put_wait_key, set())
+                        for waiter in waiters:
+                            execution.unblock_thread(waiter)
+                    with scheduler._condition:
+                        scheduler._condition.notify_all()
                     return
                 # Cooperative Condition (real clock): a waiter engine-blocks
                 # until a notify() serves its ticket.  No wake edges are
@@ -454,16 +548,11 @@ class DporBytecodeRunner:
     def _teardown_dpor_tls(self) -> None:
         """Clean up both shared and DPOR-specific TLS."""
         _tid = getattr(_dpor_tls, "thread_id", None)
-        if self._preload_bridge is not None:
-            self._preload_bridge.unregister_thread(threading.get_native_id())
+        _native_tid = threading.get_native_id()
 
-        # Flush any orphaned pending_io before tearing down TLS.
-        # _capture_insert_id adds the indexical alias WRITE to pending_io
-        # AFTER the INSERT's report_and_wait scheduling point.  If the INSERT
-        # is the last operation before the thread exits, the alias WRITE
-        # would be silently discarded.  Flushing here ensures the DPOR engine
-        # sees all I/O events, even those reported after the last scheduling
-        # point.
+        # Drain any final native LD_PRELOAD I/O events BEFORE unregistering this
+        # thread's native TID (e.g. a trailing os.write() with no subsequent
+        # scheduling point or os.close()), then flush all orphaned pending_io.
         if _tid is not None:
             from frontrun._cooperative import _scheduler_tls
 
@@ -471,11 +560,15 @@ class DporBytecodeRunner:
             _scheduler_tls._in_dpor_machinery = True
             try:
                 with self.scheduler._condition:
+                    self.scheduler._drain_preload_bridge_unlocked(_tid, native_tid=_native_tid)
                     self.scheduler._flush_pending_io_for_unlocked(_tid, allow_inside_lock=True)
                     self.scheduler._lock_depth_by_thread.pop(_tid, None)
                     self.scheduler._pending_io_by_thread.pop(_tid, None)
             finally:
                 _scheduler_tls._in_dpor_machinery = previous_guard
+
+        if self._preload_bridge is not None:
+            self._preload_bridge.unregister_thread(_native_tid)
 
         if self.detect_io:
             set_io_reporter(None)

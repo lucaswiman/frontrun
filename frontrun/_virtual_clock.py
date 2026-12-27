@@ -27,6 +27,7 @@ machinery, unrelated code) always see real time:
 
 from __future__ import annotations
 
+import copyreg
 import datetime as _datetime
 import math
 import time
@@ -456,6 +457,10 @@ class _VirtualDateMeta(type):
 
 
 class _VirtualDateTime(_real_datetime, metaclass=_VirtualDateTimeMeta):
+    __module__ = "datetime"
+    __name__ = "datetime"
+    __qualname__ = "datetime"
+
     def __new__(cls, *args: Any, **kwargs: Any) -> _datetime.datetime:
         if cls is _VirtualDateTime:
             return _saved_originals["datetime"](*args, **kwargs)
@@ -497,6 +502,10 @@ class _VirtualDateTime(_real_datetime, metaclass=_VirtualDateTimeMeta):
 
 
 class _VirtualDate(_real_date, metaclass=_VirtualDateMeta):
+    __module__ = "datetime"
+    __name__ = "date"
+    __qualname__ = "date"
+
     def __new__(cls, *args: Any, **kwargs: Any) -> _datetime.date:
         if cls is _VirtualDate:
             return _saved_originals["date"](*args, **kwargs)
@@ -518,6 +527,20 @@ class _VirtualDate(_real_date, metaclass=_VirtualDateMeta):
         if cls is _VirtualDate:
             return _saved_originals["date"].fromtimestamp(timestamp)
         return super().fromtimestamp(timestamp)
+
+
+def _reduce_real_datetime(obj: _datetime.datetime) -> Any:
+    res = obj.__reduce_ex__(2)
+    if isinstance(res, tuple) and len(res) >= 2 and res[0] is _real_datetime:
+        return (_datetime.datetime, *res[1:])
+    return res
+
+
+def _reduce_real_date(obj: _datetime.date) -> Any:
+    res = obj.__reduce_ex__(2)
+    if isinstance(res, tuple) and len(res) >= 2 and res[0] is _real_date:
+        return (_datetime.date, *res[1:])
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -653,6 +676,8 @@ _PATCHES: tuple[tuple[Any, str, Any], ...] = (
 
 _time_patch_count = 0
 _time_patch_lock = _rt.lock()
+_COPYREG_UNSET = object()
+_saved_copyreg_reducers: dict[type, Any] = {}
 
 
 def patch_time() -> None:
@@ -670,6 +695,12 @@ def patch_time() -> None:
         for module, attr, virtual_obj in _PATCHES:
             _saved_originals[attr] = getattr(module, attr)
             setattr(module, attr, virtual_obj)
+        # Keep stdlib pickle working on concrete datetime/date instances while
+        # datetime.{datetime,date} are patched to _VirtualDateTime/_VirtualDate.
+        _saved_copyreg_reducers[_real_datetime] = copyreg.dispatch_table.get(_real_datetime, _COPYREG_UNSET)
+        copyreg.pickle(_real_datetime, _reduce_real_datetime)
+        _saved_copyreg_reducers[_real_date] = copyreg.dispatch_table.get(_real_date, _COPYREG_UNSET)
+        copyreg.pickle(_real_date, _reduce_real_date)
 
 
 def unpatch_time() -> None:
@@ -685,6 +716,12 @@ def unpatch_time() -> None:
         # freezegun/time-machine patch must survive our scope.
         for module, attr, _ in _PATCHES:
             setattr(module, attr, _saved_originals[attr])
+        for real_cls in (_real_datetime, _real_date):
+            prev = _saved_copyreg_reducers.pop(real_cls, _COPYREG_UNSET)
+            if prev is _COPYREG_UNSET:
+                copyreg.dispatch_table.pop(real_cls, None)
+            else:
+                copyreg.dispatch_table[real_cls] = prev
 
 
 __all__ = [

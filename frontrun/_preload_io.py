@@ -158,12 +158,14 @@ class IOEventDispatcher:
         # Use real (non-cooperative) locks so the background reader thread
         # is never affected by frontrun's cooperative lock patching.
         self._lock = real_lock()
+        self._dispatch_lock = real_lock()  # establishes FIFO order + delivery barrier for poll()
         self._pipe_lock = real_lock()  # serialises pipe reads/close between reader thread and poll()
         self._buf = b""  # partial-line buffer, protected by _pipe_lock
         self._started = False
         self._stopped = False
         self._record_events = record_events
         self._events: list[PreloadIOEvent] = []
+        self._errors: list[str] = []
         self._env_token: str | None = None
 
     def add_listener(self, listener: IOEventListener) -> None:
@@ -181,6 +183,22 @@ class IOEventDispatcher:
         """All events received so far (thread-safe snapshot)."""
         with self._lock:
             return list(self._events)
+
+    @property
+    def error_count(self) -> int:
+        """Number of listener or transport errors encountered so far."""
+        with self._lock:
+            return len(self._errors)
+
+    @property
+    def errors(self) -> tuple[str, ...]:
+        """Immutable snapshot of listener/transport error descriptions."""
+        with self._lock:
+            return tuple(self._errors)
+
+    def _record_error(self, message: str) -> None:
+        with self._lock:
+            self._errors.append(message)
 
     def start(self) -> None:
         """Create the pipe, activate the preload transport, and start the reader thread."""
@@ -252,65 +270,72 @@ class IOEventDispatcher:
                     self._read_fd = None
 
     def _read_parse_dispatch(self) -> tuple[list[PreloadIOEvent], bool, bool]:
-        """Read pipe data, parse events, and dispatch to listeners — all under ``_pipe_lock``.
+        """Read pipe data, parse events, and dispatch to listeners in strict FIFO order.
+
+        Holding ``_dispatch_lock`` across both reading and listener delivery
+        guarantees that ``poll()`` acts as a true delivery barrier: when
+        ``poll()`` returns, every event already in the pipe (including any
+        batch being dispatched by the background reader) has been delivered to
+        all registered listeners.
 
         Returns ``(events, got_data, eof)``.
         """
-        with self._pipe_lock:
-            read_fd = self._read_fd
-            if read_fd is None:
-                return [], False, True
-            got_data = False
-            eof = False
-            chunks: list[bytes] = []
-            while True:
-                try:
-                    chunk = os.read(read_fd, 65536)
-                except BlockingIOError:
-                    break
-                except OSError:
-                    eof = True
-                    break
-                if not chunk:
-                    eof = True
-                    break
-                got_data = True
-                chunks.append(chunk)
-            if not chunks:
-                return [], got_data, eof
+        with self._dispatch_lock:
+            with self._pipe_lock:
+                read_fd = self._read_fd
+                if read_fd is None:
+                    return [], False, True
+                got_data = False
+                eof = False
+                chunks: list[bytes] = []
+                while True:
+                    try:
+                        chunk = os.read(read_fd, 65536)
+                    except BlockingIOError:
+                        break
+                    except OSError as exc:
+                        if not self._stopped:
+                            self._record_error(f"pipe read error: {type(exc).__name__}: {exc}")
+                        eof = True
+                        break
+                    if not chunk:
+                        eof = True
+                        break
+                    got_data = True
+                    chunks.append(chunk)
+                if not chunks:
+                    return [], got_data, eof
 
-            buf = self._buf + (chunks[0] if len(chunks) == 1 else b"".join(chunks))
-            if b"\n" not in buf:
-                self._buf = buf
-                return [], got_data, eof
+                buf = self._buf + (chunks[0] if len(chunks) == 1 else b"".join(chunks))
+                if b"\n" not in buf:
+                    self._buf = buf
+                    return [], got_data, eof
 
-            lines = buf.split(b"\n")
-            self._buf = lines.pop()
-            events: list[PreloadIOEvent] = []
-            for line_bytes in lines:
-                line = line_bytes.decode("utf-8", errors="replace")
-                event = _parse_event_line(line)
-                if event is not None:
-                    events.append(event)
+                lines = buf.split(b"\n")
+                self._buf = lines.pop()
+                events: list[PreloadIOEvent] = []
+                for line_bytes in lines:
+                    line = line_bytes.decode("utf-8", errors="replace")
+                    event = _parse_event_line(line)
+                    if event is not None:
+                        events.append(event)
 
-            if events:
-                with self._lock:
-                    if self._record_events:
-                        self._events.extend(events)
-                    listeners = list(self._listeners)
-            else:
-                listeners = []
-        # Dispatch listeners OUTSIDE `_pipe_lock` so slow SQL parsing or
-        # callbacks cannot stall other threads polling/draining the pipe.
-        for event in events:
-            for listener in listeners:
-                try:
-                    listener(event)
-                except Exception:
-                    # Never let a listener error kill the daemon reader thread
-                    # and leave the blocking pipe undrained.
-                    pass
-        return events, got_data, eof
+                if events:
+                    with self._lock:
+                        if self._record_events:
+                            self._events.extend(events)
+                        listeners = list(self._listeners)
+                else:
+                    listeners = []
+            for event in events:
+                for listener in listeners:
+                    try:
+                        listener(event)
+                    except Exception as exc:
+                        # Record the failure so exploration certification fails
+                        # closed, without killing the daemon reader thread.
+                        self._record_error(f"listener error: {type(exc).__name__}: {exc}")
+            return events, got_data, eof
 
     def _reader_loop(self) -> None:
         """Background thread: wait for pipe data via selectors, then read and dispatch."""
@@ -320,13 +345,17 @@ class IOEventDispatcher:
         try:
             selector = selectors.DefaultSelector()
             selector.register(read_fd, selectors.EVENT_READ)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            if not self._stopped:
+                self._record_error(f"selector init error: {type(exc).__name__}: {exc}")
             return
         try:
             while True:
                 try:
                     ready = selector.select(timeout=0.05)
-                except (OSError, ValueError):
+                except (OSError, ValueError) as exc:
+                    if not self._stopped:
+                        self._record_error(f"selector poll error: {type(exc).__name__}: {exc}")
                     break
                 if not ready:
                     if self._stopped and self._write_fd is None:

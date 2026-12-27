@@ -18,7 +18,7 @@ from frontrun.common import _call_sync_setup, _reject_deferred_sync_result
 from ._shared import *
 from ._shared import _require_frontrun_env
 from .preload_bridge import _PreloadBridge
-from .replay import _reproduce_dpor_counterexample
+from .replay import _reproduce_dpor_counterexample_with_status
 from .runner import DporBytecodeRunner
 from .scheduler import DporScheduler
 
@@ -287,21 +287,51 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
             """Record an execution, optionally emitting the report before an early return."""
             if report is None or report_path is None:
                 return
+            was_deadlock = isinstance(scheduler._error, DeadlockError)
+            was_truncated = scheduler._truncated
+            was_timeout = isinstance(scheduler._error, TimeoutError)
+            this_exec_failed = bool(result.failures and result.failures[-1][0] == result.num_explored)
             if not _collecting_report:
+                report.truncated = True
+                report.omitted_executions += 1
+                if this_exec_failed or was_deadlock:
+                    with engine_lock:
+                        sched = list(execution.schedule_trace)
+                        races = engine.pending_races()
+                    rec = ExecutionRecord(
+                        index=result.num_explored - 1,
+                        schedule_trace=sched,
+                        switch_points=switch_points,
+                        invariant_held=False,
+                        was_deadlock=was_deadlock,
+                        race_info=_build_race_info(races),
+                        step_events=scheduler._step_event_collector or {},
+                        lock_events=scheduler._lock_event_collector or [],
+                        deadlock_at=scheduler._deadlock_at,
+                        deadlock_cycle_description=getattr(scheduler._error, "cycle_description", None)
+                        if was_deadlock
+                        else None,
+                        truncated=was_truncated,
+                    )
+                    if report.executions:
+                        report.executions[-1] = rec
+                    else:
+                        report.executions.append(rec)
                 if emit:
                     generate_html_report(report, report_path)
                 return
             with engine_lock:
                 sched = list(execution.schedule_trace)
                 races = engine.pending_races()
-            was_deadlock = isinstance(scheduler._error, DeadlockError)
-            this_exec_failed = bool(result.failures and result.failures[-1][0] == result.num_explored)
+            inv_held: bool | None = (
+                None if (was_truncated or was_timeout) else (not was_deadlock and not this_exec_failed)
+            )
             report.executions.append(
                 ExecutionRecord(
                     index=len(report.executions),
                     schedule_trace=sched,
                     switch_points=switch_points,
-                    invariant_held=not was_deadlock and not this_exec_failed,
+                    invariant_held=inv_held,
                     was_deadlock=was_deadlock,
                     race_info=_build_race_info(races),
                     step_events=scheduler._step_event_collector or {},
@@ -310,6 +340,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                     deadlock_cycle_description=getattr(scheduler._error, "cycle_description", None)
                     if was_deadlock
                     else None,
+                    truncated=was_truncated,
                 )
             )
             if emit:
@@ -319,9 +350,13 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
             schedule_list: list[int],
             invariant_fn: Callable[[T], bool] | None,
             access_schedule: list[tuple[int, str, str]] | None = None,
-        ) -> None:
+        ) -> bool:
+            """Run counterexample reproduction; returns True if replay timed out."""
+            if result.counterexample is not schedule_list:
+                return False
+            replay_timed_out = False
             try:
-                result.reproduction_attempts, result.reproduction_successes = _reproduce_dpor_counterexample(
+                attempts, successes, replay_timed_out = _reproduce_dpor_counterexample_with_status(
                     schedule_list=schedule_list,
                     setup=setup,
                     threads=threads,
@@ -336,12 +371,15 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                     access_schedule=access_schedule,
                     clock=clock,
                 )
+                result.reproduction_attempts = attempts
+                result.reproduction_successes = successes
             finally:
                 # Replay disables pipe writes; restore them for subsequent executions.
                 from frontrun._preload_io import _set_preload_pipe_fd
 
                 if preload_dispatcher is not None and preload_dispatcher._write_fd is not None:
                     _set_preload_pipe_fd(preload_dispatcher._write_fd)
+            return replay_timed_out
 
         # Baseline threads are snapshotted ONCE for the whole exploration, not per
         # execution: a helper thread spawned by a worker during execution N (e.g. a
@@ -498,11 +536,12 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                         )
 
                         # Replay the counterexample to measure reproducibility
+                        replay_timed_out = False
                         if reproduce_on_failure > 0 and result.reproduction_attempts == 0 and not runner.timed_out:
-                            _record_reproduction(schedule_list, None)
+                            replay_timed_out = _record_reproduction(schedule_list, None)
 
-                        if runner.timed_out:
-                            # A worker thread failed to unwind after deadlock;
+                        if runner.timed_out or replay_timed_out:
+                            # A worker thread failed to unwind after deadlock or replay;
                             # do not launch further executions with survivors.
                             result.exhausted = False
                             _record_execution(emit=True)
@@ -564,6 +603,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                         schedule_list = record_dpor_failure(result, list(schedule), None)
 
                         # Replay the counterexample to measure reproducibility
+                        replay_timed_out = False
                         if reproduce_on_failure > 0 and result.reproduction_attempts == 0:
                             # Access-anchored replay (defect #20): resolve the racing
                             # objects of this failing execution to run-stable labels
@@ -574,7 +614,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                             with engine_lock:
                                 _raced_keys = {r[3] for r in engine.pending_races() if r[3] is not None}
                             access_schedule = scheduler.racing_access_schedule(_raced_keys) if _raced_keys else None
-                            _record_reproduction(schedule_list, invariant, access_schedule)
+                            replay_timed_out = _record_reproduction(schedule_list, invariant, access_schedule)
 
                         if result.explanation is None:
                             trace_explanation = format_trace(
@@ -590,7 +630,9 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                                 result.explanation = trace_explanation
                         if result.sql_anomaly is None:
                             result.sql_anomaly = classify_sql_anomaly(recorder.events)
-                        if stop_on_first:
+                        if stop_on_first or replay_timed_out:
+                            if replay_timed_out:
+                                result.exhausted = False
                             _record_execution(emit=True)
                             return result
 
@@ -605,6 +647,9 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
         set_lock_timeout(prev_lock_timeout)
         if preload_dispatcher is not None:
             preload_dispatcher.stop()
+            if preload_dispatcher.error_count > 0:
+                degradation_events.extend(preload_dispatcher.errors)
+                result.exhausted = False
         set_object_key_reverse_map(None)
 
     # Generate HTML report if requested

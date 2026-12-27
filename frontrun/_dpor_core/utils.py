@@ -17,7 +17,10 @@ if TYPE_CHECKING:
 @functools.lru_cache(maxsize=4096)
 def stable_str_key(value: str) -> int:
     """Return a deterministic u64 key for *value* independent of PYTHONHASHSEED."""
-    return int.from_bytes(hashlib.blake2b(value.encode("utf-8"), digest_size=8).digest(), "little")
+    return int.from_bytes(
+        hashlib.blake2b(value.encode("utf-8", errors="surrogatepass"), digest_size=8).digest(),
+        "little",
+    )
 
 
 def group_schedule_runs(schedule: list[int]) -> list[tuple[int, int]]:

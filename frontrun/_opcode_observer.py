@@ -77,6 +77,10 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 
+# Per-thread state owned by the opcode observer (avoids importing _dpor_runtime).
+_observer_tls = threading.local()
+
+
 class ShadowStack:
     """Mirrors CPython's evaluation stack to track object identity.
 
@@ -271,6 +275,7 @@ def clear_instr_cache() -> None:
 # everything else defaults to WRITE.
 _BUILTIN_METHOD_TYPE = type(len)  # builtin_function_or_method
 _WRAPPER_DESCRIPTOR_TYPE = type(object.__setattr__)  # wrapper_descriptor
+_METHOD_DESCRIPTOR_TYPE = type(list.append)  # method_descriptor (unbound builtin C methods)
 _METHOD_WRAPPER_TYPE = type("".__str__)  # method-wrapper
 
 # Pure immutable value types.  types.ModuleType is intentionally excluded:
@@ -837,14 +842,18 @@ def _report_attr_access(
     lock: threading.Lock,
     stable_ids: StableObjectIds,
     kind: Literal["read", "write"],
+    *,
+    track_dunder_dict: bool = False,
 ) -> None:
-    """Report a named attribute access plus a weak ``__attrs__`` summary.
+    """Report a named attribute access plus weak ``__attrs__`` and unknown-receiver bridges.
 
-    The weak summary on ``(obj, "__attrs__")`` does not conflict between
-    disjoint named attributes (``weak_read`` / ``weak_write`` are mutually
-    independent), while guaranteeing a conflict whenever another thread runs
-    ``setattr``/``getattr``/``delattr``/``hasattr`` with a computed (unknown)
-    attribute name (which reports strong ``write``/``read`` on ``__attrs__``).
+    - The weak summary on ``(obj, "__attrs__")`` keeps disjoint named attributes
+      independent while conflicting with computed ``setattr``/``getattr``/``delattr``.
+    - The weak bridge on ``(_UNKNOWN_OBJECT_SENTINEL, attr)`` keeps disjoint
+      known objects independent (``weak_read``/``weak_write`` never conflict with
+      each other) while guaranteeing a conflict whenever another thread accesses
+      ``.attr`` through an unknown receiver (e.g. ``identity(s).x += 1``), which
+      reports strong ``read``/``write`` on ``(_UNKNOWN_OBJECT_SENTINEL, attr)``.
     """
     if obj is None:
         return
@@ -856,14 +865,41 @@ def _report_attr_access(
     if sink is not None:
         sink(thread_id, obj, attr, kind, key)
     weak_kind = "weak_read" if kind == "read" else "weak_write"
+    unknown_attr_key: int | None = None
+    if obj is not _UNKNOWN_OBJECT_SENTINEL:
+        unknown_attr_key = _make_object_key(stable_ids.get(_UNKNOWN_OBJECT_SENTINEL), attr)
+    dunder_dict_key: int | None = None
+    if track_dunder_dict and obj is not _UNKNOWN_OBJECT_SENTINEL:
+        try:
+            _obj_dict = object.__getattribute__(obj, "__dict__")
+            dunder_dict_key = _make_object_key(stable_ids.get(_obj_dict), attr)
+        except AttributeError:
+            pass
     with lock:
         engine.report_access(execution, thread_id, key, kind)
         engine.report_access(execution, thread_id, attrs_key, weak_kind)
+        if unknown_attr_key is not None:
+            engine.report_access(execution, thread_id, unknown_attr_key, weak_kind)
+        if dunder_dict_key is not None:
+            engine.report_access(execution, thread_id, dunder_dict_key, kind)
+
+
+_SAFE_KEY_EXACT_TYPES: frozenset[type] = frozenset({str, bytes, int, float, bool, complex, type(None)})
+
+
+def _is_safe_key(key: Any, _depth: int = 0) -> bool:
+    """Return True iff hashing/comparing *key* is pure C and cannot invoke user Python code."""
+    t = type(key)
+    if t in _SAFE_KEY_EXACT_TYPES:
+        return True
+    if t is tuple and _depth < 4 and len(key) <= 16:
+        return all(_is_safe_key(item, _depth + 1) for item in key)
+    return False
 
 
 def _normalize_subscr_key(container: Any, key: Any) -> Any:
     """Normalize negative sequence indices so ``lst[-1]`` and ``lst[len-1]`` merge."""
-    if isinstance(key, int) and not isinstance(key, bool) and key < 0 and isinstance(container, (list, bytearray)):
+    if type(key) is int and key < 0 and type(container) in (list, bytearray):
         n = len(container)
         idx = n + key
         if 0 <= idx < n:
@@ -872,40 +908,59 @@ def _normalize_subscr_key(container: Any, key: Any) -> Any:
 
 
 def _subscript_key_name(key: Any, container: Any = None) -> Any:
-    """Normalize a subscript key for object key computation.
+    """Normalize a subscript key for object key computation without invoking user callbacks.
 
-    For string keys, return the string directly so it matches LOAD_ATTR/STORE_ATTR
-    argval (e.g. ``'value'``).  For hashable non-string keys, tag with ``("__key__", key)``
-    so equal Python dict keys like ``1``, ``True``, and ``1.0`` hash identically
-    while remaining distinct from the string ``"1"``.
+    Only exact builtin scalar/tuple keys are hashed so user ``__hash__``/``__eq__``/``__repr__``
+    can never run inside the scheduler lock (which could deadlock or add extra invocations).
+    Custom keys fail closed to ``"__subscr__"`` (conservative over-merge).
     """
     if container is not None:
         key = _normalize_subscr_key(container, key)
-    if isinstance(key, str):
+    if type(key) is str:
         return key
-    try:
-        hash(key)
-    except TypeError:
-        try:
-            return repr(key)
-        except Exception:
-            return "__subscr__"
-    return ("__key__", key)
+    if _is_safe_key(key):
+        return ("__key__", key)
+    if type(key) is slice:
+        if _is_safe_key(key.start) and _is_safe_key(key.stop) and _is_safe_key(key.step):
+            return ("__slice__", key.start, key.stop, key.step)
+        return "__slice__"
+    return "__subscr__"
 
 
 def _safe_subscr_get(container: Any, key: Any) -> Any:
-    """Safely look up ``container[key]`` for exact builtin ``dict``/``list``/``tuple``."""
+    """Safely look up ``container[key]`` for exact builtin ``dict``/``list``/``tuple`` without user callbacks."""
     ctype = type(container)
-    if ctype is dict:
+    if ctype is dict and _is_safe_key(key):
         try:
             return container.get(key)
         except TypeError:
             return None
-    if (ctype is list or ctype is tuple) and isinstance(key, int):
+    if (ctype is list or ctype is tuple) and type(key) is int:
         try:
             return container[key]
         except IndexError:
             return None
+    return None
+
+
+def _defining_class_for_attr(obj: Any, attr: str) -> type | None:
+    """If instance *obj* resolves *attr* from a mutable class in its MRO, return that class."""
+    if isinstance(obj, type):
+        return None
+    try:
+        obj_dict = object.__getattribute__(obj, "__dict__")
+        if isinstance(obj_dict, dict) and attr in obj_dict:
+            return None
+    except AttributeError:
+        pass
+    for cls in type(obj).__mro__:
+        if cls is object:
+            break
+        if attr in cls.__dict__:
+            # Builtin C types cannot be mutated via STORE_ATTR; skip them.
+            if cls.__module__ == "builtins":
+                return None
+            return cls
     return None
 
 
@@ -1056,7 +1111,7 @@ def _call_might_report_access(shadow: ShadowStack, argc: int, opname: str = "CAL
         if item_type is type and item in _CONTAINER_CONSTRUCTORS:
             return True
 
-        if item_type is _WRAPPER_DESCRIPTOR_TYPE:
+        if item_type is _WRAPPER_DESCRIPTOR_TYPE or item_type is _METHOD_DESCRIPTOR_TYPE:
             objclass = getattr(item, "__objclass__", None)
             if objclass is not None and not issubclass(objclass, _IMMUTABLE_TYPES):
                 return True
@@ -1159,6 +1214,8 @@ def _process_opcode(
     elock = scheduler._engine_lock
     recorder = scheduler.trace_recorder
     sids = scheduler._stable_ids
+    _observer_tls._last_step_receiver = None
+    _track_dunder = getattr(scheduler, "_track_dunder_dict_accesses", False)
 
     if op == "RESUME" and instr_arg == 0 and not shadow.stack:
         source_name = _untraced_genexpr_source_name(code)
@@ -1275,16 +1332,16 @@ def _process_opcode(
     elif op == "LOAD_ATTR":
         obj = shadow.pop()
         attr = instr_argval
+        _observer_tls._last_step_receiver = obj
         if obj is None:
             _report_attr_access(engine, execution, thread_id, _UNKNOWN_OBJECT_SENTINEL, attr, elock, sids, "read")
         elif not isinstance(obj, _SUPPRESSED_IO_TYPES):
-            _report_attr_access(engine, execution, thread_id, obj, attr, elock, sids, "read")
-        if getattr(scheduler, "_track_dunder_dict_accesses", False) and obj is not None:
-            try:
-                _obj_dict = object.__getattribute__(obj, "__dict__")
-                _report_access(engine, execution, thread_id, _obj_dict, attr, elock, sids, "read")
-            except AttributeError:
-                pass
+            _report_attr_access(
+                engine, execution, thread_id, obj, attr, elock, sids, "read", track_dunder_dict=_track_dunder
+            )
+            _owner_cls = _defining_class_for_attr(obj, attr)
+            if _owner_cls is not None:
+                _report_attr_access(engine, execution, thread_id, _owner_cls, attr, elock, sids, "read")
         if recorder is not None and obj is not None:
             recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name=attr, obj=obj)
         if obj is not None:
@@ -1308,18 +1365,15 @@ def _process_opcode(
     elif op == "STORE_ATTR":
         obj = shadow.pop()  # TOS = object
         _val = shadow.pop()  # TOS1 = value
+        _observer_tls._last_step_receiver = obj
         if obj is None:
             _report_attr_access(
                 engine, execution, thread_id, _UNKNOWN_OBJECT_SENTINEL, instr_argval, elock, sids, "write"
             )
         elif not isinstance(obj, _SUPPRESSED_IO_TYPES):
-            _report_attr_access(engine, execution, thread_id, obj, instr_argval, elock, sids, "write")
-        if getattr(scheduler, "_track_dunder_dict_accesses", False) and obj is not None:
-            try:
-                _obj_dict = object.__getattribute__(obj, "__dict__")
-                _report_access(engine, execution, thread_id, _obj_dict, instr_argval, elock, sids, "write")
-            except AttributeError:
-                pass
+            _report_attr_access(
+                engine, execution, thread_id, obj, instr_argval, elock, sids, "write", track_dunder_dict=_track_dunder
+            )
         if recorder is not None and obj is not None:
             recorder.record(thread_id, frame, opcode=op, access_type="write", attr_name=instr_argval, obj=obj)
 
@@ -1380,6 +1434,7 @@ def _process_opcode(
             elock,
             sids,
             "write",
+            track_dunder_dict=_track_dunder,
         )
         if recorder is not None and obj is not None:
             recorder.record(thread_id, frame, opcode=op, access_type="write", attr_name=instr_argval, obj=obj)
@@ -1425,7 +1480,9 @@ def _process_opcode(
             # When key is None (shadow stack lost a computed key like d[str("a")] = 1
             # or lst[int(0)] = 1) or a slice, upgrade container-level "__cmethods__"
             # to a strong write so it conflicts with other STORE_SUBSCR writes.
-            _cm_kind: _AccessKind = "write" if (key is None or isinstance(key, slice)) else "weak_write"
+            _cm_kind: _AccessKind = (
+                "write" if (key is None or type(key) is slice or not _is_safe_key(key)) else "weak_write"
+            )
             _report_access(engine, execution, thread_id, container, "__cmethods__", elock, sids, _cm_kind)
         if recorder is not None and container is not None:
             recorder.record(thread_id, frame, opcode=op, access_type="write", attr_name=str(_kname), obj=container)
@@ -1771,7 +1828,17 @@ def _process_opcode(
                     elif not isinstance(_pt_target, _IMMUTABLE_TYPES):
                         if _is_attr_pt:
                             if isinstance(_raw, str):
-                                _report_attr_access(engine, execution, thread_id, _pt_target, _raw, elock, sids, _pt_rw)
+                                _report_attr_access(
+                                    engine,
+                                    execution,
+                                    thread_id,
+                                    _pt_target,
+                                    _raw,
+                                    elock,
+                                    sids,
+                                    _pt_rw,
+                                    track_dunder_dict=_track_dunder,
+                                )
                             else:
                                 # Computed attribute name: report strong read/write on
                                 # (target, "__attrs__") so it conflicts with every named
@@ -1779,9 +1846,31 @@ def _process_opcode(
                                 _report_access(
                                     engine, execution, thread_id, _pt_target, "__attrs__", elock, sids, _pt_rw
                                 )
+                                if _track_dunder:
+                                    try:
+                                        _pt_dict = object.__getattribute__(_pt_target, "__dict__")
+                                        _report_access(
+                                            engine, execution, thread_id, _pt_dict, "__cmethods__", elock, sids, _pt_rw
+                                        )
+                                    except AttributeError:
+                                        pass
                         else:
-                            _pt_attr: Any = _raw if isinstance(_raw, str) else "__cmethods__"
+                            _pt_attr: Any = (
+                                _subscript_key_name(_raw, _pt_target) if _raw is not None else "__cmethods__"
+                            )
                             _report_access(engine, execution, thread_id, _pt_target, _pt_attr, elock, sids, _pt_rw)
+                            _pt_cm_kind: _AccessKind = (
+                                "read"
+                                if _pt_rw == "read"
+                                else (
+                                    "write"
+                                    if (_raw is None or type(_raw) is slice or not _is_safe_key(_raw))
+                                    else "weak_write"
+                                )
+                            )
+                            _report_access(
+                                engine, execution, thread_id, _pt_target, "__cmethods__", elock, sids, _pt_cm_kind
+                            )
                 break
 
             # --- Strategy 2: Bound C methods ---
@@ -1798,6 +1887,24 @@ def _process_opcode(
                             _constructor_source = self_obj
                     else:
                         _report_access(engine, execution, thread_id, self_obj, "__cmethods__", elock, sids, "write")
+                    # Also track reads of any mutable container arguments passed to
+                    # C methods (e.g. ``dict.update(src)``, ``list.extend(src)``).
+                    if _ex_unknown:
+                        _report_access(
+                            engine, execution, thread_id, _UNKNOWN_OBJECT_SENTINEL, "__cmethods__", elock, sids, "read"
+                        )
+                    else:
+                        _cm_argc = len(_ex_args) if _ex_args is not None else eff_argc
+                        for _ai in range(_cm_argc):
+                            _has_ma, _ma = _get_call_pos_arg(_ai)
+                            if (
+                                _has_ma
+                                and _ma is not None
+                                and _ma is not self_obj
+                                and not isinstance(_ma, _IMMUTABLE_TYPES)
+                                and not isinstance(_ma, _SUPPRESSED_IO_TYPES)
+                            ):
+                                _report_access(engine, execution, thread_id, _ma, "__cmethods__", elock, sids, "read")
                     break
                 if self_obj is not None:
                     method_name = getattr(item, "__name__", None)
@@ -1837,8 +1944,8 @@ def _process_opcode(
                             _constructor_source = _c_arg
                 break
 
-            # --- Strategy 3: Wrapper descriptors (unbound C type methods) ---
-            if item_type is _WRAPPER_DESCRIPTOR_TYPE:
+            # --- Strategy 3: Wrapper & method descriptors (unbound C type methods) ---
+            if item_type is _WRAPPER_DESCRIPTOR_TYPE or item_type is _METHOD_DESCRIPTOR_TYPE:
                 objclass = getattr(item, "__objclass__", None)
                 if objclass is not None and not issubclass(objclass, _IMMUTABLE_TYPES):
                     method_name = getattr(item, "__name__", None)
@@ -1858,6 +1965,17 @@ def _process_opcode(
                     _has_wd, _wd_target = _get_call_pos_arg(0)
                     if _has_wd and _wd_target is not None and not isinstance(_wd_target, _IMMUTABLE_TYPES):
                         _report_access(engine, execution, thread_id, _wd_target, "__cmethods__", elock, sids, _wd_kind)
+                        _wd_argc = len(_ex_args) if _ex_args is not None else eff_argc
+                        for _ai in range(1, _wd_argc):
+                            _has_ma, _ma = _get_call_pos_arg(_ai)
+                            if (
+                                _has_ma
+                                and _ma is not None
+                                and _ma is not _wd_target
+                                and not isinstance(_ma, _IMMUTABLE_TYPES)
+                                and not isinstance(_ma, _SUPPRESSED_IO_TYPES)
+                            ):
+                                _report_access(engine, execution, thread_id, _ma, "__cmethods__", elock, sids, "read")
                 break
 
         if precomputed_effect is not None:

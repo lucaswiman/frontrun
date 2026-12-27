@@ -173,6 +173,7 @@ _DEFAULT_FILTER = TraceFilter()
 
 _active_filter_lock = real_lock()
 _active_filter: TraceFilter | None = None
+_active_filter_stack: list[tuple[object, TraceFilter]] = []
 
 
 def set_active_trace_filter(filt: TraceFilter | None) -> None:
@@ -187,22 +188,29 @@ def set_active_trace_filter(filt: TraceFilter | None) -> None:
 
 def get_active_trace_filter() -> TraceFilter:
     """Return the currently active trace filter."""
+    if _active_filter_stack:
+        return _active_filter_stack[-1][1]
     return _active_filter or _DEFAULT_FILTER
 
 
 @contextmanager
 def trace_filter_scope(trace_packages: Sequence[str] | None) -> Generator[None, None, None]:
-    """Temporarily override the process-wide filter, preserving its caller's filter."""
+    """Temporarily override the process-wide filter without leaking on overlapping exit."""
     if trace_packages is None:
         yield
         return
+    token = object()
+    filt = TraceFilter(trace_packages)
     with _active_filter_lock:
-        previous = _active_filter
-    set_active_trace_filter(TraceFilter(trace_packages))
+        _active_filter_stack.append((token, filt))
     try:
         yield
     finally:
-        set_active_trace_filter(previous)
+        with _active_filter_lock:
+            for idx in range(len(_active_filter_stack) - 1, -1, -1):
+                if _active_filter_stack[idx][0] is token:
+                    _active_filter_stack.pop(idx)
+                    break
 
 
 def should_trace_file(filename: str) -> bool:

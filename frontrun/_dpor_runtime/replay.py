@@ -139,7 +139,7 @@ def _run_dpor_schedule(
     return state
 
 
-def _reproduce_dpor_counterexample(
+def _reproduce_dpor_counterexample_with_status(
     *,
     schedule_list: list[int],
     setup: Callable[[], T],
@@ -154,17 +154,8 @@ def _reproduce_dpor_counterexample(
     patch_sleep: bool = True,
     access_schedule: list[tuple[int, str, str]] | None = None,
     clock: str = "real",
-) -> tuple[int, int]:
-    """Measure how often a DPOR counterexample reproduces under the DPOR runner.
-
-    Reproduction runs with the same IO interception (SQL, Redis) as
-    exploration so that the replay scheduler can enforce interleavings at
-    IO boundaries, not just bytecode boundaries.
-
-    When *io_schedule* is provided, replay is anchored to explicit I/O
-    boundaries (defect #16) so state-dependent opcode paths do not
-    desynchronise the schedule.
-    """
+) -> tuple[int, int, bool]:
+    """Like :func:`_reproduce_dpor_counterexample`, also returning ``timed_out``."""
     from frontrun._cooperative import patch_sleep as _patch_sleep
     from frontrun._preload_io import _set_preload_pipe_fd
     from frontrun._redis_client import patch_redis, set_redis_replay_mode, unpatch_redis
@@ -172,7 +163,7 @@ def _reproduce_dpor_counterexample(
     from frontrun._threaded_runner import instrumentation_scope
 
     if reproduce_on_failure <= 0:
-        return 0, 0
+        return 0, 0, False
 
     if detect_io:
         _set_preload_pipe_fd(-1)
@@ -184,6 +175,7 @@ def _reproduce_dpor_counterexample(
         set_redis_replay_mode(True)
     successes = 0
     attempts = 0
+    timed_out = False
     clock_config = ClockConfig(mode=validate_clock(clock))
     try:
         with instrumentation_scope(
@@ -213,11 +205,6 @@ def _reproduce_dpor_counterexample(
                         virtual_clock=replay_clock,
                     )
                     if invariant is not None:
-                        # Use check_invariant so assert-style invariants (which
-                        # raise AssertionError) are scored as failures, matching
-                        # exploration (explore.py) and the async reproduction path.
-                        # The enclosing instrumentation_scope keeps time.sleep
-                        # patched consistently with replay_clock.
                         with clock_scope(replay_clock):
                             inv_failed, _ = check_invariant(invariant, replay_state)
                 except DeadlockError:
@@ -225,16 +212,12 @@ def _reproduce_dpor_counterexample(
                 except TimeoutError:
                     # Python threads cannot be killed safely.  A timed-out replay
                     # poisons the in-process harness, so never launch another
-                    # attempt after it.
+                    # attempt (or further exploration executions) after it.
+                    timed_out = True
                     break
                 except _WorkerExecutionError:
                     continue  # user worker crash during replay — not a reproduction
                 except _ReplayDesyncError:
-                    # The IO-anchored replay diverged from the recorded I/O order in
-                    # a way its tolerance rules can't reconcile.  That is an expected
-                    # imperfect-replay condition, not a reproduction — absorb it so
-                    # the best-effort reproduction step never crashes exploration or
-                    # discards the counterexample already recorded on ``result``.
                     continue
                 if is_reproduction_run(
                     deadlocked=deadlocked, has_invariant=invariant is not None, invariant_failed=inv_failed
@@ -245,4 +228,39 @@ def _reproduce_dpor_counterexample(
         if detect_io:
             set_redis_replay_mode(False)
             set_lock_timeout(_prev_lt)
+    return attempts, successes, timed_out
+
+
+def _reproduce_dpor_counterexample(
+    *,
+    schedule_list: list[int],
+    setup: Callable[[], T],
+    threads: list[Callable[[T], None]],
+    timeout_per_run: float,
+    deadlock_timeout: float,
+    reproduce_on_failure: int,
+    lock_timeout: int | None,
+    invariant: Callable[[T], bool] | None = None,
+    detect_io: bool = True,
+    io_schedule: list[tuple[int, str]] | None = None,
+    patch_sleep: bool = True,
+    access_schedule: list[tuple[int, str, str]] | None = None,
+    clock: str = "real",
+) -> tuple[int, int]:
+    """Measure how often a DPOR counterexample reproduces under the DPOR runner."""
+    attempts, successes, _ = _reproduce_dpor_counterexample_with_status(
+        schedule_list=schedule_list,
+        setup=setup,
+        threads=threads,
+        timeout_per_run=timeout_per_run,
+        deadlock_timeout=deadlock_timeout,
+        reproduce_on_failure=reproduce_on_failure,
+        lock_timeout=lock_timeout,
+        invariant=invariant,
+        detect_io=detect_io,
+        io_schedule=io_schedule,
+        patch_sleep=patch_sleep,
+        access_schedule=access_schedule,
+        clock=clock,
+    )
     return attempts, successes

@@ -25,7 +25,7 @@ use libc::{
     c_int, c_void, iovec, msghdr, size_t, sockaddr, socklen_t, ssize_t, AF_INET, AF_INET6, AF_UNIX,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 mod sql_extract;
@@ -51,14 +51,14 @@ static FORKED_CHILD: AtomicBool = AtomicBool::new(false);
 /// Pipe write fd (`-2` = uninitialized, `-1` = disabled, `>= 0` = active fd).
 static PIPE_FD: AtomicI32 = AtomicI32::new(-2);
 
+/// Monotonic pipe generation bumped on every `frontrun_io_set_pipe_fd` call so
+/// a stalled writer that acquires `PIPE_WRITE_LOCK` after shutdown (or after a
+/// new dispatcher reused the same fd number) never writes into a reused fd.
+static PIPE_GEN: AtomicU64 = AtomicU64::new(0);
+
 /// Pipe read fd excluded from interception so Python's reader thread never
 /// recurses into `FD_MAP` while draining events.
 static PIPE_READ_FD: AtomicI32 = AtomicI32::new(-1);
-
-/// Count of threads currently inside `write_to_fd(pipe_fd, ...)`.
-/// `frontrun_io_set_pipe_fd(-1)` waits for this to reach zero before returning
-/// so Python can safely `os.close(write_fd)` without a TOCTOU fd-reuse race.
-static ACTIVE_PIPE_WRITERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Serializes writes to the event pipe so lines exceeding `PIPE_BUF` (4096 B on
 /// Linux, 512 B on macOS) or split across partial `write()` calls never
@@ -109,8 +109,31 @@ unsafe fn init_pipe_fd_from_env() {
 
 unsafe extern "C" fn after_fork_child() {
     FORKED_CHILD.store(true, Ordering::Release);
-    PIPE_FD.store(-1, Ordering::Release);
-    PIPE_READ_FD.store(-1, Ordering::Release);
+    PIPE_GEN.fetch_add(1, Ordering::AcqRel);
+    let wfd = PIPE_FD.swap(-1, Ordering::AcqRel);
+    let rfd = PIPE_READ_FD.swap(-1, Ordering::AcqRel);
+    // Async-signal-safe: close inherited pipe ends so a forked child cannot
+    // hold the parent's pipe write end open and block parent EOF/shutdown.
+    if wfd >= 0 {
+        #[cfg(target_os = "macos")]
+        let _ = raw_syscall::close(wfd);
+        #[cfg(not(target_os = "macos"))]
+        if let Some(real_close) = linux_symbols::close() {
+            let _ = real_close(wfd);
+        } else {
+            let _ = libc::close(wfd);
+        }
+    }
+    if rfd >= 0 && rfd != wfd {
+        #[cfg(target_os = "macos")]
+        let _ = raw_syscall::close(rfd);
+        #[cfg(not(target_os = "macos"))]
+        if let Some(real_close) = linux_symbols::close() {
+            let _ = real_close(rfd);
+        } else {
+            let _ = libc::close(rfd);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -491,9 +514,12 @@ enum FdEntry {
     Ignored,
 }
 
+const MAX_FD_GENERATIONS: usize = 4096;
+
 struct FdMap {
     map: HashMap<c_int, FdEntry>,
     generations: HashMap<c_int, u64>,
+    global_epoch: u64,
 }
 
 impl FdMap {
@@ -501,20 +527,22 @@ impl FdMap {
         FdMap {
             map: HashMap::new(),
             generations: HashMap::new(),
+            global_epoch: 0,
         }
     }
 
-    fn generation(&self, fd: c_int) -> u64 {
-        self.generations.get(&fd).copied().unwrap_or(0)
+    fn generation(&self, fd: c_int) -> (u64, u64) {
+        (self.global_epoch, self.generations.get(&fd).copied().unwrap_or(0))
     }
 
+    #[allow(dead_code)]
     fn insert(&mut self, fd: c_int, entry: FdEntry) {
         self.map.insert(fd, entry);
         FD_MAP_NONEMPTY.store(true, Ordering::Relaxed);
     }
 
     /// Insert `entry` only if `fd` has not been closed/reassigned since `expected_gen`.
-    fn insert_if_gen(&mut self, fd: c_int, expected_gen: u64, entry: FdEntry) {
+    fn insert_if_gen(&mut self, fd: c_int, expected_gen: (u64, u64), entry: FdEntry) {
         if self.generation(fd) == expected_gen {
             self.map.insert(fd, entry);
             FD_MAP_NONEMPTY.store(true, Ordering::Relaxed);
@@ -526,9 +554,14 @@ impl FdMap {
     }
 
     fn remove(&mut self, fd: c_int) -> Option<FdEntry> {
-        let gen = self.generations.entry(fd).or_insert(0);
-        *gen = gen.wrapping_add(1);
         let removed = self.map.remove(&fd);
+        if self.generations.len() >= MAX_FD_GENERATIONS && !self.generations.contains_key(&fd) {
+            self.global_epoch = self.global_epoch.wrapping_add(1);
+            self.generations.clear();
+        } else {
+            let gen = self.generations.entry(fd).or_insert(0);
+            *gen = gen.wrapping_add(1);
+        }
         if self.map.is_empty() {
             FD_MAP_NONEMPTY.store(false, Ordering::Relaxed);
         }
@@ -536,24 +569,24 @@ impl FdMap {
     }
 
     fn remove_range(&mut self, first: u32, last: u32) {
+        // Bump global_epoch unconditionally so concurrent uncached lookups for
+        // descriptors in `[first, last]` cannot insert stale resolutions after
+        // `close_range` completes.
+        self.global_epoch = self.global_epoch.wrapping_add(1);
+        self.generations.clear();
         if self.map.is_empty() {
             return;
         }
-        let to_remove: Vec<c_int> = self
-            .map
-            .keys()
-            .copied()
-            .filter(|&fd| fd >= 0 && (fd as u32) >= first && (fd as u32) <= last)
-            .collect();
-        for fd in to_remove {
-            self.remove(fd);
+        self.map
+            .retain(|&fd, _| !(fd >= 0 && (fd as u32) >= first && (fd as u32) <= last));
+        if self.map.is_empty() {
+            FD_MAP_NONEMPTY.store(false, Ordering::Relaxed);
         }
     }
 
     fn clear(&mut self) {
-        for gen in self.generations.values_mut() {
-            *gen = gen.wrapping_add(1);
-        }
+        self.global_epoch = self.global_epoch.wrapping_add(1);
+        self.generations.clear();
         self.map.clear();
         FD_MAP_NONEMPTY.store(false, Ordering::Relaxed);
     }
@@ -567,34 +600,27 @@ static FD_MAP: LazyLock<Mutex<FdMap>> = LazyLock::new(|| Mutex::new(FdMap::new()
 
 /// Directly set (or reset) the pipe fd used for event transport.
 ///
-/// Pass `-1` to disable pipe transport. When disabling, waits for any in-flight
-/// `write_to_fd` calls to finish so Python can safely close the write fd without
-/// racing a concurrent writer into a reused fd number.
-fn wait_for_active_pipe_writers() {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    while ACTIVE_PIPE_WRITERS.load(Ordering::Acquire) > 0 {
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::yield_now();
-    }
-}
-
+/// Pass `-1` to disable pipe transport. Acquiring and releasing
+/// `PIPE_WRITE_LOCK` after bumping `PIPE_GEN` and storing `PIPE_FD = -1`
+/// establishes an exact mutex barrier: every writer already holding
+/// `PIPE_WRITE_LOCK` finishes before this returns, and any stalled writer that
+/// acquires `PIPE_WRITE_LOCK` later sees the changed `(PIPE_GEN, PIPE_FD)` and
+/// aborts without writing to a closed/reused descriptor.
 #[no_mangle]
 pub extern "C" fn frontrun_io_set_pipe_fd(fd: c_int) {
+    PIPE_GEN.fetch_add(1, Ordering::AcqRel);
+    PIPE_FD.store(-1, Ordering::Release);
+    {
+        let _barrier = PIPE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    }
     if fd >= 0 {
-        // Disable any prior fd and wait for in-flight writers before switching.
-        PIPE_FD.store(-1, Ordering::Release);
-        wait_for_active_pipe_writers();
         // Clear any stale negative/positive entries cached before enabling.
         if let Some(_guard) = ReentrancyGuard::enter() {
             let mut map = FD_MAP.lock().unwrap_or_else(|e| e.into_inner());
             map.clear();
         }
+        PIPE_GEN.fetch_add(1, Ordering::AcqRel);
         PIPE_FD.store(fd, Ordering::Release);
-    } else {
-        PIPE_FD.store(-1, Ordering::Release);
-        wait_for_active_pipe_writers();
     }
 }
 
@@ -627,8 +653,7 @@ unsafe fn write_one(fd: c_int, buf: &[u8]) -> ssize_t {
     }
 }
 
-fn write_to_fd(fd: c_int, buf: &[u8]) {
-    let _write_guard = PIPE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+fn write_to_fd_locked(fd: c_int, buf: &[u8]) {
     let mut written: usize = 0;
     while written < buf.len() {
         let n = unsafe { write_one(fd, &buf[written..]) };
@@ -645,6 +670,20 @@ fn write_to_fd(fd: c_int, buf: &[u8]) {
         }
         break;
     }
+}
+
+#[cfg(test)]
+fn write_to_fd(fd: c_int, buf: &[u8]) {
+    let _write_guard = PIPE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write_to_fd_locked(fd, buf);
+}
+
+fn write_pipe_record(expected_fd: c_int, expected_gen: u64, buf: &[u8]) {
+    let _write_guard = PIPE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if PIPE_GEN.load(Ordering::Acquire) != expected_gen || PIPE_FD.load(Ordering::Acquire) != expected_fd {
+        return;
+    }
+    write_to_fd_locked(expected_fd, buf);
 }
 
 // ---------------------------------------------------------------------------
@@ -693,27 +732,43 @@ fn report_fd_io(fd: c_int, kind: &str) {
 /// Cap PostgreSQL wire-query inspection to 64 KiB to avoid scanning huge buffers.
 const MAX_PG_INSPECT_BYTES: usize = 64 * 1024;
 
-/// Try to extract SQL from a PostgreSQL wire-protocol `send()` buffer.
-/// Reports a `sql_write` event if SQL is found, otherwise falls back
-/// to the standard `report_fd_io(fd, "write")` path.
+/// Copy up to `MAX_PG_INSPECT_BYTES` from a caller `send()` buffer using
+/// relaxed atomic byte loads so we never create an immutable `&[u8]` aliasing
+/// a concurrently mutated Python `bytearray` buffer.
 ///
 /// # Safety
-/// `buf` must point to at least `len` valid bytes (when non-null and `len > 0`).
-unsafe fn report_send_buf(fd: c_int, buf: *const c_void, len: size_t) {
+/// `buf` must be valid for `len` bytes for the duration of the copy.
+unsafe fn snapshot_send_prefix(buf: *const c_void, len: size_t) -> Option<Vec<u8>> {
+    if buf.is_null() || len == 0 || len > MAX_PG_INSPECT_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(len);
+    let base = buf as *const AtomicU8;
+    for i in 0..len {
+        out.push((*base.add(i)).load(Ordering::Relaxed));
+    }
+    Some(out)
+}
+
+/// Try to extract SQL from a snapshotted PostgreSQL wire-protocol `send()` buffer.
+/// Reports a `sql_write` event if SQL is found, otherwise falls back
+/// to the standard `report_fd_io(fd, "write")` path.
+fn report_send_snapshot(fd: c_int, snapshot: Option<&[u8]>) {
     let _guard = match ReentrancyGuard::enter() {
         Some(g) => g,
         None => return,
     };
     let _errno = ErrnoGuard::save();
 
-    if !buf.is_null() && len > 0 && len <= MAX_PG_INSPECT_BYTES {
-        let buf_slice = std::slice::from_raw_parts(buf as *const u8, len);
-        let queries = sql_extract::extract_pg_queries(buf_slice);
-        if !queries.is_empty() {
-            for sql in queries {
-                log_event("sql_write", sql, fd);
+    if let Some(buf_slice) = snapshot {
+        if !buf_slice.is_empty() {
+            let queries = sql_extract::extract_pg_queries(buf_slice);
+            if !queries.is_empty() {
+                for sql in queries {
+                    log_event("sql_write", sql, fd);
+                }
+                return;
             }
-            return;
         }
     }
     if let Some(resource) = get_or_map_fd(fd) {
@@ -743,17 +798,9 @@ fn escape_resource(resource: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn log_event(kind: &str, resource: &str, fd: c_int) {
-    // Register as an active writer BEFORE loading PIPE_FD so
-    // `frontrun_io_set_pipe_fd(-1)` observes us and waits before closing fd.
-    ACTIVE_PIPE_WRITERS.fetch_add(1, Ordering::AcqRel);
-    struct ActiveWriterGuard;
-    impl Drop for ActiveWriterGuard {
-        fn drop(&mut self) {
-            ACTIVE_PIPE_WRITERS.fetch_sub(1, Ordering::Release);
-        }
-    }
-    let _writer_guard = ActiveWriterGuard;
-
+    // Snapshot generation before fd; write_pipe_record rechecks both under
+    // PIPE_WRITE_LOCK so frontrun_io_set_pipe_fd(-1) is an exact barrier.
+    let pipe_gen = PIPE_GEN.load(Ordering::Acquire);
     let pipe_fd = PIPE_FD.load(Ordering::Acquire);
     if pipe_fd < 0 {
         return;
@@ -767,7 +814,7 @@ fn log_event(kind: &str, resource: &str, fd: c_int) {
     let tid = get_tid();
     let escaped = escape_resource(resource);
     let line = format!("{}\t{}\t{}\t{}\t{}\n", kind, escaped, fd, pid, tid);
-    write_to_fd(pipe_fd, line.as_bytes());
+    write_pipe_record(pipe_fd, pipe_gen, line.as_bytes());
 }
 
 // ---------------------------------------------------------------------------
@@ -931,7 +978,7 @@ fn fd_to_file_resource(fd: c_int) -> Option<String> {
 // Shared instrumentation helpers for hooks
 // ---------------------------------------------------------------------------
 
-fn snapshot_fd_gen(fd: c_int) -> Option<u64> {
+fn snapshot_fd_gen(fd: c_int) -> Option<(u64, u64)> {
     if !interception_active() || fd < 0 {
         return None;
     }
@@ -942,7 +989,7 @@ fn snapshot_fd_gen(fd: c_int) -> Option<u64> {
 
 fn handle_connect_result(
     fd: c_int,
-    expected_gen: Option<u64>,
+    expected_gen: Option<(u64, u64)>,
     addr: *const sockaddr,
     addrlen: socklen_t,
     result: c_int,
@@ -988,14 +1035,15 @@ fn handle_sendmsg_pre(fd: c_int, msg: *const msghdr) {
     }
 }
 
-fn handle_recvmsg_post(fd: c_int, result: ssize_t, msg: *mut msghdr) {
+fn handle_recvmsg_post(fd: c_int, result: ssize_t, msg: *mut msghdr, in_namelen: socklen_t) {
     if !interception_active() || result < 0 {
         return;
     }
     if let Some(_guard) = ReentrancyGuard::enter() {
         let _errno = ErrnoGuard::save();
-        if result > 0 && !msg.is_null() {
-            let (name, namelen) = unsafe { ((*msg).msg_name as *const sockaddr, (*msg).msg_namelen) };
+        if !msg.is_null() {
+            let (name, out_namelen) = unsafe { ((*msg).msg_name as *const sockaddr, (*msg).msg_namelen) };
+            let namelen = out_namelen.min(in_namelen);
             if !name.is_null() && namelen > 0 {
                 if let Some(resource) = sockaddr_to_resource(name, namelen) {
                     log_event("read", &resource, fd);
@@ -1027,17 +1075,25 @@ fn handle_sendto_pre(fd: c_int, dest_addr: *const sockaddr, addrlen: socklen_t) 
     }
 }
 
-fn handle_recvfrom_post(fd: c_int, result: ssize_t, src_addr: *mut sockaddr, addrlen: *mut socklen_t) {
+fn handle_recvfrom_post(
+    fd: c_int,
+    result: ssize_t,
+    src_addr: *mut sockaddr,
+    addrlen: *mut socklen_t,
+    in_len: socklen_t,
+) {
     if !interception_active() || result < 0 {
         return;
     }
     if let Some(_guard) = ReentrancyGuard::enter() {
         let _errno = ErrnoGuard::save();
-        if result > 0 && !src_addr.is_null() && !addrlen.is_null() {
-            let len = unsafe { *addrlen };
-            if let Some(resource) = sockaddr_to_resource(src_addr as *const sockaddr, len) {
-                log_event("read", &resource, fd);
-                return;
+        if !src_addr.is_null() && !addrlen.is_null() {
+            let len = unsafe { *addrlen }.min(in_len);
+            if len > 0 {
+                if let Some(resource) = sockaddr_to_resource(src_addr as *const sockaddr, len) {
+                    log_event("read", &resource, fd);
+                    return;
+                }
             }
         }
         if let Some(resource) = get_or_map_fd(fd) {
@@ -1092,10 +1148,17 @@ mod linux_intercept {
             }
         };
 
+        let prefix = if interception_active() {
+            snapshot_send_prefix(buf, len)
+        } else {
+            None
+        };
         let result = real(fd, buf, len, flags);
         if result >= 0 && interception_active() {
             let saved_errno = get_errno();
-            report_send_buf(fd, buf, result as usize);
+            let sent = result as usize;
+            let slice = prefix.as_deref().map(|b| &b[..sent.min(b.len())]);
+            report_send_snapshot(fd, slice);
             set_errno(saved_errno);
         }
         result
@@ -1208,8 +1271,9 @@ mod linux_intercept {
             return real(fd, buf, len, flags, src_addr, addrlen);
         }
 
+        let in_len = if !addrlen.is_null() { *addrlen } else { 0 };
         let result = real(fd, buf, len, flags, src_addr, addrlen);
-        handle_recvfrom_post(fd, result, src_addr, addrlen);
+        handle_recvfrom_post(fd, result, src_addr, addrlen, in_len);
         result
     }
 
@@ -1223,8 +1287,9 @@ mod linux_intercept {
             }
         };
 
+        let in_namelen = if !msg.is_null() { (*msg).msg_namelen } else { 0 };
         let result = real(fd, msg, flags);
-        handle_recvmsg_post(fd, result, msg);
+        handle_recvmsg_post(fd, result, msg, in_namelen);
         result
     }
 
@@ -1270,6 +1335,10 @@ mod linux_intercept {
             }
         };
 
+        // Invalidate BEFORE real close so a concurrent open() reusing `fd`
+        // cannot hit a stale cached entry, and bump again AFTER real close to
+        // reject any concurrent uncached lookup that resolved the old fd.
+        forget_fd(fd);
         let result = real(fd);
         let saved_errno = get_errno();
         forget_fd(fd);
@@ -1287,8 +1356,16 @@ mod linux_intercept {
             }
         };
 
+        let closing = (flags & libc::CLOSE_RANGE_CLOEXEC as c_int) == 0;
+        if closing && should_maintain_fd_map() {
+            if let Some(_guard) = ReentrancyGuard::enter() {
+                let _errno = ErrnoGuard::save();
+                let mut map = FD_MAP.lock().unwrap_or_else(|e| e.into_inner());
+                map.remove_range(first, last);
+            }
+        }
         let result = real(first, last, flags);
-        if result == 0 && (flags & libc::CLOSE_RANGE_CLOEXEC as c_int) == 0 && should_maintain_fd_map() {
+        if result == 0 && closing && should_maintain_fd_map() {
             if let Some(_guard) = ReentrancyGuard::enter() {
                 let _errno = ErrnoGuard::save();
                 let mut map = FD_MAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -1308,9 +1385,12 @@ mod linux_intercept {
             }
         };
 
+        forget_fd(newfd);
         let result = real(oldfd, newfd);
         if result >= 0 {
+            let saved_errno = get_errno();
             forget_fd(newfd);
+            set_errno(saved_errno);
         }
         result
     }
@@ -1325,9 +1405,12 @@ mod linux_intercept {
             }
         };
 
+        forget_fd(newfd);
         let result = real(oldfd, newfd, flags);
         if result >= 0 {
+            let saved_errno = get_errno();
             forget_fd(newfd);
+            set_errno(saved_errno);
         }
         result
     }
@@ -1369,10 +1452,17 @@ mod macos_intercept {
         len: size_t,
         flags: c_int,
     ) -> ssize_t {
+        let prefix = if interception_active() {
+            snapshot_send_prefix(buf, len)
+        } else {
+            None
+        };
         let result = raw_syscall::send(fd, buf, len, flags);
         if result >= 0 && interception_active() {
             let saved_errno = get_errno();
-            report_send_buf(fd, buf, result as usize);
+            let sent = result as usize;
+            let slice = prefix.as_deref().map(|b| &b[..sent.min(b.len())]);
+            report_send_snapshot(fd, slice);
             set_errno(saved_errno);
         }
         result
@@ -1441,15 +1531,17 @@ mod macos_intercept {
             }
             return raw_syscall::recvfrom(fd, buf, len, flags, src_addr, addrlen);
         }
+        let in_len = if !addrlen.is_null() { *addrlen } else { 0 };
         let result = raw_syscall::recvfrom(fd, buf, len, flags, src_addr, addrlen);
-        handle_recvfrom_post(fd, result, src_addr, addrlen);
+        handle_recvfrom_post(fd, result, src_addr, addrlen, in_len);
         result
     }
 
     #[no_mangle]
     pub unsafe extern "C" fn frontrun_recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t {
+        let in_namelen = if !msg.is_null() { (*msg).msg_namelen } else { 0 };
         let result = raw_syscall::recvmsg(fd, msg, flags);
-        handle_recvmsg_post(fd, result, msg);
+        handle_recvmsg_post(fd, result, msg, in_namelen);
         result
     }
 
@@ -1471,6 +1563,7 @@ mod macos_intercept {
 
     #[no_mangle]
     pub unsafe extern "C" fn frontrun_close(fd: c_int) -> c_int {
+        forget_fd(fd);
         let result = raw_syscall::close(fd);
         let saved_errno = get_errno();
         forget_fd(fd);
@@ -1480,9 +1573,12 @@ mod macos_intercept {
 
     #[no_mangle]
     pub unsafe extern "C" fn frontrun_dup2(oldfd: c_int, newfd: c_int) -> c_int {
+        forget_fd(newfd);
         let result = raw_syscall::dup2(oldfd, newfd);
         if result >= 0 {
+            let saved_errno = get_errno();
             forget_fd(newfd);
+            set_errno(saved_errno);
         }
         result
     }

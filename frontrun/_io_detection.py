@@ -19,6 +19,7 @@ import io
 import ipaddress
 import os
 import socket
+import sys
 import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -43,13 +44,26 @@ _dpor_scheduler_var: contextvars.ContextVar[Any] = contextvars.ContextVar("_dpor
 _dpor_thread_id_var: contextvars.ContextVar[Any] = contextvars.ContextVar("_dpor_thread_id_var", default=_UNSET)
 
 # SQL and Redis interceptors replace coarse socket events with higher-level
-# table/key accesses. This state is task-local so one async task cannot hide an
-# unrelated sibling's socket I/O while it awaits a database operation. Keep the
-# originating thread identity too: free-threaded Python builds inherit context
-# into newly spawned threads by default, but suppression must not follow them.
-_endpoint_io_suppression_state: contextvars.ContextVar[tuple[int, int] | None] = contextvars.ContextVar(
+# table/key accesses. This state is scoped to both originating thread identity
+# AND asyncio Task identity so neither spawned free-threaded child threads nor
+# child asyncio tasks created inside a suppression scope inherit suppression.
+_endpoint_io_suppression_state: contextvars.ContextVar[tuple[int, int | None, int] | None] = contextvars.ContextVar(
     "_endpoint_io_suppression_state", default=None
 )
+
+
+def _current_suppression_owner() -> tuple[int, int | None]:
+    thread_ident = threading.get_ident()
+    task_id: int | None = None
+    asyncio_mod = sys.modules.get("asyncio")
+    if asyncio_mod is not None:
+        try:
+            task = asyncio_mod.current_task()
+        except RuntimeError:
+            task = None
+        if task is not None:
+            task_id = id(task)
+    return thread_ident, task_id
 
 
 class EndpointIOSuppression:
@@ -67,10 +81,10 @@ class EndpointIOSuppression:
 
     @contextmanager
     def scope(self, *, suppress_native_tid: bool = True) -> Generator[None]:
-        thread_ident = threading.get_ident()
+        thread_ident, task_id = _current_suppression_owner()
         state = _endpoint_io_suppression_state.get()
-        depth = state[1] if state is not None and state[0] == thread_ident else 0
-        token = _endpoint_io_suppression_state.set((thread_ident, depth + 1))
+        depth = state[2] if state is not None and state[0] == thread_ident and state[1] == task_id else 0
+        token = _endpoint_io_suppression_state.set((thread_ident, task_id, depth + 1))
         tid_added = False
         tid = 0
         try:
@@ -100,7 +114,10 @@ class EndpointIOSuppression:
 def is_endpoint_io_suppressed() -> bool:
     """Return whether this thread or asyncio task is in a high-level I/O call."""
     state = _endpoint_io_suppression_state.get()
-    return state is not None and state[0] == threading.get_ident() and state[1] > 0
+    if state is None or state[2] <= 0:
+        return False
+    thread_ident, task_id = _current_suppression_owner()
+    return state[0] == thread_ident and state[1] == task_id
 
 
 # Callback signature: (resource_id: str, kind: str) -> None
@@ -406,20 +423,21 @@ _real_socket_recvmsg = getattr(socket.socket, "recvmsg", None)
 _real_socket_recvmsg_into = getattr(socket.socket, "recvmsg_into", None)
 
 
-def _emit_socket_io(resource_id: str | None, kind: str) -> None:
-    """Report a resolved socket resource ID to the per-thread reporter."""
-    if resource_id is None:
-        return
+def _active_socket_reporter() -> IOReporter | None:
+    """Return the active I/O reporter unless socket endpoint I/O is suppressed."""
     if is_endpoint_io_suppressed():
-        return
-    reporter = get_io_reporter()
-    if reporter is not None:
-        reporter(resource_id, kind)
+        return None
+    return get_io_reporter()
 
 
 def _report_socket_io(sock: socket.socket, kind: str) -> None:
     """Report a socket I/O event to the per-thread reporter, if installed."""
-    _emit_socket_io(_socket_resource_id(sock), kind)
+    reporter = _active_socket_reporter()
+    if reporter is None:
+        return
+    resource_id = _socket_resource_id(sock)
+    if resource_id is not None:
+        reporter(resource_id, kind)
 
 
 def _make_traced_socket_method(
@@ -446,11 +464,17 @@ def _traced_connect(self: socket.socket, *args: Any, **kwargs: Any) -> Any:
     try:
         result = _real_socket_connect(self, *args, **kwargs)
     except BlockingIOError:
-        res_id = _socket_resource_id(self) or (format_socket_peer_resource_id(args[0]) if args else None)
-        _emit_socket_io(res_id, "write")
+        reporter = _active_socket_reporter()
+        if reporter is not None:
+            res_id = _socket_resource_id(self) or (format_socket_peer_resource_id(args[0]) if args else None)
+            if res_id is not None:
+                reporter(res_id, "write")
         raise
-    res_id = _socket_resource_id(self) or (format_socket_peer_resource_id(args[0]) if args else None)
-    _emit_socket_io(res_id, "write")
+    reporter = _active_socket_reporter()
+    if reporter is not None:
+        res_id = _socket_resource_id(self) or (format_socket_peer_resource_id(args[0]) if args else None)
+        if res_id is not None:
+            reporter(res_id, "write")
     return result
 
 
@@ -458,8 +482,11 @@ def _traced_connect_ex(self: socket.socket, *args: Any, **kwargs: Any) -> Any:
     """Traced ``socket.connect_ex`` — reports both immediate and ``EINPROGRESS`` connects."""
     result = _real_socket_connect_ex(self, *args, **kwargs)
     if result in (0, errno.EINPROGRESS, errno.EWOULDBLOCK):
-        res_id = _socket_resource_id(self) or (format_socket_peer_resource_id(args[0]) if args else None)
-        _emit_socket_io(res_id, "write")
+        reporter = _active_socket_reporter()
+        if reporter is not None:
+            res_id = _socket_resource_id(self) or (format_socket_peer_resource_id(args[0]) if args else None)
+            if res_id is not None:
+                reporter(res_id, "write")
     return result
 
 
@@ -467,43 +494,107 @@ _traced_send = _make_traced_socket_method(_real_socket_send, "write")
 _traced_sendall = _make_traced_socket_method(_real_socket_sendall, "write")
 _traced_recv = _make_traced_socket_method(_real_socket_recv, "read")
 _traced_recv_into = _make_traced_socket_method(_real_socket_recv_into, "read")
-_traced_sendmsg = _make_traced_socket_method(_real_socket_sendmsg, "write") if _real_socket_sendmsg else None
-_traced_recvmsg = _make_traced_socket_method(_real_socket_recvmsg, "read") if _real_socket_recvmsg else None
-_traced_recvmsg_into = (
-    _make_traced_socket_method(_real_socket_recvmsg_into, "read") if _real_socket_recvmsg_into else None
-)
+
+
+def _traced_sendmsg_impl(self: socket.socket, *args: Any, **kwargs: Any) -> Any:
+    """Traced ``socket.sendmsg`` — prefers explicit destination address when supplied."""
+    assert _real_socket_sendmsg is not None
+    reporter = _active_socket_reporter()
+    if reporter is not None:
+        explicit_addr = args[3] if len(args) >= 4 else kwargs.get("address")
+        resource_id = _address_resource_id(explicit_addr) if explicit_addr is not None else None
+        if resource_id is None:
+            resource_id = _socket_resource_id(self)
+        if resource_id is not None:
+            reporter(resource_id, "write")
+    return _real_socket_sendmsg(self, *args, **kwargs)
+
+
+def _traced_recvmsg_impl(self: socket.socket, *args: Any, **kwargs: Any) -> Any:
+    """Traced ``socket.recvmsg`` — reports source peer on unconnected sockets."""
+    assert _real_socket_recvmsg is not None
+    reporter = _active_socket_reporter()
+    if reporter is None:
+        return _real_socket_recvmsg(self, *args, **kwargs)
+    resource_id = _socket_resource_id(self)
+    if resource_id is not None:
+        reporter(resource_id, "read")
+        return _real_socket_recvmsg(self, *args, **kwargs)
+    result = _real_socket_recvmsg(self, *args, **kwargs)
+    peer = result[3] if len(result) >= 4 else None
+    peer_id = _address_resource_id(peer)
+    if peer_id is not None:
+        reporter(peer_id, "read")
+    return result
+
+
+def _traced_recvmsg_into_impl(self: socket.socket, *args: Any, **kwargs: Any) -> Any:
+    """Traced ``socket.recvmsg_into`` — reports source peer on unconnected sockets."""
+    assert _real_socket_recvmsg_into is not None
+    reporter = _active_socket_reporter()
+    if reporter is None:
+        return _real_socket_recvmsg_into(self, *args, **kwargs)
+    resource_id = _socket_resource_id(self)
+    if resource_id is not None:
+        reporter(resource_id, "read")
+        return _real_socket_recvmsg_into(self, *args, **kwargs)
+    result = _real_socket_recvmsg_into(self, *args, **kwargs)
+    peer = result[3] if len(result) >= 4 else None
+    peer_id = _address_resource_id(peer)
+    if peer_id is not None:
+        reporter(peer_id, "read")
+    return result
+
+
+_traced_sendmsg = _traced_sendmsg_impl if _real_socket_sendmsg else None
+_traced_recvmsg = _traced_recvmsg_impl if _real_socket_recvmsg else None
+_traced_recvmsg_into = _traced_recvmsg_into_impl if _real_socket_recvmsg_into else None
 
 
 def _traced_sendto(self: socket.socket, *args: Any, **kwargs: Any) -> Any:
-    """Traced ``socket.sendto`` — handles unconnected UDP sockets."""
-    resource_id = _socket_resource_id(self)
-    if resource_id is None and len(args) >= 2:
-        resource_id = _address_resource_id(args[-1])
-    _emit_socket_io(resource_id, "write")
+    """Traced ``socket.sendto`` — prefers explicit destination address even on connected UDP."""
+    reporter = _active_socket_reporter()
+    if reporter is not None:
+        explicit_addr = args[-1] if len(args) >= 2 else kwargs.get("address")
+        resource_id = _address_resource_id(explicit_addr) if explicit_addr is not None else None
+        if resource_id is None:
+            resource_id = _socket_resource_id(self)
+        if resource_id is not None:
+            reporter(resource_id, "write")
     return _real_socket_sendto(self, *args, **kwargs)
 
 
 def _traced_recvfrom(self: socket.socket, *args: Any, **kwargs: Any) -> Any:
     """Traced ``socket.recvfrom`` — handles unconnected UDP sockets."""
+    reporter = _active_socket_reporter()
+    if reporter is None:
+        return _real_socket_recvfrom(self, *args, **kwargs)
     resource_id = _socket_resource_id(self)
     if resource_id is not None:
-        _emit_socket_io(resource_id, "read")
+        reporter(resource_id, "read")
         return _real_socket_recvfrom(self, *args, **kwargs)
     result = _real_socket_recvfrom(self, *args, **kwargs)
     peer = result[1] if len(result) >= 2 else None
-    _emit_socket_io(_address_resource_id(peer), "read")
+    peer_id = _address_resource_id(peer)
+    if peer_id is not None:
+        reporter(peer_id, "read")
     return result
 
 
 def _traced_recvfrom_into(self: socket.socket, *args: Any, **kwargs: Any) -> Any:
     """Traced ``socket.recvfrom_into`` — handles unconnected UDP sockets."""
+    reporter = _active_socket_reporter()
+    if reporter is None:
+        return _real_socket_recvfrom_into(self, *args, **kwargs)
     resource_id = _socket_resource_id(self)
     if resource_id is not None:
-        _emit_socket_io(resource_id, "read")
+        reporter(resource_id, "read")
         return _real_socket_recvfrom_into(self, *args, **kwargs)
     result = _real_socket_recvfrom_into(self, *args, **kwargs)
     peer = result[1] if len(result) >= 2 else None
-    _emit_socket_io(_address_resource_id(peer), "read")
+    peer_id = _address_resource_id(peer)
+    if peer_id is not None:
+        reporter(peer_id, "read")
     return result
 
 
@@ -610,16 +701,3 @@ def unpatch_io() -> None:
         if _io_patch_count > 0:
             return
         _restore_io_patches()
-        socket.socket.sendto = _real_socket_sendto  # type: ignore[assignment]
-        socket.socket.recv = _real_socket_recv  # type: ignore[assignment]
-        socket.socket.recv_into = _real_socket_recv_into  # type: ignore[assignment]
-        socket.socket.recvfrom = _real_socket_recvfrom  # type: ignore[assignment]
-        socket.socket.recvfrom_into = _real_socket_recvfrom_into  # type: ignore[assignment]
-        if _real_socket_sendmsg is not None:
-            socket.socket.sendmsg = _real_socket_sendmsg  # type: ignore[assignment]
-        if _real_socket_recvmsg is not None:
-            socket.socket.recvmsg = _real_socket_recvmsg  # type: ignore[assignment]
-        if _real_socket_recvmsg_into is not None:
-            socket.socket.recvmsg_into = _real_socket_recvmsg_into  # type: ignore[assignment]
-        builtins.open = _real_open  # type: ignore[assignment]
-        io.open = _real_io_open  # type: ignore[assignment]

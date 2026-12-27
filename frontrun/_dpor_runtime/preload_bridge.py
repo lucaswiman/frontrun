@@ -36,25 +36,45 @@ def _sql_write_to_dpor_accesses(raw_sql: str, *, db_scope: str | None = None) ->
     scope_suffix = f":db={db_scope}" if db_scope else ""
     db_resource = f"sql:__database__{scope_suffix}"
 
-    write_tables = sorted({_normalize_table_identity(t) for t in access.write_tables})
+    write_sources = set(access.write_tables)
+    # Row-locking SELECTs (FOR UPDATE / FOR NO KEY UPDATE, including SKIP LOCKED
+    # and NOWAIT) contend on lock ownership like writes.
+    if access.lock_intent in (_sql_parsing.LockIntent.UPDATE, _sql_parsing.LockIntent.UPDATE_SKIP_LOCKED):
+        write_sources.update(access.read_tables)
+    write_tables = sorted({_normalize_table_identity(t) for t in write_sources})
     write_set = set(write_tables)
     read_tables = sorted({_normalize_table_identity(t) for t in access.read_tables} - write_set)
 
     pairs: list[tuple[str, str]] = [(f"sql:{table}{scope_suffix}", "write") for table in write_tables]
     pairs.extend((f"sql:{table}{scope_suffix}", "read") for table in read_tables)
 
+    if db_scope:
+        # Cross-layer bridge: unscoped raw wire SQL (unknown database scope)
+        # emits strong table/database accesses, while scoped accesses emit weak
+        # unscoped mirrors. Two distinct scoped databases stay independent
+        # (weak vs weak), while unscoped raw SQL conflicts with every scoped DB.
+        pairs.extend((f"sql:{table}", "weak_write") for table in write_tables)
+        pairs.extend((f"sql:{table}", "weak_read") for table in read_tables)
+
     if access.opaque:
         pairs.append((db_resource, "write"))
+        if db_scope:
+            pairs.append(("sql:__database__", "weak_write"))
         return pairs
     if pairs:
         pairs.append((db_resource, "read"))
+        if db_scope:
+            pairs.append(("sql:__database__", "weak_read"))
         return pairs
     # Pure transaction control statements (BEGIN/COMMIT/ROLLBACK) with opaque=False
     # have no table accesses of their own; everything else fails closed to a
     # database-wide write.
     if access.tx_op is not None:
         return []
-    return [(db_resource, "write")]
+    result = [(db_resource, "write")]
+    if db_scope:
+        result.append(("sql:__database__", "weak_write"))
+    return result
 
 
 class _PreloadBridge:
@@ -111,7 +131,7 @@ class _PreloadBridge:
             is_sql_endpoint_suppressed(event.resource_id) or is_redis_endpoint_suppressed(event.resource_id)
         ):
             return
-        if event.kind == "sql_write" and is_sql_write_suppressed(event.resource_id):
+        if event.kind == "sql_write" and is_sql_write_suppressed(event.resource_id, event.tid):
             return
         if is_socket and is_tid_suppressed(event.tid):
             return

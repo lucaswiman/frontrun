@@ -10,11 +10,14 @@ bridge listener consults.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import os
+import socket as _socket
+import struct
 import sys
 import threading
 import weakref
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from typing import Any
 
 from frontrun._io_detection import EndpointIOSuppression, format_socket_peer_resource_id
@@ -51,7 +54,7 @@ _suppress_lock = _endpoint_io_suppression.lock
 _ACTIVE_SQL_IO_CONTEXTS: dict[int, tuple[str | None, list[str] | None]] = {}
 
 _suppressed_sql_endpoints: set[str] = set()
-_suppressed_sql_writes: set[str] = set()
+_suppressed_sql_writes: dict[int, set[str]] = {}
 
 # Reference-counted connect-time native-TID suppression (nesting-safe).
 _permanently_suppressed_tid_depths: dict[int, int] = {}
@@ -68,7 +71,7 @@ def _summarize_sql_for_trace(operation: Any, parameters: Any, paramstyle: str) -
         return None
     sql = operation
     try:
-        if parameters is not None:
+        if parameters is not None and not isinstance(parameters, Iterator):
             sql = resolve_parameters(operation, parameters, paramstyle)
     except Exception:
         sql = operation
@@ -135,15 +138,74 @@ def _socket_resource_id_from_peer(peer: object) -> str | None:
     return format_socket_peer_resource_id(peer)
 
 
+_libc_getpeername: Any = None
+_libc_getpeername_resolved = False
+
+
+def _get_libc_getpeername() -> Any:
+    global _libc_getpeername, _libc_getpeername_resolved
+    if not _libc_getpeername_resolved:
+        try:
+            libc = ctypes.CDLL(None)
+            fn = libc.getpeername
+            fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            fn.restype = ctypes.c_int
+            _libc_getpeername = fn
+        except (OSError, AttributeError):
+            _libc_getpeername = None
+        _libc_getpeername_resolved = True
+    return _libc_getpeername
+
+
 def _peer_from_fd(fd: int) -> object | None:
-    """Return ``getpeername()`` for a duped socket fd, or ``None``."""
-    import socket as _socket
+    """Return ``getpeername()`` for socket *fd* without mutating its blocking mode.
+
+    Uses ``libc.getpeername`` directly so ``socket.setdefaulttimeout()`` can
+    never flip ``O_NONBLOCK`` on the shared open file description via
+    ``socket.socket(fileno=dup_fd)``.
+    """
+    fn = _get_libc_getpeername()
+    if fn is not None:
+        buf = ctypes.create_string_buffer(128)
+        addrlen = ctypes.c_uint32(len(buf))
+        if fn(fd, buf, ctypes.byref(addrlen)) != 0:
+            return None
+        raw = buf.raw[: addrlen.value]
+        if len(raw) < 2:
+            return None
+        if sys.platform == "darwin":
+            family = raw[1]
+        else:
+            family = struct.unpack("=H", raw[:2])[0]
+        if family == _socket.AF_INET and len(raw) >= 8:
+            port = struct.unpack("!H", raw[2:4])[0]
+            host = _socket.inet_ntop(_socket.AF_INET, raw[4:8])
+            return (host, port)
+        if family == _socket.AF_INET6 and len(raw) >= 24:
+            port = struct.unpack("!H", raw[2:4])[0]
+            host = _socket.inet_ntop(_socket.AF_INET6, raw[8:24])
+            return (host, port, 0, 0)
+        af_unix = getattr(_socket, "AF_UNIX", -1)
+        if family == af_unix and len(raw) > 2:
+            path_bytes = raw[2:]
+            if path_bytes[0] == 0:
+                return path_bytes
+            nul = path_bytes.find(b"\x00")
+            if nul >= 0:
+                path_bytes = path_bytes[:nul]
+            return os.fsdecode(path_bytes) if path_bytes else None
+        return None
 
     try:
         dup_fd = os.dup(fd)
     except OSError:
         return None
+    was_blocking: bool | None = None
     try:
+        try:
+            was_blocking = os.get_blocking(dup_fd)
+        except OSError:
+            was_blocking = None
         try:
             sock = _socket.socket(fileno=dup_fd)
         except OSError:
@@ -155,6 +217,11 @@ def _peer_from_fd(fd: int) -> object | None:
         finally:
             sock.detach()
     finally:
+        if was_blocking is not None:
+            try:
+                os.set_blocking(dup_fd, was_blocking)
+            except OSError:
+                pass
         try:
             os.close(dup_fd)
         except OSError:
@@ -217,19 +284,33 @@ def suppress_sql_endpoint(conn: Any) -> None:
             _suppressed_sql_endpoints.add(resource_id)
 
 
-def suppress_sql_write(operation: Any, parameters: Any = None, paramstyle: str = "format") -> None:
-    """Register raw PostgreSQL wire SQL text that the SQL layer already models."""
+def suppress_sql_write(
+    operation: Any,
+    parameters: Any = None,
+    paramstyle: str = "format",
+    *,
+    tid: int | None = None,
+) -> None:
+    """Register raw PostgreSQL wire SQL text that the SQL layer already models.
+
+    Scoped to the originating native OS thread ID so a traced connection on one
+    worker cannot hide raw SQL writes issued by another worker.
+    """
     if not isinstance(operation, str):
         return
+    if tid is None:
+        tid = threading.get_native_id()
     candidates = {operation}
-    try:
-        candidates.add(resolve_parameters(operation, parameters, paramstyle))
-    except Exception:
-        pass
+    if parameters is not None and not isinstance(parameters, Iterator):
+        try:
+            candidates.add(resolve_parameters(operation, parameters, paramstyle))
+        except Exception:
+            pass
     with _suppress_lock:
-        if len(_suppressed_sql_writes) >= _MAX_SUPPRESSED_SQL_WRITES:
-            _suppressed_sql_writes.clear()
-        _suppressed_sql_writes.update(candidates)
+        bucket = _suppressed_sql_writes.setdefault(tid, set())
+        if len(bucket) >= _MAX_SUPPRESSED_SQL_WRITES:
+            bucket.clear()
+        bucket.update(candidates)
 
 
 def suppress_tid_permanently(tid: int | None = None) -> None:
@@ -258,10 +339,13 @@ def is_sql_endpoint_suppressed(resource_id: str) -> bool:
         return resource_id in _suppressed_sql_endpoints
 
 
-def is_sql_write_suppressed(resource_id: str) -> bool:
-    """Check if a raw ``sql_write`` resource has a SQL-level model."""
+def is_sql_write_suppressed(resource_id: str, tid: int | None = None) -> bool:
+    """Check if a raw ``sql_write`` resource has a SQL-level model for *tid*."""
+    if tid is None:
+        tid = threading.get_native_id()
     with _suppress_lock:
-        return resource_id in _suppressed_sql_writes
+        bucket = _suppressed_sql_writes.get(tid)
+        return bucket is not None and resource_id in bucket
 
 
 def clear_permanent_suppressions() -> None:

@@ -505,11 +505,6 @@ class AwaitScheduler(InterleavedLoop):
         finally:
             _in_scheduler_pause.set(depth)
 
-    @property
-    def had_error(self) -> bool:
-        """Check if an error occurred during execution."""
-        return self._error is not None
-
 
 class AsyncShuffler:
     """Run concurrent async functions with await-point-level interleaving control.
@@ -632,6 +627,7 @@ async def run_with_schedule(
     timeout: float = 5.0,
     deadlock_timeout: float = 5.0,
     detect_sql: bool = False,
+    patch_sleep: bool = False,
 ) -> Any:
     """Run one async interleaving and return the state object.
 
@@ -646,11 +642,13 @@ async def run_with_schedule(
         detect_sql: If ``True``, patch async DBAPI drivers (aiosqlite,
             psycopg AsyncCursor, aiomysql, asyncpg) to intercept SQL
             and report table-level conflicts.
+        patch_sleep: If ``True``, replace ``asyncio.sleep`` with a cooperative
+            zero-delay yield to match ``explore_async_random(patch_sleep=True)``.
 
     Returns:
         The state object after execution.
     """
-    with _patch_async_runtime(detect_sql=detect_sql):
+    with _patch_async_runtime(detect_sql=detect_sql, patch_sleep=patch_sleep):
         state, runner = await _run_with_schedule_status(
             schedule, setup, tasks, timeout=timeout, deadlock_timeout=deadlock_timeout, detect_sql=detect_sql
         )
@@ -896,14 +894,6 @@ async def explore_async_random(
                 # constructive counterexample and is surfaced; a plain wall-clock
                 # timeout with no scheduler-detected deadlock only means the
                 # worker was slow, which is inconclusive.
-                if isinstance(runner.scheduler._error, DeadlockError):
-                    result.property_holds = False
-                    result.counterexample = schedule
-                    result.unique_interleavings = len(seen_schedules)
-                    sched_err = runner.scheduler._error
-                    detail = sched_err.cycle_description or str(sched_err)
-                    result.explanation = f"Deadlock detected after {result.num_explored} interleaving(s).\n\n{detail}"
-                    return result
                 if runner.timed_out or runner.scheduler.had_error:
                     inconclusive_timeouts += 1
                     continue
@@ -966,8 +956,9 @@ def schedule_strategy(num_tasks: int, max_ops: int = 100) -> Any:  # type: ignor
     """Hypothesis strategy for generating fair await-point schedules.
 
     Generates schedules as a sequence of rounds, where each round is a
-    random permutation of all task indices.  This guarantees every task
-    gets exactly the same number of scheduling slots, preventing starvation.
+    random permutation of all task indices with a variable-length burst per
+    task.  Every task appears once per round, preventing starvation (though
+    burst lengths may differ across tasks within a round).
 
     For use with hypothesis @given decorator in your own tests:
 

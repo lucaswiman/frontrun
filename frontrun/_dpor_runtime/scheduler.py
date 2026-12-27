@@ -31,8 +31,6 @@ from ._shared import *
 from ._shared import _dpor_tls, _get_instructions, _process_opcode
 from .preload_bridge import _PreloadBridge
 
-_SENTINEL = object()
-
 # How long every live thread must remain blocked with no pending virtual-clock
 # deadline before an exact deadlock is confirmed.  A short confirm window
 # tolerates the transient "all blocked" states that occur while threads hand off
@@ -98,6 +96,9 @@ class DporScheduler:
         self._track_dunder_dict_accesses = track_dunder_dict_accesses
         self._step_event_collector: dict[int, Any] | None = {} if switch_point_collector is not None else None
         self._lock_event_collector: list[Any] | None = [] if switch_point_collector is not None else None
+        # Used by _ReplayDporScheduler to hold turn ownership across the
+        # granted opcode on free-threaded Python; always None on DporScheduler.
+        self._turn_owner: int | None = None
         # Captured at the moment the first error fires (schedule_trace length then).
         # Steps at/after this index are teardown artifacts and should not be rendered.
         self._deadlock_at: int | None = None
@@ -443,6 +444,9 @@ class DporScheduler:
         """Wake spin waiters for a cooperative resource that changed state."""
         self._clock_port.note_spin_release(resource_id)
 
+    def _release_replay_turn_unlocked(self, thread_id: int) -> None:
+        """No-op on base DporScheduler; overridden by _ReplayDporScheduler."""
+
     def sleep_until(self, thread_id: int, deadline: float | None = None, *, duration: float | None = None) -> None:
         """Block *thread_id* until the virtual clock reaches *deadline*.
 
@@ -460,6 +464,7 @@ class DporScheduler:
         from frontrun._cooperative import _scheduler_tls
 
         with self._condition:
+            self._release_replay_turn_unlocked(thread_id)
             prev_machinery = getattr(_scheduler_tls, "_in_dpor_machinery", False)
             _scheduler_tls._in_dpor_machinery = True
             try:
@@ -613,8 +618,11 @@ class DporScheduler:
 
                 self._exact_deadlock_candidate_at = None
                 scheduled = self.engine.schedule(self.execution)
-                if scheduled is None and getattr(self.execution, "truncated", False):
-                    self._truncated = True
+                if scheduled is None and (
+                    getattr(self.execution, "truncated", False) or getattr(self.execution, "aborted", False)
+                ):
+                    if getattr(self.execution, "truncated", False):
+                        self._truncated = True
                     self._finished = True
                     self._last_scheduled_path_id = None
                     return None
@@ -626,10 +634,12 @@ class DporScheduler:
                 if scheduled is not None and scheduled == self._clock_actor_id:
                     if not self._advance_virtual_clock_locked():
                         # This stale actor pick had no physical transition.
-                        # Omitting it makes replay accounting unambiguous: an
-                        # actor entry always represents a real advance (which
-                        # may be owed if replay reaches it before registration).
-                        self.execution.discard_last_schedule_step(scheduled)
+                        # Roll it back from BOTH execution.schedule_trace and
+                        # engine.path so trace indices and max_branches stay exact.
+                        if hasattr(self.engine, "discard_last_schedule_step"):
+                            self.engine.discard_last_schedule_step(self.execution, scheduled)
+                        else:
+                            self.execution.discard_last_schedule_step(scheduled)
                     continue
                 # Shared with the async scheduler: redirect to the lock holder when
                 # the engine picks a row-lock-blocked thread (defect #6), or drop a
@@ -656,6 +666,7 @@ class DporScheduler:
         from frontrun._cooperative import _scheduler_tls
 
         with self._condition:
+            self._release_replay_turn_unlocked(thread_id)
             _scheduler_tls._in_dpor_machinery = True
             try:
                 while True:
@@ -789,6 +800,46 @@ class DporScheduler:
             # race window and must become visible to the engine.
             self._flush_pending_io_for_unlocked(other_thread_id, allow_inside_lock=True)
 
+    def _drain_preload_bridge_unlocked(self, thread_id: int, *, native_tid: int | None = None) -> None:
+        """Drain LD_PRELOAD I/O events for *thread_id* into ``pending_io``.
+
+        Caller must hold ``self._condition`` with ``_in_dpor_machinery = True``.
+        """
+        if self._preload_bridge is None:
+            return
+        _preload_events = self._preload_bridge.drain(thread_id)
+        if not _preload_events:
+            return
+        _native_tid = native_tid if native_tid is not None else threading.get_native_id()
+        _is_suppressed_socket_tid = is_tid_suppressed(_native_tid) or is_redis_tid_suppressed(_native_tid)
+        _preload_events = [
+            ev
+            for ev in _preload_events
+            if not is_sql_endpoint_suppressed(ev[2])
+            and not is_redis_endpoint_suppressed(ev[2])
+            and not (_is_suppressed_socket_tid and ev[2].startswith("socket:"))
+        ]
+        if not _preload_events:
+            return
+        _recorder = self.trace_recorder
+        if _recorder is not None:
+            for _, _kind, _resource_id, _detail, _call_chain in _preload_events:
+                _recorder.record_io(
+                    thread_id,
+                    _resource_id,
+                    _kind,
+                    call_chain=_call_chain,
+                    detail=_detail,
+                )
+        _inside_lock = self._lock_depth_by_thread.get(thread_id, 0) > 0
+        _io_pairs = [(_key, _kind, _inside_lock) for _key, _kind, _, _, _ in _preload_events]
+        _pending_io: list[tuple[int, str, bool]] | None = self._pending_io_by_thread.get(thread_id)
+        if _pending_io is not None:
+            _pending_io.extend(_io_pairs)
+        else:
+            _dpor_tls.pending_io = _io_pairs
+            self._pending_io_by_thread[thread_id] = _io_pairs
+
     def _report_and_wait(self, frame: Any | None, thread_id: int) -> bool:
         from frontrun._cooperative import _scheduler_tls
 
@@ -799,50 +850,9 @@ class DporScheduler:
             _scheduler_tls._in_dpor_machinery = True
             try:
                 # Merge LD_PRELOAD I/O events (C-level send/recv from e.g.
-                # psycopg2) into the thread's pending_io list.  The preload
-                # bridge buffers events from the pipe reader thread, keyed by
-                # DPOR thread ID.
-                _pending_io: list[tuple[int, str, bool]] | None = getattr(_dpor_tls, "pending_io", None)
+                # psycopg2) into the thread's pending_io list.
                 if self._preload_bridge is not None:
-                    _preload_events = self._preload_bridge.drain(thread_id)
-                    # Drop events for known SQL/Redis endpoints that raced past
-                    # the listener() check due to async pipe delivery.
-                    # Also drop socket events from permanently-suppressed SQL/Redis
-                    # threads (belt-and-suspenders for connect-time race).
-                    _native_tid = threading.get_native_id()
-                    _is_suppressed_socket_tid = is_tid_suppressed(_native_tid) or is_redis_tid_suppressed(_native_tid)
-                    if _preload_events:
-                        _preload_events = [
-                            ev
-                            for ev in _preload_events
-                            if not is_sql_endpoint_suppressed(ev[2])
-                            and not is_redis_endpoint_suppressed(ev[2])
-                            and not (_is_suppressed_socket_tid and ev[2].startswith("socket:"))
-                        ]
-                    if _preload_events:
-                        # Record into trace for human-readable output.  These events
-                        # come from C extensions (e.g. libpq) with no Python frame.
-                        _recorder = self.trace_recorder
-                        if _recorder is not None:
-                            for _, _kind, _resource_id, _detail, _call_chain in _preload_events:
-                                _recorder.record_io(
-                                    thread_id,
-                                    _resource_id,
-                                    _kind,
-                                    call_chain=_call_chain,
-                                    detail=_detail,
-                                )
-                        # LD_PRELOAD events inside a Python lock should respect lock HB
-                        # (synced=True uses dpor_vv).  Events outside locks use io_vv
-                        # for TOCTOU detection.
-                        _inside_lock = self._lock_depth_by_thread.get(thread_id, 0) > 0
-                        _io_pairs = [(_key, _kind, _inside_lock) for _key, _kind, _, _, _ in _preload_events]
-                        if _pending_io is not None:
-                            _pending_io.extend(_io_pairs)
-                        else:
-                            _dpor_tls.pending_io = _io_pairs
-                            self._pending_io_by_thread[thread_id] = _io_pairs
-                            _pending_io = _io_pairs
+                    self._drain_preload_bridge_unlocked(thread_id)
                 # NOTE: We intentionally do NOT skip scheduling inside explicit
                 # SQL transactions.  SQL atomicity is handled separately by
                 # _tx_buffer in _sql_cursor.py (SQL events are buffered during
@@ -947,6 +957,7 @@ class DporScheduler:
         from frontrun._cooperative import _scheduler_tls
 
         with self._condition:
+            self._release_replay_turn_unlocked(thread_id)
             _scheduler_tls._in_dpor_machinery = True
             try:
                 while True:
@@ -1064,6 +1075,8 @@ class DporScheduler:
                 if self._active_io_thread == thread_id:
                     self._active_io_thread = None
                     self._next_thread_after_io = None
+                if self._turn_owner == thread_id:
+                    self._turn_owner = None
                 # If the done thread was the current one, schedule next
                 if self._current_thread == thread_id:
                     next_thread = self._schedule_next()
@@ -1150,9 +1163,10 @@ class DporScheduler:
                 attr_name = last_ev.attr_name
                 obj_type_name = last_ev.obj_type_name
 
-        # schedule_trace length gives current position (after schedule() appended)
+        # schedule_len gives current position in O(1) without copying schedule_trace
         with self._engine_lock:
-            schedule_len = len(self.execution.schedule_trace)
+            _sln = getattr(self.execution, "schedule_len", None)
+            schedule_len = _sln if isinstance(_sln, int) else len(self.execution.schedule_trace)
         schedule_index = schedule_len - 1  # index of the just-scheduled step
 
         sp = SwitchPoint(
@@ -1200,18 +1214,18 @@ class DporScheduler:
         # STORE_ATTR we show the current (pre-store) value.
         # We read from the actual Python objects rather than the shadow stack,
         # which only tracks object identity (its elements are often None).
+        from frontrun._opcode_observer import _observer_tls
+
         value_repr: str | None = None
+        receiver = getattr(_observer_tls, "_last_step_receiver", None)
+        _observer_tls._last_step_receiver = None
         try:
-            if attr_name and obj_type_name and opcode in ("LOAD_ATTR", "STORE_ATTR") and instr:
+            if attr_name and opcode in ("LOAD_ATTR", "STORE_ATTR") and instr:
                 attr = instr.argval
-                if attr:
-                    # Find the object in frame locals — look for instances of the right type
-                    for local_val in frame.f_locals.values():
-                        if type(local_val).__name__ == obj_type_name:
-                            val = _safe_getattr(local_val, attr)
-                            if val is not None and not callable(val):
-                                value_repr = _safe_repr(val)
-                                break
+                if attr and receiver is not None:
+                    val = _safe_getattr(receiver, attr)
+                    if val is not None and not callable(val):
+                        value_repr = _safe_repr(val)
             elif opcode in ("LOAD_GLOBAL", "STORE_GLOBAL") and instr:
                 name = instr.argval
                 if name and name in frame.f_globals:
@@ -1221,10 +1235,11 @@ class DporScheduler:
         except Exception:
             pass
 
-        # Key by schedule index (= len(schedule_trace) - 1, the most recently
+        # Key by schedule index (= schedule_len - 1, the most recently
         # scheduled step). This aligns with path_id used in race detection.
         with self._engine_lock:
-            schedule_idx = len(self.execution.schedule_trace) - 1
+            _sln = getattr(self.execution, "schedule_len", None)
+            schedule_idx = (_sln if isinstance(_sln, int) else len(self.execution.schedule_trace)) - 1
 
         self._step_event_collector[schedule_idx] = StepEvent(
             thread_id=thread_id,
@@ -1553,11 +1568,12 @@ class DporScheduler:
                 # Record ownership and notify graph — shared logic via registry.
                 self._row_lock_registry.record_acquire(thread_id, res_id, graph)
                 acquired.append(res_id)
-                # Report row-lock acquire to the DPOR engine so vector clocks
-                # reflect the serialization from database row locking.
+                # Report row-lock acquire to the DPOR engine using a domain-tagged
+                # sync ID so row locks never collide with Python lock IDs.
                 _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
+                row_sync_id = self._row_lock_registry.sync_id(lock_int_id)
                 with self._engine_lock:
-                    self.engine.report_sync(self.execution, thread_id, "lock_acquire", lock_int_id, _saved_path_id)
+                    self.engine.report_sync(self.execution, thread_id, "lock_acquire", row_sync_id, _saved_path_id)
         return acquired
 
     def _release_row_locks_unlocked(self, thread_id: int, resources: list[str] | None = None) -> bool:
@@ -1568,12 +1584,12 @@ class DporScheduler:
         released = self._row_lock_registry.pop(thread_id, graph, resources)
         if not released:
             return False
-        # Report each release to the DPOR engine so vector clocks
-        # reflect the serialization from database row locking.
+        # Report each release to the DPOR engine using the domain-tagged sync ID.
         _saved_path_id = getattr(_dpor_tls, "_last_path_id", None)
         for _res_id, lid in released:
+            row_sync_id = self._row_lock_registry.sync_id(lid)
             with self._engine_lock:
-                self.engine.report_sync(self.execution, thread_id, "lock_release", lid, _saved_path_id)
+                self.engine.report_sync(self.execution, thread_id, "lock_release", row_sync_id, _saved_path_id)
         return True
 
     def release_row_locks(self, thread_id: int, resources: list[str] | None = None) -> None:
@@ -1673,6 +1689,7 @@ class _ReplayDporScheduler(DporScheduler):
                     # any thread gate-waits, _wait_for_turn suspends positional
                     # gating so the anchor-owning thread can reach its access.
                     if not waiting:
+                        self._release_replay_turn_unlocked(entry[0])
                         waiting = True
                         self._gate_waiters += 1
                         self._condition.notify_all()
@@ -1775,8 +1792,21 @@ class _ReplayDporScheduler(DporScheduler):
                 _scheduler_tls._in_dpor_machinery = prev_guard
         return True
 
+    def _release_replay_turn_unlocked(self, thread_id: int) -> None:
+        """Hand off the deferred replay turn once *thread_id* reaches its next yield point."""
+        if self._turn_owner == thread_id:
+            self._turn_owner = None
+            self._current_thread = self._schedule_next()
+            if self._current_thread is None and len(self._threads_done) >= self.num_threads:
+                self._finished = True
+            self._condition.notify_all()
+
     def _wait_for_turn(self, thread_id: int) -> bool:
         with self._condition:
+            # Release the turn from the opcode *thread_id* just completed
+            # before allowing another thread to execute (critical on 3.15t
+            # free-threaded builds where there is no GIL).
+            self._release_replay_turn_unlocked(thread_id)
             while True:
                 if self._finished or self._error:
                     return False
@@ -1798,7 +1828,7 @@ class _ReplayDporScheduler(DporScheduler):
                 if self._gate_waiters > 0:
                     return True
 
-                if self._current_thread in self._threads_done:
+                if self._turn_owner is None and self._current_thread in self._threads_done:
                     self._current_thread = self._schedule_next()
                     if self._current_thread is None and len(self._threads_done) >= self.num_threads:
                         self._finished = True
@@ -1807,11 +1837,8 @@ class _ReplayDporScheduler(DporScheduler):
                     self._condition.notify_all()
                     continue
 
-                if self._current_thread == thread_id:
-                    self._current_thread = self._schedule_next()
-                    if self._current_thread is None and len(self._threads_done) >= self.num_threads:
-                        self._finished = True
-                    self._condition.notify_all()
+                if self._turn_owner is None and self._current_thread == thread_id:
+                    self._turn_owner = thread_id
                     return True
 
                 # _condition_wait_timeout shortens the wait to the exact-deadlock

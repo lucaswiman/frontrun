@@ -384,7 +384,7 @@ class _VirtualAsyncTimeoutContext:
             self._exited = True
 
 
-async def _virtual_asyncio_wait_for(awaitable: Awaitable[Any], timeout: float | None) -> Any:
+async def _virtual_asyncio_wait_for(fut: Awaitable[Any], timeout: float | None) -> Any:
     scheduler = _scheduler_for_current_thread()
     task_id = _task_id_var.get()
     clock = scheduler.virtual_clock if scheduler is not None else None
@@ -393,15 +393,18 @@ async def _virtual_asyncio_wait_for(awaitable: Awaitable[Any], timeout: float | 
         # A scheduler with a virtual clock always provides the timeout-deadline
         # methods, so ``clock is None`` is the only gate needed here.
         wait_for = _real_asyncio_wait_for if internal else _saved_asyncio_wait_for
-        return await wait_for(awaitable, timeout)
+        return await wait_for(fut, timeout)
 
     if math.isnan(timeout):
-        if asyncio.iscoroutine(awaitable):
-            awaitable.close()
+        if asyncio.iscoroutine(fut):
+            fut.close()
         raise ValueError("Invalid timeout: NaN (not a number)")
 
+    if asyncio.isfuture(fut) and fut.done():
+        return await fut
+
     if timeout <= 0:
-        inner = asyncio.ensure_future(awaitable)
+        inner = asyncio.ensure_future(fut)
         if inner.done():
             return await inner
         inner.cancel()
@@ -409,13 +412,15 @@ async def _virtual_asyncio_wait_for(awaitable: Awaitable[Any], timeout: float | 
             await inner
         raise TimeoutError
 
-    inner_awaitable: Awaitable[Any] = awaitable
-    wraps_logical_task = asyncio.iscoroutine(awaitable)
+    inner_awaitable: Awaitable[Any] = fut
+    wraps_logical_task = asyncio.iscoroutine(fut)
     if wraps_logical_task:
         from frontrun._async_autopause import _AutoPauseCoroutine
 
-        inner_awaitable = _AutoPauseCoroutine(awaitable, task_id, scheduler)
+        inner_awaitable = _AutoPauseCoroutine(fut, task_id, scheduler)
     inner = asyncio.ensure_future(inner_awaitable)
+    if inner.done():
+        return await inner
 
     event_blocked = scheduler._event_blocked
     engine_execution = None if wraps_logical_task else getattr(scheduler, "execution", None)
@@ -427,9 +432,13 @@ async def _virtual_asyncio_wait_for(awaitable: Awaitable[Any], timeout: float | 
     # cancels a *different* task mid-suspension (false counterexample).
     parked = engine_execution is None and not wraps_logical_task
 
+    cancelled_for_timeout = False
+
     def _cancel_inner() -> None:
-        if inner.done():
+        nonlocal cancelled_for_timeout
+        if inner.done() or cancelled_for_timeout:
             return
+        cancelled_for_timeout = True
         if inner is asyncio.current_task():
             _in_scheduler_pause.set(max(_in_scheduler_pause.get(), depth + 1))
         else:

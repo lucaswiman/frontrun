@@ -331,6 +331,7 @@ class InterleavedLoop:
         self._error: Exception | None = None
         self._internal_error: BaseException | None = None
         self._tasks_done: set[Any] = set()
+        self._tasks_failed: set[Any] = set()
         self._num_tasks: int = 0  # set by run_all
         self._waiting_count: int = 0
         # Monotonic progress counter: bumped on every pause() call and every
@@ -583,6 +584,7 @@ class InterleavedLoop:
                 in_worker_body = True
                 await func()
             except asyncio.CancelledError as e:
+                self._tasks_failed.add(task_id)
                 current = asyncio.current_task()
                 if cancelling_for_timeout or current in cleanup_cancellations:
                     raise
@@ -591,24 +593,36 @@ class InterleavedLoop:
                 await self._report_error(error)
                 _cancel_error_peers()
             except Exception as e:
+                self._tasks_failed.add(task_id)
+                current = asyncio.current_task()
                 if not in_worker_body:
                     if self._internal_error is None:
                         self._internal_error = e
                     await self._report_error(_InternalSchedulerError(e))
                     _cancel_error_peers()
+                elif cancelling_for_timeout or current in cleanup_cancellations:
+                    # Exception raised while unwinding scheduler-initiated
+                    # cancellation is collateral of timeout/peer cleanup, not
+                    # an independent user counterexample.
+                    return
                 else:
                     errors[task_id] = e
                     await self._report_error(e)
                     _cancel_error_peers()
             except BaseException as e:
+                self._tasks_failed.add(task_id)
+                current = asyncio.current_task()
                 if not in_worker_body:
                     if self._internal_error is None:
                         self._internal_error = e
                     await self._report_error(_InternalSchedulerError(e))
+                    _cancel_error_peers()
+                elif cancelling_for_timeout or current in cleanup_cancellations:
+                    raise
                 else:
                     errors[task_id] = e
                     await self._report_error(RuntimeError(f"worker {task_id!r} terminated with {type(e).__name__}"))
-                _cancel_error_peers()
+                    _cancel_error_peers()
             finally:
                 try:
                     self._cleanup_task_context(task_id)
@@ -676,6 +690,20 @@ class InterleavedLoop:
 
         if errors:
             raise next(iter(errors.values()))
+
+        # A worker that called ``asyncio.current_task().cancel()`` immediately
+        # before returning finishes its wrapper normally, so asyncio cancels the
+        # outer Task afterwards.  Detect that here instead of certifying the
+        # partial run as a pass.
+        if not cancelling_for_timeout:
+            for (task_id, _), task in zip(task_funcs.items(), tasks, strict=True):
+                if task in cleanup_cancellations:
+                    continue
+                if task.cancelled():
+                    exc = WorkerCancelledError(f"worker {task_id!r} cancelled itself")
+                    if self._error is None:
+                        self._error = exc
+                    raise exc
 
         # A scheduler-detected deadlock/timeout sets ``self._error`` and makes
         # every subsequent ``pause()`` short-circuit, so the tasks free-run to

@@ -298,6 +298,7 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         # Non-sleep async timeouts live only in _deadlines because their
         # tokens own the cancellation/expiry state.
         self._sleepers: dict[int, float] = {}
+        self._timeout_cancel_pending: set[int] = set()
         self._current_task: int | None = None
         self._detect_sql = detect_sql
         self._detect_redis = detect_redis
@@ -351,7 +352,8 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
 
     def _sync_clock_actor(self) -> None:
         """Keep the clock actor's enabledness in step with pending deadlines."""
-        sync_clock_actor(self.execution, self._clock_actor_id, self._clock_mode, self._has_pending_deadlines())
+        has_pending = self._has_pending_deadlines() and not self._timeout_cancel_pending
+        sync_clock_actor(self.execution, self._clock_actor_id, self._clock_mode, has_pending)
 
     def _prefer_clock_actor(self) -> None:
         """Prioritize a newly armed explored timeout at the next new branch."""
@@ -425,6 +427,11 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         fire = getattr(event.token, "fire", None)
         if fire is not None:
             fire()
+        if tid in self._sleepers:
+            # Keep the clock actor blocked until the sleeping task processes
+            # its pending CancelledError, preventing consecutive synchronous
+            # clock advances from jumping past the expired deadline.
+            self._timeout_cancel_pending.add(tid)
         self._naturally_blocked.discard(tid)
         self._lock_blocked.pop(tid, None)
         self._event_blocked.discard(tid)
@@ -463,6 +470,8 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         deadline, block in the engine, release the turn, then wait for the
         clock-actor advance and for the engine to schedule us again.
         """
+        task = asyncio.current_task()
+        cancelling_before = task.cancelling() if task is not None else 0
         depth = _in_scheduler_pause.get()
         _in_scheduler_pause.set(depth + 1)
         try:
@@ -498,10 +507,14 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
                     while task_id in self._sleepers:
                         if self._finished or self._error:
                             self._sleepers.pop(task_id, None)
+                            self._timeout_cancel_pending.discard(task_id)
                             self._deadlines.cancel_sleep(task_id)
                             self.execution.unblock_thread(task_id)
                             self._sync_clock_actor()
                             return
+                        if task is not None and task.cancelling() > cancelling_before:
+                            await _real_asyncio_sleep(0)
+                            continue
                         try:
                             await frontrun_wait_for(self._condition.wait(), timeout=self.deadlock_timeout)
                         except TimeoutError:
@@ -512,9 +525,12 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
                                 self._on_error_set()
                             self._condition.notify_all()
                             self._sleepers.pop(task_id, None)
+                            self._timeout_cancel_pending.discard(task_id)
                             self._deadlines.cancel_sleep(task_id)
                             self.execution.unblock_thread(task_id)
                             return
+                    if task is not None and task.cancelling() > cancelling_before:
+                        await _real_asyncio_sleep(0)
                     # Phase 2: woken — wait until the engine schedules us again.
                     while not (self._finished or self._error) and self._current_task != task_id:
                         try:
@@ -534,6 +550,7 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
                     # later genuine deadlock look like a pending timer (and be
                     # misreported as an inconclusive scheduler timeout).
                     self._sleepers.pop(task_id, None)
+                    self._timeout_cancel_pending.discard(task_id)
                     self._deadlines.cancel_sleep(task_id)
                     self.execution.unblock_thread(task_id)
                     self._sync_clock_actor()
@@ -793,8 +810,11 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
                 self._last_scheduled_path_id = None
                 return None
             scheduled = self.engine.schedule(self.execution)
-            if scheduled is None and getattr(self.execution, "truncated", False):
-                self._truncated = True
+            if scheduled is None and (
+                getattr(self.execution, "truncated", False) or getattr(self.execution, "aborted", False)
+            ):
+                if getattr(self.execution, "truncated", False):
+                    self._truncated = True
                 self._finished = True
                 self._last_scheduled_path_id = None
                 return None
@@ -802,7 +822,10 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
             self._last_scheduled_path_id = path_position - 1 if path_position is not None else None
             if scheduled is not None and scheduled == self._clock_actor_id:
                 if not self._advance_virtual_clock():
-                    self.execution.discard_last_schedule_step(scheduled)
+                    if hasattr(self.engine, "discard_last_schedule_step"):
+                        self.engine.discard_last_schedule_step(self.execution, scheduled)
+                    else:
+                        self.execution.discard_last_schedule_step(scheduled)
                 continue
             # Shared with the sync scheduler: redirect to the lock holder when the
             # engine picks a lock-blocked task, or drop a stale entry whose holder
@@ -869,6 +892,9 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         # _wait_watching_progress, sleep_until, and the exact-deadlock confirm —
         # goes through one mechanism.
         _wake_parked_async_primitive_waiters()
+        if isinstance(self._error, (DeadlockError, SchedulerTimeoutError)):
+            for tid in list(self._tasks_done):
+                _release_task_async_locks(tid)
         protocol = getattr(self, "_row_lock_protocol", None)
         if protocol is not None:
             protocol.wake_all()
@@ -989,6 +1015,7 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
             # clock actor once every real task finished.
             if self.virtual_clock is not None:
                 self._sleepers.pop(task_id, None)
+                self._timeout_cancel_pending.discard(task_id)
                 self._deadlines.cancel(task_id)
                 self._sync_clock_actor()
             retire_actor_if_done(self.execution, self._clock_actor_id, len(self._tasks_done), self._num_engine_tasks)
@@ -1008,8 +1035,11 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         # Release any row locks still held (task finished without COMMIT)
         self.release_row_locks(task_id)
 
-        # Release any asyncio.Lock objects still held (task crashed without release())
-        _release_task_async_locks(task_id)
+        # Release any asyncio.Lock objects still held when a task crashed, was
+        # cancelled, or the scheduler aborted.  On normal completion leave them
+        # locked so leaked locks remain observable and fail invariants.
+        if self._error is not None or task_id in self._tasks_failed:
+            _release_task_async_locks(task_id)
 
         _scheduler_var.set(None)
         _task_id_var.set(None)
@@ -1296,7 +1326,7 @@ async def _reproduce_async_counterexample(
                 await scheduler.run_all(task_funcs, timeout=timeout_per_run)
             except DeadlockError:
                 deadlocked = True
-            except TimeoutError:
+            except SchedulerTimeoutError:
                 # Run didn't complete within the budget — a failed reproduction.
                 continue
             except Exception as exc:
@@ -1468,6 +1498,8 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
         task_error: Exception | None = None,
     ) -> None:
         if reproduce_on_failure <= 0 or result.reproduction_attempts != 0:
+            return
+        if result.counterexample is not schedule_list:
             return
         attempts, successes = await _reproduce_async_counterexample(
             schedule_list=schedule_list,
