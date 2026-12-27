@@ -67,34 +67,51 @@ def _take_screenshot(html_path: str, output_path: str) -> None:
 
         # Navigate to a deadlocked execution by clicking a fail button in dpor-nav
         # (which lives inside dpor-report's shadow DOM).
-        page.evaluate("""() => {
+        clicked_fail = page.evaluate("""() => {
             const report = document.querySelector('dpor-report');
-            if (!report || !report.shadowRoot) return;
+            if (!report || !report.shadowRoot) return false;
             const nav = report.shadowRoot.querySelector('dpor-nav');
-            if (!nav || !nav.shadowRoot) return;
+            if (!nav || !nav.shadowRoot) return false;
             const buttons = nav.shadowRoot.querySelectorAll('.exec-btn');
             for (const btn of buttons) {
                 if (btn.classList.contains('fail')) {
                     btn.click();
-                    return;
+                    return true;
                 }
             }
+            return false;
         }""")
+        if not clicked_fail:
+            raise RuntimeError("Could not find a failing execution button (.exec-btn.fail) in the report")
         page.wait_for_timeout(1000)
 
         # Click the DEADLOCK badge on the timeline to open the detail modal.
         # The marker is an SVG <g> element so we use dispatchEvent instead of click().
-        page.evaluate("""() => {
+        clicked_deadlock = page.evaluate("""() => {
             const report = document.querySelector('dpor-report');
-            if (!report || !report.shadowRoot) return;
+            if (!report || !report.shadowRoot) return false;
             const timeline = report.shadowRoot.querySelector('dpor-timeline');
-            if (!timeline || !timeline.shadowRoot) return;
+            if (!timeline || !timeline.shadowRoot) return false;
             const marker = timeline.shadowRoot.querySelector('.deadlock-marker');
-            if (marker) {
-                marker.dispatchEvent(new MouseEvent('click', {bubbles: true}));
-            }
+            if (!marker) return false;
+            marker.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+            return true;
         }""")
+        if not clicked_deadlock:
+            raise RuntimeError("Could not find a .deadlock-marker element in the report timeline")
         page.wait_for_timeout(1000)
+
+        # Verify the deadlock detail modal opened before saving the screenshot.
+        modal_visible = page.evaluate("""() => {
+            const report = document.querySelector('dpor-report');
+            if (!report || !report.shadowRoot) return false;
+            const modal = report.shadowRoot.querySelector('dpor-modal');
+            if (!modal) return false;
+            if (modal._visible) return true;
+            return Boolean(modal.shadowRoot && modal.shadowRoot.querySelector('.modal'));
+        }""")
+        if not modal_visible:
+            raise RuntimeError("Deadlock detail modal (<dpor-modal>) did not open after clicking .deadlock-marker")
 
         # Determine the actual content bounding box by inspecting shadow DOM elements.
         # We want just the nav panel + timeline SVG area, cropped tightly.

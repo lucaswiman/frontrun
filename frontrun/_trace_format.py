@@ -352,13 +352,25 @@ def classify_conflict(events: list[SourceLineEvent]) -> ConflictInfo:
     if not events:
         return ConflictInfo(pattern="unknown", summary="No shared-state accesses recorded.")
 
-    # Track per-attribute access sequences across threads
-    # Group by (obj_type, attr_name), look for cross-thread read-before-write patterns
+    # Track per-attribute access sequences across threads.
+    # Expand merged "read+write" source-line events (such as ``x += 1``) into
+    # ordered read/write steps so two threads executing an augmented assign on
+    # the same line are recognized as a lost update rather than write-write.
     attr_accesses: dict[tuple[str | None, str], list[tuple[int, str]]] = {}
     io_attrs: set[tuple[str | None, str]] = set()
     for ev in events:
         key = (ev.obj_type_name, ev.attr_name or "(unknown)")
-        attr_accesses.setdefault(key, []).append((ev.thread_id, ev.access_type or "unknown"))
+        seq = attr_accesses.setdefault(key, [])
+        atype = ev.access_type or "unknown"
+        if atype == "read+write":
+            if ev.opcodes and ev.opcodes[0][0].startswith(("STORE", "DELETE")):
+                seq.append((ev.thread_id, "write"))
+                seq.append((ev.thread_id, "read"))
+            else:
+                seq.append((ev.thread_id, "read"))
+                seq.append((ev.thread_id, "write"))
+        else:
+            seq.append((ev.thread_id, atype))
         if ev.obj_type_name == "IO":
             io_attrs.add(key)
 

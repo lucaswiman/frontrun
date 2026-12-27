@@ -21,12 +21,15 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 import re
+import sqlite3
 from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
 from typing import Any
 
 from frontrun import _real_threading as _rt
-from frontrun._io_detection import external_operation_scope, tx_store
+from frontrun._io_detection import external_operation_scope, get_io_reporter, tx_store
 from frontrun._io_detection import get_dpor_context as _get_dpor_context
 from frontrun._patching import patch_method, restore_patches, wrap_method_metadata
 from frontrun._sql_cursor import (
@@ -44,7 +47,7 @@ from frontrun._sql_cursor import (
 )
 from frontrun._sql_db_scope import _get_connection_db_scope, _normalize_db_identity, _register_connection_db_scope
 from frontrun._sql_params import _split_literal_segments
-from frontrun._sql_parsing import _extract_single_insert_table, _extract_single_update_table
+from frontrun._sql_parsing import TxOp, _extract_single_insert_table, _extract_single_update_table
 from frontrun._sql_sqlite_write_lock import (
     is_sqlite_write_lock,
     queue_sqlite_write_lock,
@@ -52,7 +55,13 @@ from frontrun._sql_sqlite_write_lock import (
     sqlite_connection,
     sqlite_write_lock_for,
 )
-from frontrun._sql_transactions import _apply_tx_op_after_success, reset_connection_state
+from frontrun._sql_transactions import (
+    _apply_tx_op_after_success,
+    _finalize_tx_end,
+    _prepare_tx_end,
+    handle_connection_commit,
+    reset_connection_state,
+)
 
 _RE_RETURNING = re.compile(r"\bRETURNING\b", re.I)
 
@@ -202,6 +211,22 @@ async def _report_and_execute_sql_async(
                 # The cancelled await left its operation in aiosqlite's FIFO.
                 # Drain it before inspecting the physical transaction state.
                 await db_obj._execute(lambda: None)
+                if not getattr(native, "in_transaction", True):
+                    store = tx_store()
+                    conn_obj = _connection_for_db_object(db_obj)
+                    owner = getattr(store, "_tx_connection", None)
+                    if getattr(store, "_in_transaction", False) and (owner is None or owner is conn_obj):
+                        _prepare_tx_end(get_io_reporter(), TxOp.ROLLBACK)
+                        _finalize_tx_end(TxOp.ROLLBACK)
+            raise
+        except BaseException:
+            if native is not None and not getattr(native, "in_transaction", True):
+                store = tx_store()
+                conn_obj = _connection_for_db_object(db_obj)
+                owner = getattr(store, "_tx_connection", None)
+                if getattr(store, "_in_transaction", False) and (owner is None or owner is conn_obj):
+                    _prepare_tx_end(get_io_reporter(), TxOp.ROLLBACK)
+                    _finalize_tx_end(TxOp.ROLLBACK)
             raise
         finally:
             settle_sqlite_write_lock(native, acquired, transaction_ended=ended)
@@ -272,6 +297,8 @@ async def _intercept_execute_async(
     parameters: Any = None,
     *,
     is_executemany: bool = False,
+    is_executescript: bool = False,
+    is_execute_insert: bool = False,
     paramstyle: str = "format",
 ) -> Any:
     """Async version of ``_intercept_execute``.
@@ -291,8 +318,6 @@ async def _intercept_execute_async(
             native = db_obj._conn
 
             def main_filename() -> str:
-                import sqlite3
-
                 cursor = sqlite3.Connection.cursor(native)
                 try:
                     cursor.row_factory = None
@@ -303,7 +328,29 @@ async def _intercept_execute_async(
 
             path = await db_obj._execute(main_filename)
             identity = _normalize_db_identity("sqlite", path) if path else None
+            if identity is None:
+                # Named shared-memory URIs report an empty path from PRAGMA
+                # database_list; recover the original connect() arguments from
+                # aiosqlite's connector closure so pre-existing and newly
+                # opened connections share the same DB scope.
+                connector = getattr(db_obj, "_connector", None)
+                if callable(connector):
+                    try:
+                        nonlocals = inspect.getclosurevars(connector).nonlocals
+                    except (TypeError, ValueError):
+                        nonlocals = {}
+                    raw_db = nonlocals.get("database")
+                    raw_kwargs = nonlocals.get("kwargs")
+                    if raw_db is not None:
+                        kw = raw_kwargs if isinstance(raw_kwargs, dict) else {}
+                        identity = _normalize_db_identity("sqlite", raw_db, **kw)
             _register_connection_db_scope(db_obj, identity or "sqlite-memory:unknown")
+
+    if is_executescript and sqlite_connection(db_obj) is not None:
+        store = tx_store()
+        owner = getattr(store, "_tx_connection", None)
+        if getattr(store, "_in_transaction", False) and (owner is None or owner is db_obj):
+            handle_connection_commit(release_locks=True, finalize=True)
 
     _detect_autobegin(db_obj)
 
@@ -329,9 +376,19 @@ async def _intercept_execute_async(
         if is_executemany:
             _record_uncaptured_insert(self, insert_table)
         else:
-            # aiosqlite.Connection.execute() returns a Cursor carrying lastrowid
-            # (Connection itself has no lastrowid attribute).
-            insert_source = result if hasattr(result, "lastrowid") else self
+            # aiosqlite.Connection.execute() returns a Cursor carrying lastrowid;
+            # aiosqlite.Connection.execute_insert() returns a 1-column row tuple
+            # (e.g. (2,)) with the assigned rowid.
+            if (
+                is_execute_insert
+                and result is not None
+                and not hasattr(result, "lastrowid")
+                and isinstance(result, (tuple, list, sqlite3.Row))
+                and len(result) == 1
+            ):
+                insert_source: Any = SimpleNamespace(lastrowid=result[0])
+            else:
+                insert_source = result if hasattr(result, "lastrowid") else self
             _capture_insert_id(insert_source, insert_table)
     return result
 
@@ -346,14 +403,16 @@ async def _intercept_asyncpg_execute(
     is_executemany: bool = False,
     **kwargs: Any,
 ) -> Any:
-    """Intercept asyncpg connection methods (execute, fetch, fetchrow, fetchval)."""
+    """Intercept asyncpg connection methods (execute, fetch, fetchmany, fetchrow, fetchval)."""
     report_target = self if db_obj is None else db_obj
+    insert_table = _extract_single_insert_table(operation) if isinstance(operation, str) else None
     update_table = _extract_single_update_table(operation) if isinstance(operation, str) else None
     has_returning = bool(isinstance(operation, str) and _has_returning_clause(operation))
+    params = None if (is_executemany or not args) else args
     statement_row_locks: list[str] = []
     result, reported = await _report_and_execute_sql_async(
         operation,
-        None,
+        params,
         db_obj=report_target,
         is_executemany=is_executemany,
         paramstyle="dollar",
@@ -369,6 +428,8 @@ async def _intercept_asyncpg_execute(
     )
     if update_table is not None and reported and statement_row_locks and zero_rows:
         _release_dpor_row_locks(statement_row_locks)
+    if insert_table is not None and reported:
+        _record_uncaptured_insert(report_target, insert_table)
     return result
 
 
@@ -451,12 +512,34 @@ def _patch_aiosqlite() -> None:
     for target_cls in (aiosqlite.Cursor, aiosqlite.Connection):
 
         def _make_patched(orig: Any, method_name: str) -> Any:
+            if method_name == "executescript":
+                # Match aiosqlite's executescript(self, sql_script) parameter name.
+                async def _patched_script(self: Any, sql_script: Any) -> Any:
+                    return await _intercept_execute_async(
+                        orig,
+                        self,
+                        sql_script,
+                        None,
+                        is_executemany=False,
+                        is_executescript=True,
+                        paramstyle="qmark",
+                    )
+
+                wrapper = cursor_context(_patched_script) if target_cls is aiosqlite.Connection else _patched_script
+                return wrap_method_metadata(wrapper, orig, name=method_name)
+
             # ``parameters`` matches the unpatched aiosqlite signature
             # (execute(self, sql, parameters=None)) and is NOT positional-only,
             # so callers may pass it by keyword (F7).
             async def _patched(self: Any, sql: Any, parameters: Any = None) -> Any:
                 return await _intercept_execute_async(
-                    orig, self, sql, parameters, is_executemany=method_name == "executemany", paramstyle="qmark"
+                    orig,
+                    self,
+                    sql,
+                    parameters,
+                    is_executemany=method_name == "executemany",
+                    is_execute_insert=method_name == "execute_insert",
+                    paramstyle="qmark",
                 )
 
             # Connection helpers return an awaitable async context manager.
@@ -491,11 +574,7 @@ def _patch_psycopg_async() -> None:
         return
 
     def _make_patched(orig: Any, method_name: str) -> Any:
-        # ``params`` matches the unpatched psycopg AsyncCursor signature and is
-        # NOT positional-only, so ``execute(query, params=[...])`` resolves it
-        # here (rather than swallowing it into **kwargs and losing row-level
-        # resolution) — F7.
-        async def _patched(self: Any, query: Any, params: Any = None, **kwargs: Any) -> Any:
+        async def _run(self: Any, query: Any, params: Any, kwargs: dict[str, Any]) -> Any:
             _detect_autobegin(self)
             insert_table = _extract_single_insert_table(query) if isinstance(query, str) else None
             update_table = _extract_single_update_table(query) if isinstance(query, str) else None
@@ -517,6 +596,20 @@ def _patch_psycopg_async() -> None:
                 else:
                     _capture_insert_id(self, insert_table)
             return result
+
+        if method_name == "executemany":
+            # Match psycopg3 AsyncCursor.executemany(self, query, params_seq, ...)
+            async def _patched_em(self: Any, query: Any, params_seq: Any, **kwargs: Any) -> Any:
+                return await _run(self, query, params_seq, kwargs)
+
+            return wrap_method_metadata(_patched_em, orig, name=method_name)
+
+        # ``params`` matches the unpatched psycopg AsyncCursor.execute signature and is
+        # NOT positional-only, so ``execute(query, params=[...])`` resolves it
+        # here (rather than swallowing it into **kwargs and losing row-level
+        # resolution) — F7.
+        async def _patched(self: Any, query: Any, params: Any = None, **kwargs: Any) -> Any:
+            return await _run(self, query, params, kwargs)
 
         return wrap_method_metadata(_patched, orig, name=method_name)
 
@@ -669,18 +762,30 @@ def _patch_asyncpg() -> None:
     # execute returns command tag, fetch/fetchrow/fetchval return results.
     def _make_patched(orig: Any, method_name: str) -> Any:
         async def _patched(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
-            return await _intercept_asyncpg_execute(orig, self, query, *args, method_name=method_name, **kwargs)
+            return await _intercept_asyncpg_execute(
+                orig,
+                self,
+                query,
+                *args,
+                method_name=method_name,
+                is_executemany=method_name in ("executemany", "fetchmany"),
+                **kwargs,
+            )
 
         return wrap_method_metadata(_patched, orig, name=method_name)
 
-    _patch_async_methods(conn_cls, ("execute", "fetch", "fetchrow", "fetchval"), _make_patched)
+    conn_methods = tuple(
+        name for name in ("execute", "fetch", "fetchmany", "fetchrow", "fetchval") if hasattr(conn_cls, name)
+    )
+    _patch_async_methods(conn_cls, conn_methods, _make_patched)
 
     # executemany on asyncpg takes (command, args) where args is a list of tuples
     orig_em = getattr(conn_cls, "executemany", None)
     if orig_em is not None:
 
         async def _patched_executemany(self: Any, command: Any, args: Any, **kwargs: Any) -> Any:
-            result, _reported = await _report_and_execute_sql_async(
+            insert_table = _extract_single_insert_table(command) if isinstance(command, str) else None
+            result, reported = await _report_and_execute_sql_async(
                 command,
                 None,
                 db_obj=self,
@@ -688,6 +793,8 @@ def _patch_asyncpg() -> None:
                 paramstyle="dollar",
                 call_orig=lambda: orig_em(self, command, args, **kwargs),
             )
+            if insert_table is not None and reported:
+                _record_uncaptured_insert(self, insert_table)
             return result
 
         patch_method(

@@ -258,31 +258,41 @@ def test_xproc_dpor_does_not_certify_early_replay_exit() -> None:
 
 def test_xproc_reused_worker_json_args_isolated_per_iteration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Mutating a JSON list arg in iteration 1 of a reused subprocess must not affect iteration 2."""
+    import sqlite3
+
     worker_mod = tmp_path / "reuse_json_worker_mod.py"
     log_file = tmp_path / "seen.jsonl"
+    db_file = tmp_path / "shared.db"
     worker_mod.write_text(
         "import json, sqlite3\n"
         "from pathlib import Path\n"
-        "def run_worker(stmts, log_path, wid):\n"
+        "def run_worker(stmts, log_path, db_path, wid):\n"
         "    before = list(stmts)\n"
         "    Path(log_path).open('a', encoding='utf-8').write(json.dumps([wid, before]) + '\\n')\n"
         "    if stmts:\n"
         "        sql = stmts.pop(0)\n"
-        "        conn = sqlite3.connect(':memory:')\n"
-        "        conn.execute('CREATE TABLE IF NOT EXISTS t (x INT)')\n"
+        "        conn = sqlite3.connect(db_path)\n"
         "        conn.execute(sql)\n"
+        "        conn.commit()\n"
         "        conn.close()\n",
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
 
+    def setup() -> None:
+        conn = sqlite3.connect(str(db_file))
+        conn.execute("CREATE TABLE IF NOT EXISTS t (x INT)")
+        conn.execute("DELETE FROM t")
+        conn.commit()
+        conn.close()
+
     specs = [
-        Subprocess("reuse_json_worker_mod:run_worker", (["INSERT INTO t VALUES (1)"], str(log_file), 0)),
-        Subprocess("reuse_json_worker_mod:run_worker", (["INSERT INTO t VALUES (2)"], str(log_file), 1)),
+        Subprocess("reuse_json_worker_mod:run_worker", (["INSERT INTO t VALUES (1)"], str(log_file), str(db_file), 0)),
+        Subprocess("reuse_json_worker_mod:run_worker", (["INSERT INTO t VALUES (2)"], str(log_file), str(db_file), 1)),
     ]
     launcher = SubprocessLauncher(specs, reuse=True)
     coord = DporCrossProcessCoordinator(num_workers=2, preemption_bound=None, reuse_workers=True, deadlock_timeout=5.0)
-    res = coord.explore(worker_set=launcher, setup=lambda: None, invariant=lambda: True)
+    res = coord.explore(worker_set=launcher, setup=setup, invariant=lambda: True)
     assert res.iterations >= 2, f"expected at least 2 iterations to test reuse isolation, got {res!r}"
 
     entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -299,6 +309,8 @@ def test_xproc_reused_worker_json_args_isolated_per_iteration(tmp_path: Path, mo
 def test_explore_marker_interleavings_timeout_inconclusive_and_stops() -> None:
     """Timeout in explore_marker_interleavings must return property_holds=None and stop launching schedules."""
     blocker = threading.Event()
+    done_a = threading.Event()
+    done_b = threading.Event()
     setup_calls = [0]
 
     def setup() -> list[int]:
@@ -306,13 +318,19 @@ def test_explore_marker_interleavings_timeout_inconclusive_and_stops() -> None:
         return []
 
     def worker_a(state: list[int]) -> None:
-        state.append(1)  # frontrun: m1
-        blocker.wait()
-        state.append(2)  # frontrun: m2
+        try:
+            state.append(1)  # frontrun: m1
+            blocker.wait()
+            state.append(2)  # frontrun: m2
+        finally:
+            done_a.set()
 
     def worker_b(state: list[int]) -> None:
-        state.append(3)  # frontrun: m1
-        state.append(4)  # frontrun: m2
+        try:
+            state.append(3)  # frontrun: m1
+            state.append(4)  # frontrun: m2
+        finally:
+            done_b.set()
 
     try:
         res = explore_marker_interleavings(
@@ -328,6 +346,8 @@ def test_explore_marker_interleavings_timeout_inconclusive_and_stops() -> None:
         )
     finally:
         blocker.set()
+        done_a.wait(timeout=2.0)
+        done_b.wait(timeout=2.0)
 
     assert res.property_holds is None, f"marker timeout fabricated verdict {res.property_holds!r}: {res!r}"
     assert setup_calls[0] == 1, f"kept launching {setup_calls[0]} schedules after timed-out worker remained alive"
@@ -395,6 +415,8 @@ def test_condition_lock_acquire_respects_deadlock_timeout() -> None:
     still_hung = t.is_alive()
     event.set()
     t.join(timeout=1.0)
+    for worker_thread in executor.threads:
+        worker_thread.join(timeout=1.0)
 
     assert not still_hung, "TraceExecutor hung past deadlock_timeout because _ConditionLock.acquire waited forever"
     assert outcome["err"] is not None, "expected deadlock_timeout error"
@@ -797,7 +819,9 @@ def test_explore_marker_interleavings_is_lazy(monkeypatch: pytest.MonkeyPatch) -
 
     def make_worker() -> Any:
         def w(state: list[int]) -> None:
-            state.append(1)  # frontrun: m
+            for _ in range(3):
+                # frontrun: m
+                state.append(1)  # noqa: PERF401
 
         return w
 

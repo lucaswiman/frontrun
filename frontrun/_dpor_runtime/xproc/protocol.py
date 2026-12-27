@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import socket
 import struct
+import time
 from typing import Any
 
 # Worker -> coordinator
@@ -60,16 +61,25 @@ def send_msg(sock: socket.socket, msg: dict[str, Any]) -> None:
 
 def recv_msg(sock: socket.socket) -> dict[str, Any] | None:
     """Read one frame from *sock*. Return ``None`` if the peer closed cleanly."""
-    header = _recv_exactly(sock, _LEN.size)
-    if header is None:
-        return None
-    (length,) = _LEN.unpack(header)
-    if length > MAX_FRAME_BYTES:
-        raise OSError(
-            f"cross-process frame length {length} exceeds {MAX_FRAME_BYTES} bytes; "
-            "the coordination stream is corrupt or desynchronised"
-        )
-    body = _recv_exactly(sock, length)
+    prev_timeout = sock.gettimeout()
+    deadline = time.monotonic() + prev_timeout if prev_timeout is not None and prev_timeout > 0 else None
+    try:
+        header = _recv_exactly(sock, _LEN.size, deadline=deadline)
+        if header is None:
+            return None
+        (length,) = _LEN.unpack(header)
+        if length > MAX_FRAME_BYTES:
+            raise OSError(
+                f"cross-process frame length {length} exceeds {MAX_FRAME_BYTES} bytes; "
+                "the coordination stream is corrupt or desynchronised"
+            )
+        body = _recv_exactly(sock, length, deadline=deadline)
+    finally:
+        if deadline is not None:
+            try:
+                sock.settimeout(prev_timeout)
+            except OSError:
+                pass
     if body is None:
         return None
     try:
@@ -81,11 +91,16 @@ def recv_msg(sock: socket.socket) -> dict[str, Any] | None:
     return decoded
 
 
-def _recv_exactly(sock: socket.socket, n: int) -> bytes | None:
+def _recv_exactly(sock: socket.socket, n: int, *, deadline: float | None = None) -> bytes | None:
     """Read exactly *n* bytes, reassembling across short reads. ``None`` on EOF."""
     chunks: list[bytes] = []
     remaining = n
     while remaining:
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("timed out waiting for cross-process frame")
+            sock.settimeout(left)
         chunk = sock.recv(remaining)
         if not chunk:
             return None

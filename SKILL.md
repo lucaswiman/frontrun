@@ -15,9 +15,10 @@ deterministic, replayable counterexample schedule when an invariant breaks.
 
 The front door is `frontrun.explore()`: hand it a way to build shared state,
 some workers, and an invariant.  By default it runs **DPOR** (Dynamic Partial
-Order Reduction), which *systematically* explores every meaningfully different
-interleaving — every distinct schedule is tried exactly once, redundant
-orderings are never re-run, and a clean pass is a proof over the whole space.
+Order Reduction) with `preemption_bound=2`, systematically exploring
+meaningfully different interleavings up to that bound without re-running
+redundant orderings.  For a completeness proof over the entire modeled space,
+pass `preemption_bound=None` and verify `result.exhausted is True`.
 
 | Selector | Values | Use when |
 |----------|--------|----------|
@@ -190,12 +191,17 @@ result = asyncio.run(frontrun.explore(
 
 When a race is found, `result.explanation` names the conflicting accesses and
 shows the interleaved source-line trace; DPOR *knows why* the interleaving
-matters because it detected the specific conflicting accesses.  The
+matters because it detected the specific conflicting accesses.  For ordinary
+invariant failures (and deadlocks where replay is supported), the
 counterexample is replayed automatically (`reproduce_on_failure`, default 10)
 to confirm it reproduces deterministically before being reported.
+(`error_on_any_race=True` and `serializable_invariant` violations return early
+without entering the replay loop, with `reproduction_attempts=0`.)
 
-A DPOR pass is a completeness result: every distinct interleaving (up to
-`preemption_bound`, default 2 preemptions) was proven safe.
+A default DPOR pass means no failure was found within the configured bounds
+(`preemption_bound`, default 2 preemptions, plus any execution/time caps).
+Only a pass with `preemption_bound=None` and `result.exhausted is True` is a
+full-space proof under the modeled accesses.
 
 ### Step 7 — Escalate When the Default Doesn't Fit
 
@@ -266,7 +272,9 @@ working around the error:
 ### Step 8 — Pin a Regression Test
 
 The simplest regression test is the `explore()` call itself with
-`result.assert_holds()` — after the fix, DPOR proves the whole space clean.
+`result.assert_holds()` — after the fix, pass `preemption_bound=None` (and
+check `result.exhausted is True`) if you want a full-space proof over the
+modeled accesses rather than a bounded check.
 
 To pin one *specific* interleaving (e.g. to document the exact bug window),
 use **trace markers**: `# frontrun: name` comments that gate the line that
@@ -376,7 +384,8 @@ Whether a detected race *matters* requires reading the call sites.  Ask:
 
 File true-race/no-impact findings as informational notes rather than bugs.
 (`error_on_any_race=True` makes DPOR treat every unsynchronized race as a
-failure — useful for auditing, noisy for triage.)
+failure — useful for auditing, noisy for triage; note that these failures do
+not run the `reproduce_on_failure` replay loop.)
 
 ### Pitfall 7 — Blocking C-level primitives
 
@@ -438,8 +447,10 @@ def _invariant(s):
 
 
 def test_method_is_atomic():
-    """DPOR proves the property over all interleavings, or hands back a
-    deterministic counterexample in the AssertionError message."""
+    """DPOR checks interleavings within the configured bounds (pass
+    preemption_bound=None and check result.exhausted is True for a full-space
+    proof over modeled accesses), or hands back a deterministic counterexample
+    in the AssertionError message."""
     result = frontrun.explore(
         setup=State,
         workers=[State.worker1, State.worker2],

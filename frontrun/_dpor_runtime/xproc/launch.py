@@ -380,24 +380,29 @@ class MpLauncher(_ProcessLifecycle):
         # Fresh per-worker stderr capture files for this launch (drop the
         # previous iteration's so they do not accumulate).
         self._cleanup_stderr_files()
-        self._stderr_files = [_make_stderr_file(target.worker_id) for target in targets]
-        # Serialise with dill up front (raises a clear error for genuinely
-        # unserialisable workers/state) so children receive plain bytes that
-        # multiprocessing's own stdlib pickling handles trivially.
-        procs = [
-            self._ctx.Process(
-                target=_mp_worker_entry,
-                args=(
-                    socket_path,
-                    target.worker_id,
-                    _dumps_worker(self._worker_fns[target.worker_id], state),
-                    self._reuse,
-                    self._stderr_files[idx],
-                ),
-                daemon=True,
-            )
-            for idx, target in enumerate(targets)
-        ]
+        try:
+            for target in targets:
+                self._stderr_files.append(_make_stderr_file(target.worker_id))
+            # Serialise with dill up front (raises a clear error for genuinely
+            # unserialisable workers/state) so children receive plain bytes that
+            # multiprocessing's own stdlib pickling handles trivially.
+            procs = [
+                self._ctx.Process(
+                    target=_mp_worker_entry,
+                    args=(
+                        socket_path,
+                        target.worker_id,
+                        _dumps_worker(self._worker_fns[target.worker_id], state),
+                        self._reuse,
+                        self._stderr_files[idx],
+                    ),
+                    daemon=True,
+                )
+                for idx, target in enumerate(targets)
+            ]
+        except BaseException:
+            self._cleanup_stderr_files()
+            raise
         # Scrub the C-level preload from the children's environment. This must
         # happen parent-side: multiprocessing has no per-child env parameter,
         # and a child-side scrub would come too late — LD_PRELOAD is consumed

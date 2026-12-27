@@ -6,7 +6,7 @@ Deterministic concurrency testing for Python.
 pip install frontrun
 ```
 
-Frontrun runs your concurrent code under a scheduler it controls, explores the ways threads (or asyncio tasks, or OS processes) can interleave, and — when an interleaving breaks your invariant — hands you a deterministic, replayable counterexample plus a causal explanation of exactly which operations conflicted. Races either reproduce every time or are proven absent at the explored granularity: no `sleep()` tuning, no stress loops, no flaky retries. In the spirit of Rust's [loom](https://github.com/tokio-rs/loom), for Python.
+Frontrun runs your concurrent code under a scheduler it controls, explores the ways threads (or asyncio tasks, or OS processes) can interleave, and — when an interleaving breaks your invariant — hands you a deterministic, replayable counterexample plus a causal explanation of exactly which operations conflicted. Races either reproduce every time or are absent within the explored granularity and bounds (default `preemption_bound=2`; pass `preemption_bound=None` and check `exhausted=True` for unbounded completeness over modeled accesses): no `sleep()` tuning, no stress loops, no flaky retries. In the spirit of Rust's [loom](https://github.com/tokio-rs/loom), for Python.
 
 ## Sixty seconds: find a race and prove it
 
@@ -52,7 +52,7 @@ Race condition found after 2 interleavings.
   Reproduced 10/10 times (100%)
 ```
 
-Behind that output: frontrun detected the shared-memory accesses at the bytecode level, used DPOR (dynamic partial order reduction, powered by a Rust engine with vector clocks) to prune the 6 possible interleavings down to the 2 meaningfully different ones, found the lost update, and replayed the counterexample schedule 10 more times to confirm it reproduces deterministically. For a detailed walkthrough of how this works, see the [DPOR algorithm documentation](docs/dpor.rst).
+Behind that output: frontrun detected the shared-memory accesses at the bytecode level, used DPOR (dynamic partial order reduction, powered by a Rust engine with vector clocks), stopped on the first failing interleaving (execution 2 of 6 total; with `stop_on_first=False` and `preemption_bound=None`, DPOR explores 4 distinct traces out of 6, or 6 under the default `preemption_bound=2`), and replayed the counterexample schedule 10 more times to confirm it reproduces deterministically. For a detailed walkthrough of how this works, see the [DPOR algorithm documentation](docs/dpor.rst).
 
 ## Not just toy counters: real, unmodified libraries
 
@@ -86,7 +86,7 @@ All approaches have async variants, and `frontrun.explore()` detects async worke
 
 ### 1. DPOR (Systematic Exploration)
 
-DPOR (Dynamic Partial Order Reduction) *systematically* explores every meaningfully different thread interleaving. It automatically detects shared-memory accesses at the bytecode level — attribute reads/writes, subscript accesses, lock operations — and uses vector clocks to determine which orderings are equivalent. Two interleavings that differ only in the order of independent operations (two reads of different objects, say) produce the same outcome, so DPOR runs only one representative from each equivalence class. The quick-start example above uses DPOR: it explored exactly 2 interleavings out of the 6 possible, because the other 4 are equivalent to one of the first two.
+DPOR (Dynamic Partial Order Reduction) *systematically* explores every meaningfully different thread interleaving. It automatically detects shared-memory accesses at the bytecode level — attribute reads/writes, subscript accesses, lock operations — and uses vector clocks to determine which orderings are equivalent. Two interleavings that differ only in the order of independent operations (two reads of different objects, say) produce the same outcome, so DPOR runs only one representative from each equivalence class. In the quick-start example above, DPOR stopped on execution 2 because `stop_on_first=True` hit the lost update immediately (exhaustive unbounded exploration of that counter takes 4 traces out of 6 possible; with the default `preemption_bound=2` it explores 6).
 
 DPOR also detects deadlocks, via wait-for-graph cycle analysis. Here it finds the circular wait in the classic 3-philosopher dining problem:
 
@@ -94,7 +94,7 @@ DPOR also detects deadlocks, via wait-for-graph cycle analysis. Here it finds th
 
 The timeline shows each thread's lock acquisitions (green), context switches (pink arrows), and the point where the deadlock is detected. Run `make screenshot` to regenerate this image from `examples/dpor_dining_philosophers.py`.
 
-**Search strategies:** The default DFS strategy is optimal for **exhaustive exploration** (`stop_on_first=False`) — it produces the minimum number of executions. When the trace space is very large and you have a limited execution budget (`stop_on_first=True` or a low `max_executions`), use a non-DFS strategy like `search="bit-reversal"` to spread exploration across diverse conflict points early, finding bugs faster on average. See [search strategy documentation](docs/search.rst) for details.
+**Search strategies:** The default DFS strategy is optimal for **exhaustive exploration** (`stop_on_first=False`) — it produces the minimum number of executions. When the trace space is very large and you have a limited execution budget (`stop_on_first=True` or a low `max_executions`), use a non-DFS strategy like `search="bit-reversal"` to spread exploration across diverse conflict points early, finding bugs faster on average. See [search strategy documentation](docs/search_strategies.rst) for details.
 
 **Scope and limitations:** DPOR tracks Python bytecode-level conflicts (attribute and subscript reads/writes, lock operations) plus I/O. Redis key-level conflicts are detected by intercepting redis-py's `execute_command()`; activate with `detect_io=True` (works in both sync and async from 0.5). SQL conflicts are detected by intercepting DBAPI `cursor.execute()`. These key/table-level detectors are important: raw socket detection uses `host:port` as the resource ID, so every send and recv to the same server appears to conflict — without key-level or SQL-level refinement this causes a combinatorial explosion of spurious interleavings. C-extension shared state (NumPy arrays, etc.) is not tracked at all. The `frontrun` CLI adds C-level socket interception via `LD_PRELOAD` for opaque drivers, also at the coarse `host:port` level.
 
@@ -259,14 +259,27 @@ def test_redis_counter_race(redis_port):
 
 **Async DPOR** — `detect_io=True` covers Redis in async too:
 
-Seed `counter` to `0` before exploration (and reset it between independent
-test runs), just as the synchronous example's `setup` does.
+Seed `counter` to `0` before exploration (and reset it between every
+execution inside `setup`, just as the synchronous example does):
 
 ```python
 import frontrun
+import redis
 import redis.asyncio as aioredis
 
 async def test_async_redis_race(redis_port):
+    def reset():
+        r = redis.Redis(port=redis_port, decode_responses=True)
+        r.set("counter", "0")
+        r.close()
+
+    def read_counter():
+        r = redis.Redis(port=redis_port, decode_responses=True)
+        try:
+            return int(r.get("counter"))
+        finally:
+            r.close()
+
     async def increment(state):
         r = aioredis.Redis(port=redis_port, decode_responses=True)
         val = int(await r.get("counter"))
@@ -274,12 +287,13 @@ async def test_async_redis_race(redis_port):
         await r.aclose()
 
     result = await frontrun.explore(
-        setup=lambda: None,
+        setup=reset,
         workers=increment,
         count=2,
-        invariant=lambda s: True,  # check Redis directly in a real test
+        invariant=lambda s: read_counter() == 2,
         detect_io=True,
     )
+    assert result.property_holds is False  # DPOR finds the lost-update race
 ```
 
 The same key-level precision applies to hashes (`HGET`/`HSET`), lists, sets, sorted sets, and all other Redis data structures — 160+ commands are classified. See the [Redis technical details](docs/redis.rst) for a full walkthrough.

@@ -88,6 +88,10 @@ def redis_port():
     Yields the port number (int).  Skips the whole module if redis-py is not
     installed, if no Redis is reachable on that port, and redis-server is not
     available to start one.
+
+    Note: when an existing Redis server responds on ``REDIS_PORT``, this fixture
+    reuses it without isolating database contents. Tests must scope and clean up
+    only their own keys (never call ``flushdb()``).
     """
     try:
         import redis as redis_lib

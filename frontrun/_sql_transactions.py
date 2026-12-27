@@ -79,6 +79,7 @@ def _report_or_buffer(
     kind: str,
     *,
     force_immediate: bool = False,
+    report_immediately: bool = False,
     track_row_lock: bool = True,
 ) -> None:
     """Report a SQL access immediately, or buffer it if inside a transaction.
@@ -88,6 +89,12 @@ def _report_or_buffer(
     learn about write-intent conflicts before C-level blocking can occur).
     Transaction atomicity is preserved because the DPOR scheduler still
     skips yielding inside transactions.
+
+    When ``report_immediately=True`` the access is reported right away without
+    queuing a blocking row lock (used under DPOR for plain SELECT reads inside
+    a transaction, since Python observes the value even if the transaction
+    later rolls back, and deferring the read to ROLLBACK would make DPOR
+    interleave writers against an open SQLite read lock).
 
     When a row lock is already held, the access is still reported, but as a
     weak access. This keeps conflicts with plain readers/writers visible
@@ -111,7 +118,7 @@ def _report_or_buffer(
         report_kind = "weak_read"
     else:
         report_kind = kind
-    if in_tx and not force_immediate and not is_autobegin:
+    if in_tx and not force_immediate and not report_immediately and not is_autobegin:
         if not hasattr(store, "_tx_buffer"):
             store._tx_buffer = []
         store._tx_buffer.append((res_id, report_kind))

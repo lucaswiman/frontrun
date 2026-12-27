@@ -121,9 +121,19 @@ def is_redis_tid_suppressed(tid: int) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _safe_utf8_key(key: str) -> str:
+    """Return a UTF-8-encodable key representation for binary keys (e.g. ``b'\\xff'``)."""
+    try:
+        key.encode("utf-8")
+        return key
+    except UnicodeEncodeError:
+        raw = key.encode("utf-8", "surrogateescape")
+        return f"\x00bytes:{raw.hex()}"
+
+
 def _redis_resource_id(key: str, *, db_scope: str | None = None) -> str:
     """Build a resource ID for a Redis key."""
-    resource = f"redis:{key}"
+    resource = f"redis:{_safe_utf8_key(key)}"
     if db_scope is not None:
         resource = f"{resource}:db={db_scope}"
     return resource
@@ -312,8 +322,14 @@ def _unix_socket_server_parts(path: str, connection_kwargs: dict[str, Any]) -> t
 # hand a dead client's database to whatever object next occupies the address.
 _EXACT_DB_ATTR = "_frontrun_selected_db"
 _POSSIBLE_DBS_ATTR = "_frontrun_possible_dbs"
+_WATCHED_KEYS_ATTR = "_frontrun_watched_keys"
+_IN_MULTI_ATTR = "_frontrun_in_multi"
+_QUEUED_SELECTS_ATTR = "_frontrun_queued_selects"
 _client_exact_dbs: dict[int, str] = {}
 _client_possible_dbs: dict[int, set[str]] = {}
+_client_watched_keys: dict[int, set[str]] = {}
+_client_in_multi: dict[int, bool] = {}
+_client_queued_selects: dict[int, list[object]] = {}
 
 
 def _set_client_scope_state(client: Any, attr: str, registry: dict[int, Any], value: Any) -> bool:
@@ -494,12 +510,179 @@ def _iter_pipeline_commands(pipeline: Any) -> Iterator[tuple[str, tuple[Any, ...
             yield cmd_name, cmd_cmd_args
 
 
+def _watch_owners(client: Any) -> list[Any]:
+    owners: list[Any] = []
+    conn = getattr(client, "connection", None)
+    if conn is not None:
+        owners.append(conn)
+    pool = getattr(client, "connection_pool", None)
+    if pool is not None:
+        owners.append(pool)
+    if not owners:
+        owners.append(client)
+    return owners
+
+
+def _record_watched_keys(client: Any, keys: list[str]) -> None:
+    if not keys:
+        return
+    owner = getattr(client, "connection", None) or getattr(client, "connection_pool", None) or client
+    with _redis_state_lock:
+        watched = _get_client_scope_state_unlocked(owner, _WATCHED_KEYS_ATTR, _client_watched_keys)
+        if watched is None:
+            watched = set()
+            if not _set_client_scope_state_unlocked(owner, _WATCHED_KEYS_ATTR, _client_watched_keys, watched):
+                return
+        watched.update(keys)
+
+
+def _get_watched_keys(client: Any) -> list[str]:
+    if client is None:
+        return []
+    keys: set[str] = set()
+    with _redis_state_lock:
+        for owner in _watch_owners(client):
+            watched = _get_client_scope_state_unlocked(owner, _WATCHED_KEYS_ATTR, _client_watched_keys)
+            if watched:
+                keys.update(watched)
+    return sorted(keys)
+
+
+def _clear_watched_keys(client: Any) -> None:
+    if client is None:
+        return
+    with _redis_state_lock:
+        for owner in _watch_owners(client):
+            watched = _get_client_scope_state_unlocked(owner, _WATCHED_KEYS_ATTR, _client_watched_keys)
+            if watched is not None:
+                watched.clear()
+
+
+def _multi_owner(client: Any) -> Any:
+    return getattr(client, "connection", None) or client
+
+
+def _get_in_multi(client: Any) -> bool:
+    owner = _multi_owner(client)
+    return bool(_get_client_scope_state(owner, _IN_MULTI_ATTR, _client_in_multi))
+
+
+def _set_in_multi(client: Any, value: bool) -> None:
+    owner = _multi_owner(client)
+    _set_client_scope_state(owner, _IN_MULTI_ATTR, _client_in_multi, value)
+
+
+def _append_queued_select(client: Any, db: object) -> None:
+    owner = _multi_owner(client)
+    with _redis_state_lock:
+        queued = _get_client_scope_state_unlocked(owner, _QUEUED_SELECTS_ATTR, _client_queued_selects)
+        if queued is None:
+            queued = []
+            if not _set_client_scope_state_unlocked(owner, _QUEUED_SELECTS_ATTR, _client_queued_selects, queued):
+                return
+        queued.append(db)
+
+
+def _drain_queued_selects(client: Any) -> list[object]:
+    owner = _multi_owner(client)
+    with _redis_state_lock:
+        queued = _get_client_scope_state_unlocked(owner, _QUEUED_SELECTS_ATTR, _client_queued_selects)
+        if not queued:
+            return []
+        drained = list(queued)
+        queued.clear()
+        return drained
+
+
+def _update_client_state_after_command(client: Any, cmd_name: str, cmd_args: tuple[Any, ...], result: Any) -> None:
+    """Update live SELECT, MULTI/DISCARD/EXEC, and WATCH state after command execution."""
+    upper_first = cmd_name.upper().split(" ", 1)[0]
+    if upper_first == "MULTI":
+        _set_in_multi(client, True)
+        _drain_queued_selects(client)
+    elif upper_first == "DISCARD":
+        _set_in_multi(client, False)
+        _drain_queued_selects(client)
+        _clear_watched_keys(client)
+    elif upper_first == "EXEC":
+        queued_selects = _drain_queued_selects(client)
+        _set_in_multi(client, False)
+        _clear_watched_keys(client)
+        if queued_selects and isinstance(result, (list, tuple)):
+            for db_arg in queued_selects:
+                _record_client_select_candidate(client, db_arg)
+    elif upper_first == "WATCH" and cmd_args:
+        _record_watched_keys(client, [_redis_arg_text(a) for a in _normalize_cmd_args_encoding(client, cmd_args)])
+    elif upper_first == "UNWATCH":
+        _clear_watched_keys(client)
+    elif upper_first == "SELECT" and cmd_args:
+        # SELECT inside MULTI returns QUEUED and only takes effect on EXEC.
+        if result in (b"QUEUED", "QUEUED") or _get_in_multi(client):
+            _append_queued_select(client, cmd_args[0])
+        else:
+            _record_client_select(client, cmd_args[0])
+    elif upper_first == "RESET":
+        _set_in_multi(client, False)
+        _drain_queued_selects(client)
+        _clear_watched_keys(client)
+        _record_client_select_candidate(client, 0)
+
+
+def _normalize_cmd_args_encoding(client: Any, cmd_args: tuple[object, ...]) -> tuple[object, ...]:
+    """Encode ``str`` arguments using the client's configured wire encoding when non-UTF-8."""
+    if client is None:
+        return cmd_args
+    pool = getattr(client, "connection_pool", None)
+    if pool is None:
+        return cmd_args
+    kwargs = getattr(pool, "connection_kwargs", {})
+    encoding = kwargs.get("encoding")
+    if not isinstance(encoding, str) or encoding.lower().replace("_", "-") in ("utf-8", "utf8"):
+        return cmd_args
+    out: list[object] = []
+    for arg in cmd_args:
+        if isinstance(arg, str):
+            try:
+                out.append(arg.encode(encoding))
+                continue
+            except (LookupError, UnicodeEncodeError):
+                pass
+        out.append(arg)
+    return tuple(out)
+
+
 def _report_pipeline_commands(pipeline: Any) -> bool:
     """Parse a redis Pipeline's command_stack and report all queued accesses.
 
     Returns ``True`` if any command was reported to the I/O layer.
     """
     reported = False
+    watched = _get_watched_keys(pipeline)
+    if watched:
+        reporter = get_io_reporter()
+        if reporter is not None:
+            scope_parts = _get_redis_scope_parts(pipeline)
+            db_scope = _format_redis_db_scope(*scope_parts) if scope_parts is not None else None
+            extra_scopes: list[str] = []
+            if scope_parts is not None:
+                possible_owner = getattr(pipeline, "connection_pool", None) or pipeline
+                with _redis_state_lock:
+                    raw_possible = _get_client_scope_state_unlocked(
+                        possible_owner, _POSSIBLE_DBS_ATTR, _client_possible_dbs
+                    )
+                    possible_dbs = set(raw_possible) if raw_possible else None
+                if possible_dbs:
+                    candidate = {_format_redis_db_scope(scope_parts[0], scope_parts[1], d) for d in possible_dbs}
+                    candidate.discard(db_scope)
+                    extra_scopes = sorted(candidate)
+            for key in watched:
+                reporter(_redis_resource_id(key, db_scope=db_scope), "read")
+                for extra_scope in extra_scopes:
+                    reporter(_redis_resource_id(key, db_scope=extra_scope), "read")
+            reporter(_redis_keyspace_resource_id(db_scope=db_scope), "read")
+            for extra_scope in extra_scopes:
+                reporter(_redis_keyspace_resource_id(db_scope=extra_scope), "read")
+            reported = True
     for cmd_name, cmd_args in _iter_pipeline_commands(pipeline):
         upper_first = cmd_name.upper().split(" ", 1)[0]
         if upper_first == "SELECT" and cmd_args:
@@ -607,11 +790,18 @@ def _report_redis_access(
     if reporter is None:
         return False
 
-    access = parse_redis_access(cmd_name, cmd_args)
+    norm_args = _normalize_cmd_args_encoding(client, cmd_args)
+    access = parse_redis_access(cmd_name, norm_args)
     # Unknown/unparseable commands must not default to zero accesses or a
     # silently-narrow scope: anything without positive modeling evidence gets
     # a coarse conservative database-wide + server-wide keyspace write below.
-    coarse = _needs_coarse_fallback(cmd_name, cmd_args, access)
+    coarse = _needs_coarse_fallback(cmd_name, norm_args, access)
+
+    # Raw EXEC checks any previously WATCHed keys for concurrent modifications.
+    if upper == "EXEC" and client is not None:
+        watched = _get_watched_keys(client)
+        if watched:
+            access = access._replace(read_keys=list(dict.fromkeys((*access.read_keys, *watched))), keyspace="read")
 
     # Transaction control — no key-level reporting needed.
     if not coarse and access.is_transaction_control and not access.read_keys and not access.write_keys:
@@ -882,16 +1072,7 @@ def _intercept_execute_command_scoped(
         reported,
         needs_scheduling_point,
     )
-    upper_first = cmd_name.upper().split(" ", 1)[0]
-    if upper_first == "SELECT" and cmd_args:
-        # SELECT changes connection state only after the server accepts it.
-        # Recording before I/O mis-scopes later commands when SELECT fails.
-        _record_client_select(self, cmd_args[0])
-    elif upper_first == "RESET":
-        # RESET returns the connection to the default database.  Keeping the
-        # old scope *and* adding db 0 as a candidate is the sound
-        # over-approximation (mirrors pooled SELECT handling).
-        _record_client_select_candidate(self, 0)
+    _update_client_state_after_command(self, cmd_name, cmd_args, result)
     return result
 
 
@@ -929,12 +1110,15 @@ def _intercept_pipeline_execute_scoped(
             for cmd_name, cmd_args in _iter_pipeline_commands(self)
         )
 
-    return _run_sync_dpor_envelope(
-        lambda: original_method(self, *args, **kwargs),
-        "redis:PIPELINE",
-        reported,
-        needs_scheduling_point,
-    )
+    try:
+        return _run_sync_dpor_envelope(
+            lambda: original_method(self, *args, **kwargs),
+            "redis:PIPELINE",
+            reported,
+            needs_scheduling_point,
+        )
+    finally:
+        _clear_watched_keys(self)
 
 
 # ---------------------------------------------------------------------------

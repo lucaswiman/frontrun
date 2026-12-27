@@ -112,9 +112,6 @@ class TestAsyncDporSQLAlchemy:
         async def run_test():
             engine = create_async_engine(_ASYNC_DB_URL)
             try:
-                # Reset
-                async with engine.begin() as conn:
-                    await conn.execute(text("UPDATE async_sa_counter SET value = 0 WHERE id = 1"))
 
                 async def increment(_state: object) -> None:
                     async with engine.connect() as conn:
@@ -130,9 +127,9 @@ class TestAsyncDporSQLAlchemy:
                         await conn.commit()
 
                 return await frontrun.explore(
-                    setup=object,
+                    setup=_pg_reset,
                     workers=[increment, increment],
-                    invariant=lambda s: True,
+                    invariant=lambda _s: _pg_value() == 2,
                     detect_io=True,
                     deadlock_timeout=10.0,
                     timeout_per_run=15.0,
@@ -141,7 +138,11 @@ class TestAsyncDporSQLAlchemy:
                 await engine.dispose()
 
         result = asyncio.run(run_test())
-        assert result.num_explored >= 1
+        assert result.property_holds is False, (
+            f"Expected Core lost update to be detected, got property_holds={result.property_holds} "
+            f"after {result.num_explored} interleaving(s)"
+        )
+        assert result.counterexample is not None
 
     def test_finds_lost_update_orm(self, _pg_available) -> None:
         """Async DPOR should detect a lost-update race via SQLAlchemy async ORM."""
@@ -149,12 +150,6 @@ class TestAsyncDporSQLAlchemy:
         async def run_test():
             engine = create_async_engine(_ASYNC_DB_URL)
             try:
-                # Reset
-                async with AsyncSession(engine) as session:
-                    counter = await session.get(AsyncCounter, 1)
-                    if counter is not None:
-                        counter.value = 0
-                        await session.commit()
 
                 async def increment(_state: object) -> None:
                     async with AsyncSession(engine) as session:
@@ -166,9 +161,9 @@ class TestAsyncDporSQLAlchemy:
                         await session.commit()
 
                 return await frontrun.explore(
-                    setup=object,
+                    setup=_pg_reset,
                     workers=[increment, increment],
-                    invariant=lambda s: True,
+                    invariant=lambda _s: _pg_value() == 2,
                     detect_io=True,
                     deadlock_timeout=10.0,
                     timeout_per_run=15.0,
@@ -177,7 +172,11 @@ class TestAsyncDporSQLAlchemy:
                 await engine.dispose()
 
         result = asyncio.run(run_test())
-        assert result.num_explored >= 1
+        assert result.property_holds is False, (
+            f"Expected ORM lost update to be detected, got property_holds={result.property_holds} "
+            f"after {result.num_explored} interleaving(s)"
+        )
+        assert result.counterexample is not None
 
     def test_exploration_completes(self, _pg_available) -> None:
         """Verify the exploration completes without deadlock."""

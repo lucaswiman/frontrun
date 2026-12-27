@@ -142,6 +142,30 @@ _RE_SESSION_LOCAL_LOCK_TIMEOUT = re.compile(
     r'^\s*SET\s+(?:(?:LOCAL|SESSION)\s+)?(?:"LOCK_TIMEOUT"|LOCK_TIMEOUT)\s*(?:=|TO\b)',
     re.I,
 )
+_RE_SQLITE_LOCK_ERROR = re.compile(
+    r"^(?:database|table|database table|database schema)(?:\s+\S+)?\s+is\s+locked\b",
+    re.I,
+)
+_BRIDGE_KIND_RANK = {"weak_read": 1, "read": 2, "weak_write": 3, "write": 4}
+
+
+def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
+    """Return True only for genuine SQLite BUSY/LOCKED errors (not e.g. 'no such table: blocked')."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return _RE_SQLITE_LOCK_ERROR.search(str(exc)) is not None
+
+
+def _has_nowait_lock(ast: Any) -> bool:
+    """Return True if *ast* contains a ``FOR ... NOWAIT`` locking clause."""
+    if ast is None:
+        return False
+    try:
+        from sqlglot import exp  # type: ignore[import-untyped]
+    except ImportError:
+        return False
+    return any(lock_node.args.get("wait") is True for lock_node in ast.find_all(exp.Lock))
 
 
 def _warm_sql_parsers() -> None:
@@ -191,6 +215,7 @@ def _dpor_schedule_and_suppress_sync(
     acquired_row_locks: list[str] | None = None,
     *,
     release_row_locks_on_error: bool = True,
+    is_executemany: bool = False,
 ) -> Any:
     """DPOR scheduling point + endpoint I/O suppression for sync SQL execution.
 
@@ -240,10 +265,12 @@ def _dpor_schedule_and_suppress_sync(
         else:
             if not scheduler.report_and_wait(None, thread_id):
                 raise SchedulerAbort("scheduler aborted before SQL execution")
+    # Never materialize an executemany iterator/generator during suppression or trace formatting.
+    trace_parameters = None if is_executemany else parameters
     if reported:
-        suppress_sql_write(operation, parameters, paramstyle)
+        suppress_sql_write(operation, trace_parameters, paramstyle)
 
-    _set_active_sql_io_context(operation, parameters, paramstyle)
+    _set_active_sql_io_context(operation, trace_parameters, paramstyle)
     # Suppress cooperative lock sync events during the actual DB call.
     # Internal psycopg2/driver locks are implementation details.
     suppress_sync_reporting()
@@ -342,6 +369,7 @@ def _report_single_sql_access(
     deferred_tx_end: list[Any] | None,
     allow_row_level: bool = True,
     is_compound: bool = False,
+    is_last_statement: bool = True,
 ) -> bool:
     """Report a single parsed ``SqlAccessResult`` statement."""
     reported = False
@@ -383,6 +411,12 @@ def _report_single_sql_access(
         if defer_tx_lock_release:
             if access.tx_op in (TxOp.COMMIT, TxOp.ROLLBACK):
                 _prepare_tx_end(reporter, access.tx_op)
+                if is_compound and not is_last_statement:
+                    # Intermediate COMMIT/ROLLBACK inside compound SQL: clear
+                    # transaction state/buffer now so subsequent statements are
+                    # not buffered into the ended transaction, while deferring
+                    # row-lock release until the physical call completes.
+                    _finalize_tx_end(access.tx_op, release_locks=False)
         else:
             _handle_tx_op(reporter, access.tx_op)
         if deferred_tx_end is not None and defer_tx_lock_release:
@@ -398,8 +432,9 @@ def _report_single_sql_access(
         # a second sqlglot.parse_one call — Refactor 3).
         pred_rows: list[list[Any]] = [[]]  # default: one report, no predicates (table-level)
         has_row_level = False
+        has_params = parameters is not None and not (isinstance(parameters, (tuple, list, dict)) and not parameters)
         if allow_row_level and len(all_tables) == 1 and not is_executemany:
-            if parameters is not None:
+            if has_params:
                 resolved = resolve_parameters(operation, parameters, paramstyle)
                 rows = extract_row_level_access(resolved)
             else:
@@ -408,15 +443,21 @@ def _report_single_sql_access(
                 pred_rows = rows
                 has_row_level = True
 
-        # SELECT ... FOR UPDATE acquires blocking row locks; SKIP LOCKED skips
-        # contended rows instead of blocking, so it still reports conflict
-        # accesses (force_immediate=True) without queuing a blocking DPOR row lock.
+        # SELECT ... FOR UPDATE / FOR SHARE acquires blocking row locks;
+        # SKIP LOCKED and NOWAIT do not block in PostgreSQL, so they still
+        # report conflict accesses without queuing a blocking DPOR row lock.
         is_skip_locked = access.lock_intent is LockIntent.UPDATE_SKIP_LOCKED
+        is_nowait = _has_nowait_lock(access.ast)
         lock_update = access.lock_intent in (LockIntent.UPDATE, LockIntent.UPDATE_SKIP_LOCKED)
-        track_locks = not is_skip_locked
+        lock_share = access.lock_intent is LockIntent.SHARE
+        force_immediate_lock = lock_update or lock_share
+        track_locks = not (is_skip_locked or is_nowait)
 
-        # Track which tables already reported their bridge resource in this op.
-        reported_bridges: set[str] = set()
+        # Track the strongest bridge resource kind emitted per table in this op.
+        # Row-level writes emit weak_write (conflicts with table-level/range/
+        # aggregate reads and table-level writes, independent of other weak_read
+        # / weak_write on disjoint rows).  Row-level reads emit weak_read.
+        reported_bridges: dict[str, str] = {}
 
         def report_or_buffer(
             table: str,
@@ -425,6 +466,7 @@ def _report_single_sql_access(
             *,
             bridge_as_read: bool | None = None,
             track_row_lock: bool = True,
+            report_immediately: bool = False,
         ) -> None:
             temporal = access.temporal_clauses.get(table) if access.temporal_clauses else None
             has_row_level_predicates = bool(rows and rows[0])
@@ -432,29 +474,32 @@ def _report_single_sql_access(
             if bridge_as_read is None:
                 bridge_as_read = kind == "read"
 
-            if dpor_ctx is not None and table not in reported_bridges and has_row_level_predicates:
+            if dpor_ctx is not None and has_row_level_predicates:
                 colset = tuple(sorted(p.column for p in rows[0]))
                 primary = _get_primary_colset(table, colset, db_scope=db_scope)
 
                 if colset == primary:
                     if bridge_as_read:
-                        _report_or_buffer(
-                            reporter,
-                            _sql_resource_id(table, [], db_scope=db_scope),
-                            "read",
-                            force_immediate=lock_update,
-                            track_row_lock=False,
-                        )
-                        reported_bridges.add(table)
+                        # FOR UPDATE keeps a strong "read" bridge so it stays
+                        # compatible with other primary-colset reads while
+                        # conflicting with non-primary accesses and writers.
+                        bridge_kind = "read" if lock_update else "weak_read"
+                    else:
+                        bridge_kind = "weak_write"
                 else:
+                    bridge_kind = "write"
+
+                prev_kind = reported_bridges.get(table)
+                if prev_kind is None or _BRIDGE_KIND_RANK[bridge_kind] > _BRIDGE_KIND_RANK[prev_kind]:
                     _report_or_buffer(
                         reporter,
                         _sql_resource_id(table, [], db_scope=db_scope),
-                        "write",
-                        force_immediate=lock_update,
+                        bridge_kind,
+                        force_immediate=force_immediate_lock,
+                        report_immediately=report_immediately,
                         track_row_lock=False,
                     )
-                    reported_bridges.add(table)
+                    reported_bridges[table] = bridge_kind
 
             for row_preds in rows:
                 # Only translate a single-column predicate to a captured INSERT
@@ -468,21 +513,35 @@ def _report_single_sql_access(
                     reporter,
                     res_id,
                     kind,
-                    force_immediate=lock_update,
+                    force_immediate=force_immediate_lock,
+                    report_immediately=report_immediately,
                     track_row_lock=track_row_lock,
                 )
 
-        # Report explicit reads
+        # Report explicit reads.
+        # Under DPOR, pure reads (not also written by the same statement) are
+        # reported immediately even inside an explicit transaction: Python
+        # retains observed values across ROLLBACK/ROLLBACK TO, and reporting
+        # at the SELECT point avoids scheduling writers against an already-
+        # held SQLite shared-cache read lock at ROLLBACK time.
         for table in access.read_tables:
+            is_pure_read = table not in access.write_tables
             if is_skip_locked:
                 kind = "write"
-            elif lock_update and dpor_ctx is not None:
+            elif (lock_update or lock_share) and dpor_ctx is not None:
                 kind = "weak_read"
             elif lock_update:
                 kind = "write"
             else:
                 kind = "read"
-            report_or_buffer(table, kind, pred_rows, bridge_as_read=True, track_row_lock=track_locks)
+            report_or_buffer(
+                table,
+                kind,
+                pred_rows,
+                bridge_as_read=is_pure_read,
+                track_row_lock=track_locks,
+                report_immediately=dpor_ctx is not None and is_pure_read,
+            )
 
         # Report implicit reads from Foreign Key dependencies (child writes validate parent)
         schema = get_schema()
@@ -507,15 +566,22 @@ def _report_single_sql_access(
                 report_or_buffer(fk.ref_table, "read", ref_pred_rows, track_row_lock=False)
 
         # Report implicit conflicts on child tables referencing a modified/deleted parent
-        # (ON DELETE/UPDATE CASCADE / RESTRICT / SET NULL).
+        # (ON DELETE/UPDATE CASCADE / RESTRICT / SET NULL), traversing transitively
+        # and emitting membership (:seq) writes on cascaded child tables.
         delete_tables = access.delete_tables or frozenset()
         parent_mutated_tables = delete_tables | (access.write_tables & access.read_tables)
-        for table in parent_mutated_tables:
-            for ref_fk in schema.get_referencing_fks(table):
+        visited_cascade: set[str] = {t.lower() for t in parent_mutated_tables}
+        cascade_queue: list[tuple[str, list[list[Any]], bool]] = [
+            (table, pred_rows, has_row_level) for table in sorted(parent_mutated_tables)
+        ]
+        cascaded_child_tables: set[str] = set()
+        while cascade_queue:
+            parent_tbl, parent_rows, parent_has_row = cascade_queue.pop(0)
+            for ref_fk in schema.get_referencing_fks(parent_tbl):
                 child_pred_rows: list[list[Any]] = [[]]
-                if has_row_level and ref_fk.ref_column is not None:
+                if parent_has_row and ref_fk.ref_column is not None:
                     mapped_child_rows = []
-                    for row in pred_rows:
+                    for row in parent_rows:
                         parent_val = None
                         for pred in row:
                             if isinstance(pred, EqualityPredicate) and pred.column == ref_fk.ref_column:
@@ -528,18 +594,28 @@ def _report_single_sql_access(
                             break
                     child_pred_rows = mapped_child_rows
                 report_or_buffer(ref_fk.table, "write", child_pred_rows, track_row_lock=False)
+                cascaded_child_tables.add(ref_fk.table)
+                child_key = ref_fk.table.lower()
+                if child_key not in visited_cascade:
+                    visited_cascade.add(child_key)
+                    # Transitive cascades (e.g. p -> c -> g) cannot infer c's PK
+                    # values from p's WHERE clause, so escalate to table-level.
+                    cascade_queue.append((ref_fk.table, [[]], False))
 
         # Report writes
         for table in access.write_tables:
             report_or_buffer(table, "write", pred_rows, track_row_lock=track_locks)
 
         # Membership reads (SELECT/UPDATE) conflict with INSERT/DELETE writes
-        # even when row resources differ.
+        # even when row resources differ.  Never queue synthetic :seq resources
+        # as exclusive physical row locks (prevents deadlocking independent
+        # explicit-ID INSERTs on PostgreSQL).
         insert_tables = access.insert_tables or frozenset()
         for tables, kind in (
             (access.read_tables - access.write_tables, "read"),
             (access.write_tables - access.read_tables, "write"),
             (delete_tables, "write"),
+            (cascaded_child_tables, "write"),
             ((access.write_tables & access.read_tables) - delete_tables, "read"),
         ):
             for table in tables:
@@ -547,7 +623,7 @@ def _report_single_sql_access(
                     reporter,
                     _sql_sequence_resource_id(table, db_scope=db_scope),
                     "write" if table in insert_tables else kind,
-                    track_row_lock=track_locks,
+                    track_row_lock=False,
                 )
 
     return reported
@@ -628,7 +704,8 @@ def _report_sql_access(
     if access.statements and any(stmt.tx_op is not None for stmt in access.statements):
         reported = False
         seen_tx_end = False
-        for stmt in access.statements:
+        last_idx = len(access.statements) - 1
+        for idx, stmt in enumerate(access.statements):
             is_tx_end = stmt.tx_op in (TxOp.COMMIT, TxOp.ROLLBACK)
             if is_tx_end:
                 seen_tx_end = True
@@ -646,6 +723,7 @@ def _report_sql_access(
                 deferred_tx_end=deferred_tx_end if stmt_defer else None,
                 allow_row_level=parameters is None,
                 is_compound=True,
+                is_last_statement=idx == last_idx,
             ):
                 reported = True
         return reported
@@ -817,7 +895,7 @@ def _execute_with_retry(execute: Callable[[], Any]) -> Any:
         try:
             return execute()
         except sqlite3.OperationalError as e:
-            if "locked" not in str(e).lower():
+            if not _is_sqlite_lock_error(e):
                 raise
             time.sleep(0.01 * (i + 1))
 
@@ -831,6 +909,7 @@ def _intercept_execute(
     parameters: Any = None,
     *,
     is_executemany: bool = False,
+    is_executescript: bool = False,
     paramstyle: str = "format",
     extra_kwargs: dict[str, Any] | None = None,
 ) -> Any:
@@ -841,6 +920,7 @@ def _intercept_execute(
             operation,
             parameters,
             is_executemany=is_executemany,
+            is_executescript=is_executescript,
             paramstyle=paramstyle,
             extra_kwargs=extra_kwargs,
         )
@@ -853,6 +933,7 @@ def _intercept_execute_scoped(
     parameters: Any = None,
     *,
     is_executemany: bool = False,
+    is_executescript: bool = False,
     paramstyle: str = "format",
     extra_kwargs: dict[str, Any] | None = None,
 ) -> Any:
@@ -893,6 +974,16 @@ def _intercept_execute_scoped(
     # socket I/O to unrelated endpoints.
     suppress_sql_endpoint(_connection_for_db_object(self))
 
+    native = sqlite_connection(self)
+    if is_executescript and native is not None:
+        store = tx_store()
+        conn_obj = _connection_for_db_object(self)
+        owner = getattr(store, "_tx_connection", None)
+        if getattr(store, "_in_transaction", False) and (owner is None or owner is conn_obj):
+            # SQLite's executescript() always commits any pending transaction
+            # before running the script.
+            handle_connection_commit(release_locks=True, finalize=True)
+
     deferred_tx_end: list[Any] = []
     reported = _report_sql_access(
         operation,
@@ -903,7 +994,6 @@ def _intercept_execute_scoped(
         defer_tx_lock_release=True,
         deferred_tx_end=deferred_tx_end,
     )
-    native = sqlite_connection(self)
     sqlite_write_lock = sqlite_write_lock_for(self, operation)
     statement_row_locks: list[str] = []
 
@@ -919,6 +1009,17 @@ def _intercept_execute_scoped(
             conn_obj = _connection_for_db_object(self)
             for tx_op in deferred_tx_end:
                 _apply_tx_op_after_success(tx_op, conn_obj)
+        except BaseException:
+            if native is not None and not getattr(native, "in_transaction", True):
+                store = tx_store()
+                conn_obj = _connection_for_db_object(self)
+                owner = getattr(store, "_tx_connection", None)
+                if getattr(store, "_in_transaction", False) and (owner is None or owner is conn_obj):
+                    # Conflict clauses such as UPDATE OR ROLLBACK abort the
+                    # entire SQLite transaction on IntegrityError.
+                    _prepare_tx_end(get_io_reporter(), TxOp.ROLLBACK)
+                    _finalize_tx_end(TxOp.ROLLBACK)
+            raise
         finally:
             settle_sqlite_write_lock(native, statement_row_locks)
         return result
@@ -934,6 +1035,7 @@ def _intercept_execute_scoped(
             execute,
             statement_row_locks,
             release_row_locks_on_error=not deferred_tx_end,
+            is_executemany=is_executemany,
         )
 
     result = _execute_with_retry(attempt)
@@ -1065,6 +1167,7 @@ def _make_traced_cursor_class(base_cursor_cls: type, paramstyle: str = "format")
                 sql_script,
                 None,
                 is_executemany=False,
+                is_executescript=True,
                 paramstyle=self._cursor_paramstyle,
             )
 
@@ -1178,14 +1281,20 @@ def _make_traced_sqlite3_connection_class(base_cls: type = sqlite3.Connection) -
                 factory = _get_traced_cursor_class(factory, "qmark")
             return super().cursor(factory)
 
-        def execute(self, sql: Any, parameters: Any = (), /) -> sqlite3.Cursor:  # type: ignore[override]
+        def execute(self, sql: Any, parameters: Any = _MISSING, /) -> sqlite3.Cursor:  # type: ignore[override]
             cur = self.cursor()
-            cur.execute(sql, parameters)
+            if parameters is _MISSING:
+                cur.execute(sql)
+            else:
+                cur.execute(sql, parameters)
             return cur
 
-        def executemany(self, sql: Any, parameters: Any = (), /) -> sqlite3.Cursor:  # type: ignore[override]
+        def executemany(self, sql: Any, parameters: Any = _MISSING, /) -> sqlite3.Cursor:  # type: ignore[override]
             cur = self.cursor()
-            cur.executemany(sql, parameters)
+            if parameters is _MISSING:
+                cur.executemany(sql)  # type: ignore[call-arg]
+            else:
+                cur.executemany(sql, parameters)
             return cur
 
         def executescript(self, sql_script: Any, /) -> sqlite3.Cursor:  # type: ignore[override]
@@ -1293,8 +1402,15 @@ def _patch_sqlite3() -> None:
         _register_connection_db_scope(conn, identity)
         return conn
 
-    sqlite3.connect = wrap_method_metadata(patched_connect, orig_connect, name="connect")  # type: ignore[assignment]
+    patched = wrap_method_metadata(patched_connect, orig_connect, name="connect")
+    sqlite3.connect = patched  # type: ignore[assignment]
     _PATCHES.append((sqlite3, "connect", orig_connect))
+    # SQLAlchemy and Django import sqlite3.dbapi2.connect directly.
+    dbapi2_mod = getattr(sqlite3, "dbapi2", None)
+    if dbapi2_mod is not None:
+        orig_dbapi2_connect = dbapi2_mod.connect
+        dbapi2_mod.connect = patched
+        _PATCHES.append((dbapi2_mod, "connect", orig_dbapi2_connect))
     # Expose for tests via _ORIGINAL_METHODS — key by (cursor_class, method_name)
     _ORIGINAL_METHODS[(sqlite3.Cursor, "execute")] = sqlite3.Cursor.execute
     _ORIGINAL_METHODS[(sqlite3.Cursor, "executemany")] = sqlite3.Cursor.executemany

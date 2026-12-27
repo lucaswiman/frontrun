@@ -21,11 +21,11 @@ from frontrun._async_autopause import _in_scheduler_pause, _task_id_var
 from frontrun._io_detection import get_dpor_context as _get_dpor_context
 from frontrun._patching import patch_method, restore_patches, wrap_method_metadata
 from frontrun._redis_client import (
+    _clear_watched_keys,
     _parse_and_report_execute_command,
-    _record_client_select,
-    _record_client_select_candidate,
     _report_pipeline_commands,
     _suppress_endpoint_io,
+    _update_client_state_after_command,
     suppress_redis_endpoint,
 )
 from frontrun._redis_patch_registry import ASYNC_REDIS_TARGETS
@@ -90,13 +90,7 @@ async def _intercept_execute_command_async(
         return await original_method(self, *args, **kwargs)
     cmd_name, cmd_args, reported = parsed
     result = await _dispatch_async(original_method, self, reported, *args, **kwargs)
-    upper_first = cmd_name.upper().split(" ", 1)[0]
-    if upper_first == "SELECT" and cmd_args:
-        _record_client_select(self, cmd_args[0])
-    elif upper_first == "RESET":
-        # RESET returns the connection to the default database; add db 0 as a
-        # candidate scope (sound over-approximation, mirrors the sync path).
-        _record_client_select_candidate(self, 0)
+    _update_client_state_after_command(self, cmd_name, cmd_args, result)
     return result
 
 
@@ -109,7 +103,10 @@ async def _intercept_pipeline_execute_async(
     """Async version of ``_intercept_pipeline_execute``."""
     suppress_redis_endpoint(self)
     reported = _report_pipeline_commands(self)
-    return await _dispatch_async(original_method, self, reported, *args, **kwargs)
+    try:
+        return await _dispatch_async(original_method, self, reported, *args, **kwargs)
+    finally:
+        _clear_watched_keys(self)
 
 
 # ---------------------------------------------------------------------------

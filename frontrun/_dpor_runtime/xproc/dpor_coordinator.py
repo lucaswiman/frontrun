@@ -17,6 +17,7 @@ next execution until the search tree is exhausted.
 
 from __future__ import annotations
 
+import ast
 import os
 import socket
 import tempfile
@@ -30,6 +31,7 @@ from frontrun._certificate import FrontrunInternalError
 from frontrun._deadlock import DeadlockError, SchedulerAbort, install_wait_for_graph, uninstall_wait_for_graph
 from frontrun._dpor_core import (
     IterationCustomizer,
+    LivenessProbe,
     TerminableWorkerSet,
     WorkerSet,
     dpor_exploration_iter,
@@ -44,6 +46,7 @@ from . import protocol as proto
 from .coordinator import (
     CrossProcessResult,
     _connection_failure,
+    _first_failed_worker_id,
     _launch_error,
     accept_hello_live,
     bind_coordination_listener,
@@ -73,8 +76,21 @@ class _RelayDporScheduler(DporScheduler):
     cross-thread flush must be a no-op here.
     """
 
+    def __init__(self, *args: Any, initial_tree_depth: int = 0, **kwargs: Any) -> None:
+        self._initial_tree_depth = initial_tree_depth
+        self._early_replay_exit = False
+        super().__init__(*args, **kwargs)
+
     def _flush_other_pending_io_for_current_io_unlocked(self, thread_id: int) -> None:
         return
+
+    def mark_done(self, thread_id: int) -> None:
+        if self._initial_tree_depth > 0:
+            with self._engine_lock:
+                trace = self.execution.schedule_trace
+                if trace and len(trace) <= self._initial_tree_depth and trace[-1] == thread_id:
+                    self._early_replay_exit = True
+        super().mark_done(thread_id)
 
 
 class _RelayNoProgressError(TimeoutError):
@@ -148,6 +164,73 @@ def _teardown_relay_tls(scheduler: DporScheduler, worker_id: int) -> None:
 _VALID_ACCESS_KINDS = frozenset({"read", "write", "weak_write", "weak_read"})
 
 
+def _parse_sql_rid(rid: str) -> tuple[str, str | None, str | None, tuple[str, ...] | None] | None:
+    """Parse ``sql:<table>[:history:<t>][:db=<s>][:<pred_key>]``.
+
+    Returns ``(table, temporal, db_scope, colset)`` where ``colset`` is the
+    sorted tuple of column names for a row-level predicate, or ``None`` for
+    table-level / non-predicate resource IDs.
+    """
+    if not rid.startswith("sql:"):
+        return None
+    parts = rid.split(":", 2)
+    if len(parts) < 2 or not parts[1]:
+        return None
+    table = parts[1]
+    rest = parts[2] if len(parts) > 2 else ""
+    temporal: str | None = None
+    db_scope: str | None = None
+
+    if rest.startswith("history:"):
+        after_hist = rest[len("history:") :]
+        if after_hist.startswith("(("):
+            rest = after_hist
+        else:
+            idx_db = after_hist.find(":db=")
+            idx_pred = after_hist.find(":((")
+            splits = [i for i in (idx_db, idx_pred) if i >= 0]
+            if splits:
+                cut = min(splits)
+                temporal = after_hist[:cut]
+                rest = after_hist[cut + 1 :]
+            else:
+                temporal = after_hist
+                rest = ""
+
+    if rest.startswith("db="):
+        after_db = rest[len("db=") :]
+        idx_pred = after_db.find(":((")
+        if idx_pred >= 0:
+            db_scope = after_db[:idx_pred]
+            rest = after_db[idx_pred + 1 :]
+        else:
+            db_scope = after_db
+            rest = ""
+
+    colset: tuple[str, ...] | None = None
+    if rest.startswith("(("):
+        try:
+            parsed = ast.literal_eval(rest)
+        except (ValueError, SyntaxError):
+            parsed = None
+        if (
+            isinstance(parsed, tuple)
+            and parsed
+            and all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in parsed)
+        ):
+            colset = tuple(sorted(item[0] for item in parsed))
+    return table, temporal, db_scope, colset
+
+
+def _sql_table_rid(table: str, temporal: str | None, db_scope: str | None) -> str:
+    resource = f"sql:{table}"
+    if temporal:
+        resource = f"{resource}:history:{temporal}"
+    if db_scope is not None:
+        resource = f"{resource}:db={db_scope}"
+    return resource
+
+
 def _is_valid_access_frame(msg: dict[str, Any]) -> bool:
     rid = msg.get("rid")
     access_kind = msg.get("kind")
@@ -175,6 +258,7 @@ def _relay_loop(
     progress: list[float] | None = None,
     recv_timeout: float | None = None,
     completed: set[int] | None = None,
+    primary_colsets: dict[tuple[str | None, str], tuple[str, ...]] | None = None,
 ) -> None:
     """Translate one worker's socket frames into scheduler calls.
 
@@ -207,6 +291,9 @@ def _relay_loop(
     pending_io = _setup_relay_tls(scheduler, worker_id)
     pending_accesses: list[tuple[int, str, str]] = []
     registered_groups: set[int] = set()
+    table_colsets: dict[tuple[str | None, str], tuple[str, ...]] = (
+        primary_colsets if primary_colsets is not None else {}
+    )
     clean = False
     # True while this worker owns the scheduler turn granted by
     # before_sync_retry: the worker is executing its real driver call, and the
@@ -263,6 +350,32 @@ def _relay_loop(
                     # The pending buffer is flushed when that boundary is granted.
                     rid = msg["rid"]
                     access_kind = msg["kind"]
+                    parsed_sql = _parse_sql_rid(rid)
+                    if parsed_sql is not None:
+                        table, temporal, db_scope, colset = parsed_sql
+                        if colset is not None:
+                            with scheduler._engine_lock:
+                                primary = table_colsets.setdefault((db_scope, table), colset)
+                            table_rid = _sql_table_rid(table, temporal, db_scope)
+                            table_key = _make_object_key(hash(table_rid), table_rid)
+                            if colset != primary:
+                                # Non-primary predicate column set: promote to a
+                                # conservative table-level write so cross-column
+                                # references to the same physical row conflict.
+                                pending_io.append((table_key, "write", True))
+                            else:
+                                # Primary column set: emit a weak/normal read
+                                # bridge matching _sql_cursor so mismatched
+                                # non-primary writes conflict while preserving
+                                # row-level independence for primary accesses.
+                                bridge_kind = "weak_read" if access_kind in ("weak_read", "weak_write") else "read"
+                                pending_io.append((table_key, bridge_kind, True))
+                            if table_key not in registered_groups:
+                                table_group = f"sql:{table}"
+                                group_key = hash(table_group) & 0xFFFFFFFFFFFFFFFF
+                                with scheduler._engine_lock:
+                                    scheduler.engine.register_resource_group(table_key, group_key)
+                                registered_groups.add(table_key)
                     obj_key = _make_object_key(hash(rid), rid)
                     pending_io.append((obj_key, access_kind, True))  # synced=True: Python-level SQL/Redis
                     pending_accesses.append((worker_id, rid, access_kind))
@@ -350,6 +463,9 @@ def _relay_loop(
                 _bump_progress()
                 if granted:
                     publish_pending_accesses()
+                else:
+                    pending_io.clear()
+                    pending_accesses.clear()
                 _reply(sock, granted)
                 if not granted:
                     break
@@ -365,13 +481,16 @@ def _relay_loop(
                 # buffered accesses flush with the thread's PRE-lock
                 # happens-before before lock_acquire is recorded.
                 if not scheduler.before_sync_retry(worker_id):
+                    pending_io.clear()
+                    pending_accesses.clear()
                     _reply(sock, False)
                     break
                 holding_sync_turn = True
-                publish_pending_accesses()
                 try:
                     scheduler.acquire_row_locks(worker_id, list(msg["res"]))
                 except SchedulerAbort:
+                    pending_io.clear()
+                    pending_accesses.clear()
                     scheduler.after_sync_retry(worker_id)
                     holding_sync_turn = False
                     _reply(sock, False)
@@ -383,10 +502,13 @@ def _relay_loop(
                 with scheduler._condition:
                     aborted = bool(scheduler._finished or scheduler._error is not None)
                 if aborted:
+                    pending_io.clear()
+                    pending_accesses.clear()
                     scheduler.after_sync_retry(worker_id)
                     holding_sync_turn = False
                     _reply(sock, False)
                     break
+                publish_pending_accesses()
                 # Keep the turn: the worker performs the real (locked) driver
                 # call after this grant; released when its next frame arrives.
                 _bump_progress()
@@ -405,6 +527,9 @@ def _relay_loop(
                 if granted:
                     holding_io_rid = rid
                     publish_pending_accesses()
+                else:
+                    pending_io.clear()
+                    pending_accesses.clear()
                 _reply(sock, granted)
                 if not granted:
                     break
@@ -453,10 +578,15 @@ def _relay_loop(
             # still propagate.
             pass
     finally:
-        # Flush trailing buffered accesses BEFORE releasing any held sync/IO
-        # turn so they are attributed while this worker still owns its step.
-        _flush_relay_pending_io(scheduler, worker_id, pending_io)
-        publish_pending_accesses()
+        # Flush trailing buffered accesses only if the worker reached a clean
+        # DONE or already owns a granted turn; denied/aborted requests never
+        # executed and must not publish unexecuted accesses.
+        if clean or holding_sync_turn or holding_io_rid is not None:
+            _flush_relay_pending_io(scheduler, worker_id, pending_io)
+            publish_pending_accesses()
+        else:
+            pending_io.clear()
+            pending_accesses.clear()
         if holding_io_rid is not None:
             scheduler.after_io(worker_id, holding_io_rid)
             holding_io_rid = None
@@ -566,10 +696,12 @@ class DporCrossProcessCoordinator:
         self.search = search
         self.reuse_workers = reuse_workers
         self._own_dir: str | None = None
+        self._socket_bound = False
         if socket_path is None:
             self._own_dir = tempfile.mkdtemp(prefix="frontrun-xproc-")
             socket_path = os.path.join(self._own_dir, "s")
         self._relay_no_progress_budget = self._connect_budget
+        self._active_primary_colsets: dict[tuple[str | None, str], tuple[str, ...]] | None = None
         self.socket_path = socket_path
 
     def explore(
@@ -595,17 +727,25 @@ class DporCrossProcessCoordinator:
             raise
         engine_lock = threading.Lock()
         stable_ids = StableObjectIds()
+        primary_colsets: dict[tuple[str | None, str], tuple[str, ...]] = {}
+        self._active_primary_colsets = primary_colsets
         deadline = make_deadline(self.total_timeout)
 
-        listener = bind_coordination_listener(
-            self.socket_path, self.num_workers, self._connect_budget, self._cleanup_socket
-        )
+        try:
+            listener = bind_coordination_listener(
+                self.socket_path, self.num_workers, self._connect_budget, self._cleanup_socket
+            )
+            self._socket_bound = True
+        except BaseException:
+            self._cleanup_socket()
+            raise
         install_wait_for_graph()
 
         persistent_handles: Any = None
         persistent_socks: dict[int, socket.socket] = {}
         persistent_poisoned = False
         num_explored = 0
+        in_flight_truncated = False
         # A preemption-bounded search (the default, preemption_bound=2) only
         # traverses the bounded tree — schedules needing more preemptions are
         # never scheduled — so exhausted=True (documented as "the search space
@@ -668,6 +808,8 @@ class DporCrossProcessCoordinator:
                         )
 
                 execution = step.execution
+                with engine_lock:
+                    initial_tree_depth = int(engine.tree_depth)
                 scheduler = _RelayDporScheduler(
                     engine,
                     execution,
@@ -676,6 +818,7 @@ class DporCrossProcessCoordinator:
                     deadlock_timeout=self.deadlock_timeout,
                     detect_io=True,
                     stable_ids=stable_ids,
+                    initial_tree_depth=initial_tree_depth,
                 )
                 accesses: list[tuple[int, str, str]] = []
                 worker_errors: dict[int, str] = {}
@@ -700,13 +843,21 @@ class DporCrossProcessCoordinator:
                         persistent_poisoned = bool(unclean)
                     else:
                         self._run_spawned(
-                            listener, worker_set, scheduler, accesses, worker_errors, unclean, deadline, completed
+                            listener,
+                            worker_set,
+                            scheduler,
+                            accesses,
+                            worker_errors,
+                            unclean,
+                            deadline,
+                            completed,
                         )
                 except _TotalTimeoutExpiredError as exc:
                     # The in-flight execution was truncated by the user's time
                     # budget: nothing about it was verified, so it neither
-                    # counts as explored nor as a failure — but the search can
-                    # no longer claim exhaustion.
+                    # counts as explored nor as a failure — and the overall
+                    # verdict is inconclusive (unless an earlier failure exists).
+                    in_flight_truncated = True
                     exhausted = False
                     truncation = str(exc)
                     break
@@ -727,9 +878,17 @@ class DporCrossProcessCoordinator:
                     # worker_error rather than a bare exception. Anything
                     # broader (a generic TypeError from launch machinery) is a
                     # bug and must propagate rather than be mislabeled.
-                    return replace(_serialization_failure(exc, num_explored + 1), failures=failures)
+                    return replace(_serialization_failure(exc, num_explored), failures=failures)
                 result = self._evaluate(
-                    execution, scheduler, engine_lock, invariant, worker_errors, accesses, num_explored + 1
+                    execution,
+                    scheduler,
+                    engine_lock,
+                    invariant,
+                    worker_errors,
+                    accesses,
+                    num_explored + 1,
+                    engine=engine,
+                    initial_tree_depth=initial_tree_depth,
                 )
                 if result is not None:
                     if result.ok is None:
@@ -771,6 +930,7 @@ class DporCrossProcessCoordinator:
                         persistent_poisoned = False
                         worker_set.terminate(handles_to_terminate, self.deadlock_timeout)
                     else:
+                        in_flight_truncated = True
                         exhausted = False
                         truncation = (
                             "reused worker became unclean after an incomplete execution and cannot be terminated safely"
@@ -790,13 +950,48 @@ class DporCrossProcessCoordinator:
                     truncation = f"total_timeout={self.total_timeout}s expired before the search space was covered"
             if first_failure is not None:
                 return replace(first_failure, iterations=num_explored, exhausted=exhausted, failures=failures)
+            if self.reuse_workers and persistent_handles is not None and not persistent_poisoned:
+                handles_to_reap = persistent_handles
+                persistent_handles = None
+                for sock in persistent_socks.values():
+                    try:
+                        proto.send_msg(sock, {"t": proto.SHUTDOWN})
+                    except OSError:
+                        pass
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                persistent_socks.clear()
+                alive = worker_set.join(handles_to_reap, self.deadlock_timeout)
+                if isinstance(worker_set, LivenessProbe):
+                    if alive:
+                        detail = worker_set.diagnose(handles_to_reap) or "still alive after join timeout"
+                        return CrossProcessResult(
+                            ok=False,
+                            iterations=num_explored,
+                            exhausted=False,
+                            failure=f"reused worker did not exit cleanly after SHUTDOWN ({detail})",
+                            failure_kind="worker_error",
+                            failures=failures,
+                        )
+                    if worker_set.any_exited(handles_to_reap):
+                        detail = worker_set.diagnose(handles_to_reap) or "nonzero exit"
+                        return CrossProcessResult(
+                            ok=False,
+                            iterations=num_explored,
+                            exhausted=False,
+                            failure=f"reused worker exited abnormally after SHUTDOWN ({detail})",
+                            failure_kind="worker_error",
+                            failures=failures,
+                        )
             if num_explored > 0 and not all(workers_ran):
                 raise FrontrunInternalError(
                     f"DporCrossProcessCoordinator claimed {num_explored} completed iteration(s) without observing "
                     f"DONE from every worker (workers_executed={workers_ran!r})"
                 )
             return CrossProcessResult(
-                ok=True if num_explored > 0 else None,
+                ok=None if (num_explored == 0 or in_flight_truncated) else True,
                 iterations=num_explored,
                 exhausted=exhausted,
                 workers_executed=workers_ran,
@@ -845,6 +1040,7 @@ class DporCrossProcessCoordinator:
         unclean: set[int],
         total_deadline: float | None = None,
         completed: set[int] | None = None,
+        primary_colsets: dict[tuple[str | None, str], tuple[str, ...]] | None = None,
     ) -> None:
         accesses_lock = threading.Lock()
         # Relays update this heartbeat on every received frame or issued grant.
@@ -863,6 +1059,7 @@ class DporCrossProcessCoordinator:
                     progress,
                     self.deadlock_timeout,
                     completed,
+                    primary_colsets,
                 ),
                 name=f"xproc-relay-{wid}",
                 daemon=True,
@@ -986,7 +1183,16 @@ class DporCrossProcessCoordinator:
                 reaped = True
                 raise _launch_error(worker_set, handles, exc) from exc
             try:
-                self._drive_relays(scheduler, socks_by_id, accesses, worker_errors, unclean, total_deadline, completed)
+                self._drive_relays(
+                    scheduler,
+                    socks_by_id,
+                    accesses,
+                    worker_errors,
+                    unclean,
+                    total_deadline,
+                    completed,
+                    self._active_primary_colsets,
+                )
             except _TotalTimeoutExpiredError:
                 # total_timeout is a wall-clock search bound, not permission to
                 # add deadlock_timeout once per child during teardown.  Process
@@ -996,6 +1202,29 @@ class DporCrossProcessCoordinator:
                     worker_set.terminate(handles, min(self.deadlock_timeout, 1.0))
                     reaped = True
                 raise
+            # Close sockets before joining so clean peers exit promptly, and
+            # verify post-DONE exit status before _evaluate can certify a pass.
+            for s in socks_by_id.values():
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            socks_by_id.clear()
+            reaped = True
+            alive = worker_set.join(handles, self.deadlock_timeout)
+            if not worker_errors and scheduler._error is None and isinstance(worker_set, LivenessProbe):
+                if alive:
+                    detail = worker_set.diagnose(handles) or "still alive after join timeout and forcibly terminated"
+                    worker_errors.setdefault(
+                        _first_failed_worker_id(detail),
+                        f"worker process did not exit cleanly after DONE ({detail})",
+                    )
+                elif worker_set.any_exited(handles):
+                    detail = worker_set.diagnose(handles) or "nonzero exit"
+                    worker_errors.setdefault(
+                        _first_failed_worker_id(detail),
+                        f"worker process exited abnormally after DONE ({detail})",
+                    )
         finally:
             for s in socks_by_id.values():
                 try:
@@ -1054,7 +1283,16 @@ class DporCrossProcessCoordinator:
                     unclean.add(wid)
                     return
                 raise
-        self._drive_relays(scheduler, socks_by_id, accesses, worker_errors, unclean, total_deadline, completed)
+        self._drive_relays(
+            scheduler,
+            socks_by_id,
+            accesses,
+            worker_errors,
+            unclean,
+            total_deadline,
+            completed,
+            self._active_primary_colsets,
+        )
 
     def _evaluate(
         self,
@@ -1065,6 +1303,9 @@ class DporCrossProcessCoordinator:
         worker_errors: dict[int, str],
         accesses: list[tuple[int, str, str]],
         num_explored: int,
+        *,
+        engine: Any = None,
+        initial_tree_depth: int | None = None,
     ) -> CrossProcessResult | None:
         """Return a failing or incomplete result, or None if this execution held.
 
@@ -1074,6 +1315,7 @@ class DporCrossProcessCoordinator:
         with engine_lock:
             schedule_trace = list(execution.schedule_trace)
             engine_aborted = bool(getattr(execution, "aborted", False))
+            end_path_position = int(engine.path_position) if engine is not None else None
         err = scheduler._error
 
         def _fail(failure: str, kind: str) -> CrossProcessResult:
@@ -1130,10 +1372,29 @@ class DporCrossProcessCoordinator:
         if worker_errors:
             wid = min(worker_errors)
             return _fail(f"worker {wid} failed: {worker_errors[wid]}", "worker_error")
+        if getattr(scheduler, "_early_replay_exit", False):
+            return incomplete_result(
+                num_explored,
+                f"worker exited before reaching the engine's planned prefix depth "
+                f"{initial_tree_depth} (nondeterministic workload?)",
+            )
+        if (
+            not engine_aborted
+            and initial_tree_depth is not None
+            and end_path_position is not None
+            and end_path_position < initial_tree_depth
+        ):
+            return incomplete_result(
+                num_explored,
+                f"execution ended after {end_path_position} scheduling step(s) before reaching "
+                f"the engine's planned prefix depth {initial_tree_depth} (nondeterministic workload?)",
+            )
         if not invariant():
             detail = getattr(invariant, "last_failure_message", None)
             return _fail(f"invariant violated: {detail}" if detail else "invariant violated", "invariant")
         return None
 
     def _cleanup_socket(self) -> None:
-        cleanup_socket_path(self.socket_path, self._own_dir)
+        unlink_socket = self._socket_bound
+        self._socket_bound = False
+        cleanup_socket_path(self.socket_path, self._own_dir, unlink_socket=unlink_socket)

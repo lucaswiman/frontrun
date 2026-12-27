@@ -22,10 +22,16 @@ rather than an SMT solver like z3 because:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
+
+# Strict ASCII numeric pattern so strings like '01', '1.00', '-5', '1e0'
+# canonicalize consistently with numeric literals (e.g. SQLite affinity
+# coerces WHERE id = '01' to integer 1), without matching Python underscores.
+_RE_NUMERIC_STR = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 
 # Maximum number of values in an IN-list before falling back to table-level.
 _MAX_IN_LIST_SIZE = 32
@@ -102,14 +108,24 @@ def extract_equality_predicates(sql: str, *, ast: Any | None = None) -> list[Pre
 
 def _canonicalize_numeric_literal(raw: str) -> str:
     """Canonicalize numeric SQL literals so ``1``, ``01``, and ``1.00`` match."""
+    stripped = raw.strip()
+    if not _RE_NUMERIC_STR.match(stripped):
+        return raw
     try:
-        dec = Decimal(raw).normalize()
+        dec = Decimal(stripped)
+        if not dec.is_finite():
+            return raw
         if dec == 0:
             return "0"
+        # Avoid unbounded memory expansion on huge exponents like '1e999999'.
+        exp_val = dec.as_tuple().exponent
+        if isinstance(exp_val, int) and abs(exp_val) > 1000:
+            return raw
+        dec = dec.normalize()
         if dec == dec.to_integral_value():
             return str(int(dec))
         return format(dec, "f")
-    except InvalidOperation:
+    except (InvalidOperation, OverflowError, ValueError):
         return raw
 
 
@@ -119,17 +135,23 @@ def _literal_value(node: Any) -> str | None:
     sqlglot parses ``-5`` as ``Neg(Literal(5))`` rather than ``Literal("-5")``.
     Treating only bare ``Literal`` nodes as values silently drops negative keys
     (negative balances, offsets, sentinel ids), collapsing disjoint negative
-    rows to a table-level resource.  Returns ``None`` for non-literal values so
-    callers fall back to table-level as before.
+    rows to a table-level resource.  Also canonicalizes numeric-looking string
+    literals (e.g. ``'01'`` -> ``'1'``) to stay sound under database type
+    coercion (SQLite integer affinity).  Returns ``None`` for non-literal
+    values so callers fall back to table-level as before.
     """
     from sqlglot import exp  # type: ignore[import-untyped]
 
     if isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal):
         raw = "-" + str(node.this.this)
-        return _canonicalize_numeric_literal(raw) if node.this.is_number else raw
+        if node.this.is_number or _RE_NUMERIC_STR.match(raw.strip()):
+            return _canonicalize_numeric_literal(raw)
+        return raw
     if isinstance(node, exp.Literal):
         raw = str(node.this)
-        return _canonicalize_numeric_literal(raw) if node.is_number else raw
+        if node.is_number or _RE_NUMERIC_STR.match(raw.strip()):
+            return _canonicalize_numeric_literal(raw)
+        return raw
     return None
 
 
@@ -245,6 +267,11 @@ def extract_row_level_access(sql: str, *, ast: Any | None = None) -> list[list[E
 
     # 1. Handle INSERT INTO ... VALUES (...)
     if isinstance(ast, exp.Insert) and isinstance(ast.expression, exp.Values):
+        # INSERT OR REPLACE / REPLACE INTO may delete an arbitrary conflicting
+        # row matching any UNIQUE constraint.  Fall back to table-level access.
+        alt = ast.args.get("alternative")
+        if alt is not None and str(alt).upper() == "REPLACE":
+            return None
         # ON CONFLICT ... DO UPDATE / ON DUPLICATE KEY UPDATE may mutate rows
         # outside the inserted key tuple (e.g. changing a conflict/unique column).
         # Fall back conservatively to table-level access.
@@ -293,6 +320,11 @@ def extract_row_level_access(sql: str, *, ast: Any | None = None) -> list[list[E
         # status='done'), so narrowing to the old WHERE key would miss conflicts
         # with readers/writers targeting the new value. Fall back to table-level.
         if isinstance(ast, exp.Update):
+            # UPDATE OR REPLACE may delete an arbitrary conflicting row matching
+            # any UNIQUE constraint.  Fall back to table-level access.
+            alt = ast.args.get("alternative")
+            if alt is not None and str(alt).upper() == "REPLACE":
+                return None
             mutated_cols: set[str] = set()
             for assignment in ast.args.get("expressions") or []:
                 if isinstance(assignment, exp.EQ):

@@ -851,8 +851,10 @@ def test_redis_execute_command_string_preserves_key_case() -> None:
     set_io_reporter(lambda res, kind: events.append((res, kind)))
 
     _redis_client._parse_and_report_execute_command(("GET foo",), client)
-    assert any(res.endswith(":foo") or res == "redis:foo" for res, _k in events), f"key case lost: {events}"
-    assert not any(res.endswith(":FOO") for res, _k in events), f"uppercased key reported: {events}"
+    assert any(res == "redis:foo" or res.startswith("redis:foo:") for res, _k in events), f"key case lost: {events}"
+    assert not any(res == "redis:FOO" or res.startswith("redis:FOO:") for res, _k in events), (
+        f"uppercased key reported: {events}"
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -48,6 +48,7 @@ def finalize_marker_executor_run(
     task_errors: dict[str, BaseException],
     coordinator: ThreadCoordinator,
     timeout_message: Callable[[list[threading.Thread]], str],
+    marker_registry: MarkerRegistry | None = None,
 ) -> None:
     """Join worker threads and validate post-conditions for a marker-based run.
 
@@ -61,10 +62,22 @@ def finalize_marker_executor_run(
             schedule was partially consumed but not completed.
         BaseException: The first failure found in ``task_errors``.
     """
-    alive = join_threads_with_deadline(threads, timeout)
+    if timeout is None:
+        # Poll briefly while waiting without a caller timeout so a latched
+        # coordinator error (e.g. execution-lock stall while a peer blocks in
+        # user code) surfaces promptly instead of hanging forever.
+        while True:
+            alive = join_threads_with_deadline(threads, 0.05)
+            if not alive:
+                break
+            if coordinator.error is not None:
+                raise coordinator.error
+    else:
+        alive = join_threads_with_deadline(threads, timeout)
     if alive:
         msg = timeout_message(alive)
         coordinator.report_error(TimeoutError(msg))
+        join_threads_with_deadline(alive, 0.05)
         raise TimeoutError(msg)
 
     if task_errors:
@@ -78,13 +91,16 @@ def finalize_marker_executor_run(
     if coordinator.error is not None:
         raise coordinator.error
 
-    # If at least one step was processed (so the schedule was in use) but the
-    # full schedule wasn't completed, the remaining steps are an error.  The
-    # low-level executor keeps its historical zero-step behavior for dynamic
-    # ``exec`` source that linecache cannot inspect; the exhaustive exploration
-    # API validates step zero separately.
+    # If the schedule wasn't completed, remaining steps are an error. Keep the
+    # historical zero-step allowance only when uninspectable dynamic source
+    # (e.g. ``exec`` code unavailable to linecache) was scanned.
+    all_inspectable = (
+        marker_registry._had_inspectable_source and not marker_registry._had_uninspectable_source
+        if marker_registry is not None
+        else False
+    )
     if (
-        coordinator.current_step > 0
+        (coordinator.current_step > 0 or all_inspectable)
         and coordinator.current_step < len(coordinator.schedule.steps)
         and not coordinator.completed
     ):
@@ -103,6 +119,8 @@ class MarkerRegistry:
     def __init__(self):
         self._markers: dict[tuple[str, int], str] = {}  # (filename, lineno) -> marker_name
         self._scanned_files: set[str] = set()
+        self._had_inspectable_source = False
+        self._had_uninspectable_source = False
         self._lock = real_lock()
 
     def scan_frame(self, frame: Any) -> None:  # type: ignore[name-defined]
@@ -140,6 +158,10 @@ class MarkerRegistry:
                     lines.append(line)
                     line_num += 1
 
+                if lines:
+                    self._had_inspectable_source = True
+                else:
+                    self._had_uninspectable_source = True
                 readline = io.StringIO("".join(lines)).readline
                 try:
                     for tok in tokenize.generate_tokens(readline):
@@ -184,10 +206,24 @@ class _ConditionLock:
     def acquire(self) -> bool:
         tid = threading.get_ident()
         with self._condition:
+            deadline = time.monotonic() + self._coordinator.deadlock_timeout if self._coordinator is not None else None
             while self._owner is not None and self._owner != tid:
                 if self._coordinator is not None and self._coordinator.error is not None:
                     raise self._coordinator.error
-                self._condition.wait()
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        assert self._coordinator is not None
+                        if self._coordinator.error is None:
+                            self._coordinator.error = TimeoutError(
+                                f"Schedule stall: execution lock held for >{self._coordinator.deadlock_timeout}s at step "
+                                f"{self._coordinator.current_step}/{len(self._coordinator.schedule.steps)}"
+                            )
+                        self._condition.notify_all()
+                        raise self._coordinator.error
+                    self._condition.wait(timeout=remaining)
+                else:
+                    self._condition.wait()
             if self._coordinator is not None and self._coordinator.error is not None:
                 raise self._coordinator.error
             self._owner = tid

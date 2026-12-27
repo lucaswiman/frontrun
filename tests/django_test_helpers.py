@@ -45,6 +45,19 @@ def configure_django(django, settings, db_name: str) -> None:
         django.setup()
 
 
+def _require_safe_test_db(db_name: str) -> None:
+    """Refuse destructive table drops on databases that do not look like dedicated test DBs."""
+    if os.environ.get("FRONTRUN_ALLOW_DESTRUCTIVE_DB") == "1":
+        return
+    if "test" in db_name.lower():
+        return
+    raise RuntimeError(
+        f"Refusing to DROP Django tables in database {db_name!r} because it does not look like a "
+        "dedicated test database (unset DATABASE_URL, point it at a database whose name contains "
+        "'test', or set FRONTRUN_ALLOW_DESTRUCTIVE_DB=1)."
+    )
+
+
 @pytest.fixture(scope="module", name="_pg_available")
 def _pg_available_fixture():
     """Ensure Postgres is available and own setup/teardown of Django tables."""
@@ -53,6 +66,7 @@ def _pg_available_fixture():
     from django.db import connection
 
     db_name = settings.DATABASES["default"]["NAME"]
+    _require_safe_test_db(str(db_name))
     try:
         connection.ensure_connection()
     except Exception:

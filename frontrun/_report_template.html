@@ -48,12 +48,24 @@ function escapeHtml(value) {
 }
 
 // Parse a lock reference from a deadlock cycle description.
-// Handles "lock <decimal>", "row_lock <decimal>", and legacy "0x<hex>" forms.
+// Handles "lock <decimal>", "row_lock <decimal>", "row_lock <name>", and legacy "0x<hex>" forms.
 function parseLockRef(lockStr) {
-  if (lockStr.startsWith('row_lock 0x')) return parseInt(lockStr.slice(11), 16);
-  if (lockStr.startsWith('row_lock '))   return parseInt(lockStr.slice(9), 10);
-  if (lockStr.startsWith('lock 0x'))     return parseInt(lockStr.slice(7), 16);
-  if (lockStr.startsWith('lock '))       return parseInt(lockStr.slice(5), 10);
+  if (lockStr.startsWith('row_lock 0x')) {
+    const n = parseInt(lockStr.slice(11), 16);
+    return Number.isNaN(n) ? lockStr : n;
+  }
+  if (lockStr.startsWith('row_lock ')) {
+    const rest = lockStr.slice(9);
+    return /^\d+$/.test(rest) ? parseInt(rest, 10) : lockStr;
+  }
+  if (lockStr.startsWith('lock 0x')) {
+    const n = parseInt(lockStr.slice(7), 16);
+    return Number.isNaN(n) ? lockStr : n;
+  }
+  if (lockStr.startsWith('lock ')) {
+    const rest = lockStr.slice(5);
+    return /^\d+$/.test(rest) ? parseInt(rest, 10) : lockStr;
+  }
   return NaN;
 }
 
@@ -80,7 +92,7 @@ class DporNav extends HTMLElement {
   static get observedAttributes() { return ['current']; }
   attributeChangedCallback() { if (this.shadowRoot) this._syncPageToCurrent(); }
 
-  _isFail(ex) { return !ex.invariant_held || ex.was_deadlock; }
+  _isFail(ex) { return ex.invariant_held === false || ex.was_deadlock; }
 
   _syncPageToCurrent() {
     const execs = DATA.executions;
@@ -182,7 +194,7 @@ class DporNav extends HTMLElement {
         </div>
         <button class="ctrl-btn" id="next-page" ${page >= totalPages - 1 ? 'disabled' : ''}>&gt;</button>
         <span class="page-info">${page + 1}/${totalPages}</span>
-        <span class="stats">${filtered.length}${this._showFailed ? '' : '/' + execs.length} explored</span>
+        <span class="stats">${filtered.length}${this._showFailed ? '' : '/' + execs.length} explored${DATA.truncated ? ' (truncated)' : ''}</span>
       </div>
     `;
 
@@ -244,7 +256,8 @@ class DporTimeline extends HTMLElement {
     const deadlockAt = exec.deadlock_at ?? null;
     const trace = deadlockAt !== null ? exec.schedule_trace.slice(0, deadlockAt) : exec.schedule_trace;
     const switches = exec.switch_points.filter(sp => sp.schedule_index < trace.length);
-    const numThreads = DATA.num_threads;
+    const maxTidInTrace = trace.reduce((m, t) => (t > m ? t : m), -1);
+    const numThreads = Math.max(DATA.num_threads, maxTidInTrace + 1);
 
     // Layout constants
     const colWidth = 200;
@@ -492,22 +505,8 @@ class DporTimeline extends HTMLElement {
       return best;
     }
 
-    // Compute cumulative lock state at each event (for the tooltip modal)
+    // Lock state is reconstructed on demand in the modal (avoids O(N^2) snapshot cloning).
     const lockStateAtEvent = [];
-    const _heldBy = new Map();   // lock_id → thread_id
-    const _waiting = new Map();  // lock_id → Set<thread_id>
-    for (const le of (exec.lock_events || [])) {
-      lockStateAtEvent.push({ heldBy: new Map(_heldBy), waiting: new Map([..._waiting].map(([k, v]) => [k, new Set(v)])) });
-      if (le.event_type === 'acquire') {
-        _heldBy.set(le.lock_id, le.thread_id);
-        if (_waiting.has(le.lock_id)) _waiting.get(le.lock_id).delete(le.thread_id);
-      } else if (le.event_type === 'release') {
-        _heldBy.delete(le.lock_id);
-      } else if (le.event_type === 'wait') {
-        if (!_waiting.has(le.lock_id)) _waiting.set(le.lock_id, new Set());
-        _waiting.get(le.lock_id).add(le.thread_id);
-      }
-    }
 
     // Render lock acquire/release/wait tick marks
     let lockMarks = '';
@@ -582,14 +581,18 @@ class DporTimeline extends HTMLElement {
     let headers = '';
     for (let t = 0; t < numThreads; t++) {
       const x = threadX(t);
-      headers += `<text x="${x}" y="16" text-anchor="middle" fill="var(--text)" font-size="12" font-weight="bold">${escapeHtml(DATA.thread_names[t])}</text>`;
+      const tName = DATA.thread_names[t]
+        ? escapeHtml(DATA.thread_names[t])
+        : escapeHtml(t >= DATA.num_threads ? `Actor ${t}` : `Thread ${t}`);
+      headers += `<text x="${x}" y="16" text-anchor="middle" fill="var(--text)" font-size="12" font-weight="bold">${tName}</text>`;
       // Column line
       headers += `<line x1="${x}" y1="${headerHeight}" x2="${x}" y2="${svgHeight - 10}" stroke="var(--border)" stroke-width="1" stroke-dasharray="4,4"/>`;
     }
 
     // Execution info
-    const statusColor = (!exec.invariant_held || exec.was_deadlock) ? 'var(--red)' : 'var(--green)';
-    const statusText = exec.was_deadlock ? 'DEADLOCK' : (!exec.invariant_held ? 'INVARIANT VIOLATED' : 'PASSED');
+    const isTruncated = Boolean(exec.truncated || exec.invariant_held === null);
+    const statusColor = (exec.invariant_held === false || exec.was_deadlock) ? 'var(--red)' : (isTruncated ? 'var(--yellow)' : 'var(--green)');
+    const statusText = exec.was_deadlock ? 'DEADLOCK' : (exec.invariant_held === false ? 'INVARIANT VIOLATED' : (isTruncated ? 'TRUNCATED' : 'PASSED'));
 
     let racesListHtml = '';
     if (exec.race_info && exec.race_info.length > 0) {
@@ -1088,7 +1091,7 @@ class DporModal extends HTMLElement {
     const allLockIds = new Set([...heldBy.keys(), ...waiting.keys()]);
     let tableRows = '';
     for (const lockId of allLockIds) {
-      const lbl = lockIdToLabel.get(lockId) || '?';
+      const lbl = lockIdToLabel.get(lockId) || (typeof lockId === 'string' ? lockId : '?');
       const holder = heldBy.get(lockId);
       const ws = waiting.get(lockId) || new Set();
       const holderStr = holder !== undefined ? (DATA.thread_names[holder] || `Thread ${holder}`) : '—';
@@ -1103,10 +1106,11 @@ class DporModal extends HTMLElement {
     }
     if (!tableRows) tableRows = `<tr><td colspan="3" style="padding:6px 12px;color:var(--text-dim)">No lock state recorded.</td></tr>`;
 
-    // Cycle description — append the starting node to visually close the cycle
+    // Cycle description — append the starting node only if the cycle isn't already closed
     let cycleHtml = '';
     if (cycleNodes.length > 0) {
-      const displayNodes = [...cycleNodes, cycleNodes[0]]; // close the loop
+      const alreadyClosed = cycleNodes.length > 1 && cycleNodes[cycleNodes.length - 1] === cycleNodes[0];
+      const displayNodes = alreadyClosed ? cycleNodes : [...cycleNodes, cycleNodes[0]];
       const parts = displayNodes.map(p =>
         p.startsWith('thread ')
           ? `<span style="color:var(--blue)">${escapeHtml(p)}</span>`
@@ -1318,7 +1322,7 @@ customElements.define('dpor-modal', DporModal);
 
 // ---- <dpor-report> (root) ----
 class DporReport extends HTMLElement {
-  _isFail(ex) { return !ex.invariant_held || ex.was_deadlock; }
+  _isFail(ex) { return ex.invariant_held === false || ex.was_deadlock; }
 
   _filteredIndices() {
     if (!this._showFailed) return DATA.executions.map((_, i) => i);

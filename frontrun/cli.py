@@ -219,10 +219,20 @@ def main(argv: list[str] | None = None) -> int:
             return 128 + (-returncode)
         return returncode
     except KeyboardInterrupt:
-        try:
-            proc.send_signal(signal.SIGINT)
-        except OSError:
-            pass
+        # When parent and child share a process group, the kernel already
+        # delivered SIGINT to both; forwarding another SIGINT would send it
+        # twice and could interrupt the child's cleanup handler.
+        same_pgroup = False
+        if hasattr(os, "getpgid"):
+            try:
+                same_pgroup = os.getpgid(proc.pid) == os.getpgrp()
+            except OSError:
+                same_pgroup = False
+        if not same_pgroup:
+            try:
+                proc.send_signal(signal.SIGINT)
+            except OSError:
+                pass
         try:
             proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:

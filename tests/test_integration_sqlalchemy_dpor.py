@@ -62,35 +62,42 @@ def engine(_pg_available):
 
 
 def test_sqlalchemy_dpor_per_thread_connections(engine) -> None:
-    """Each thread gets its own connection via get_connection()."""
+    """Each thread gets its own distinct connection via get_connection()."""
     from sqlalchemy import text
 
     from frontrun.contrib.sqlalchemy import get_connection, sqlalchemy_dpor
-
-    observed_conn_ids: list[int] = []
 
     class _State:
         def __init__(self) -> None:
             with engine.connect() as conn:
                 conn.execute(text("DELETE FROM sa_dpor_test"))
                 conn.commit()
-            self.results: list[str | None] = [None, None]
+            self.conn_ids: list[int | None] = [None, None]
+            self.conns: list[object | None] = [None, None]
 
-    def _thread_fn(state: _State) -> None:
-        conn = get_connection()
-        observed_conn_ids.append(id(conn))
-        state.results[0] = "ok"
+    def _make_thread_fn(idx: int):
+        def _thread_fn(state: _State) -> None:
+            conn = get_connection()
+            state.conns[idx] = conn  # keep both alive so ids cannot be reused
+            state.conn_ids[idx] = id(conn)
+
+        return _thread_fn
+
+    def _invariant(state: _State) -> bool:
+        return (
+            state.conn_ids[0] is not None and state.conn_ids[1] is not None and state.conn_ids[0] != state.conn_ids[1]
+        )
 
     result = sqlalchemy_dpor(
         engine=engine,
         setup=_State,
-        threads=[_thread_fn],
-        invariant=lambda s: True,
+        threads=[_make_thread_fn(0), _make_thread_fn(1)],
+        invariant=_invariant,
         lock_timeout=2000,
     )
 
+    result.assert_holds()
     assert result.num_explored >= 1
-    assert len(observed_conn_ids) >= 1
 
 
 def test_sqlalchemy_dpor_lock_timeout_injection(engine) -> None:

@@ -8,8 +8,12 @@ on:
       - 'frontrun/**'
       - 'crates/**'
       - 'tests/**'
-      - 'docs/conf.py'
+      - 'docs/**'
       - 'examples/**'
+      - 'scripts/**'
+      - 'README.md'
+      - 'SKILL.md'
+      - 'CHANGELOG.rst'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build_backend.py'
@@ -21,8 +25,12 @@ on:
       - 'frontrun/**'
       - 'crates/**'
       - 'tests/**'
-      - 'docs/conf.py'
+      - 'docs/**'
       - 'examples/**'
+      - 'scripts/**'
+      - 'README.md'
+      - 'SKILL.md'
+      - 'CHANGELOG.rst'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build_backend.py'
@@ -64,6 +72,28 @@ jobs:
           .venv-3.14/bin/ruff check frontrun tests build_backend.py scripts docs/conf.py
           .venv-3.14/bin/ruff format --check frontrun tests build_backend.py scripts docs/conf.py
           .venv-3.14/bin/pyright
+
+  rust-test:
+    name: Rust Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/io
+
+      - name: Run Rust unit tests
+        run: |
+          cargo test --manifest-path crates/dpor/Cargo.toml
+          cargo test --manifest-path crates/io/Cargo.toml
 
   test:
     name: Tests (Python ${{ matrix.python }})

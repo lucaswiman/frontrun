@@ -235,6 +235,12 @@ def _parse_sort(cmd_args: tuple[object, ...]) -> RedisAccessResult:
     )
 
 
+# Subcommands of allowlisted parent commands (INFO, CLUSTER) whose output
+# depends on the live keyspace contents / cardinality.
+_DATA_DEPENDENT_INFO_SECTIONS = frozenset({"KEYSPACE", "ALL", "EVERYTHING", "DEFAULT"})
+_DATA_DEPENDENT_CLUSTER_SUBS = frozenset({"GETKEYSINSLOT", "COUNTKEYSINSLOT"})
+
+
 def _parse_migrate(cmd_args: tuple[object, ...]) -> RedisAccessResult:
     """Parse MIGRATE, skipping AUTH/AUTH2 credential arguments before locating KEYS."""
     keys: list[str] = []
@@ -251,10 +257,7 @@ def _parse_migrate(cmd_args: tuple[object, ...]) -> RedisAccessResult:
         elif token == "AUTH2":
             i += 3
         elif token == "KEYS":
-            for k in cmd_args[i + 1 :]:
-                ks = _arg_str(k)
-                if ks != "":
-                    keys.append(ks)
+            keys.extend(_arg_str(k) for k in cmd_args[i + 1 :])
             break
         else:
             i += 1
@@ -318,12 +321,25 @@ def parse_redis_access(cmd_name: str, cmd_args: tuple[object, ...]) -> RedisAcce
         A ``RedisAccessResult`` with the read/write key sets and the
         database-wide keyspace intent-lock kind (see ``_keyspace_kind``).
     """
-    upper = cmd_name.upper()
+    # Split compound command strings (e.g. "GET foo", "XGROUP CREATE") before
+    # uppercasing so embedded keys keep their exact case.
+    if " " in cmd_name:
+        cmd_word, rest = cmd_name.split(" ", 1)
+        upper = cmd_word.upper()
+        cmd_args = (rest, *cmd_args)
+    else:
+        upper = cmd_name.upper()
     result = _parse_redis_access_keys(upper, cmd_args)
+    if result.keyspace is None and cmd_args:
+        first_arg_upper = _arg_str(cmd_args[0]).upper()
+        if (upper == "INFO" and first_arg_upper in _DATA_DEPENDENT_INFO_SECTIONS) or (
+            upper == "CLUSTER" and first_arg_upper in _DATA_DEPENDENT_CLUSTER_SUBS
+        ):
+            return result._replace(keyspace="write")
     # Use the *normalized* command for keyspace classification (compound names
-    # like "XGROUP CREATE" are split inside the helper, but our keyspace sets
-    # only contain single-word commands, so the first word is what matters).
-    keyspace = _keyspace_kind(upper.split(" ", 1)[0], result)
+    # like "XGROUP CREATE" are split above, and our keyspace sets only contain
+    # single-word commands, so the first word is what matters).
+    keyspace = _keyspace_kind(upper, result)
     if keyspace is None:
         return result
     return result._replace(keyspace=keyspace)

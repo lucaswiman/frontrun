@@ -464,7 +464,7 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
 
         # SAVEPOINT <name> — sqlglot misparses as Alias
         if upper.startswith("SAVEPOINT "):
-            parts = stripped[10:].strip().split()
+            parts = _tokenize_outside_quotes(stripped[10:].strip())
             if parts:
                 return _CachedSqlAccessResult(
                     frozenset(), frozenset(), None, SavepointOp("savepoint", _strip_quotes(parts[0])), None
@@ -475,7 +475,7 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
             rest = stripped[8:].strip()
             if rest.upper().startswith("SAVEPOINT "):
                 rest = rest[10:].strip()
-            parts = rest.split()
+            parts = _tokenize_outside_quotes(rest)
             if parts:
                 return _CachedSqlAccessResult(
                     frozenset(), frozenset(), None, SavepointOp("release", _strip_quotes(parts[0])), None
@@ -660,7 +660,12 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
         # Transaction control
         if isinstance(ast, exp.Transaction):
             tx_op = TxOp.BEGIN
-        elif isinstance(ast, exp.Commit):
+        elif isinstance(ast, (exp.Commit, exp.EndStatement)) or (
+            isinstance(ast, exp.Alias)
+            and isinstance(ast.this, exp.Column)
+            and ast.this.name.upper() == "END"
+            and ast.alias.upper() in ("TRANSACTION", "WORK")
+        ):
             tx_op = TxOp.COMMIT
         elif isinstance(ast, exp.Rollback):
             sp = ast.args.get("savepoint")
@@ -668,6 +673,13 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
                 tx_op = SavepointOp("rollback_to", sp.name)
             else:
                 tx_op = TxOp.ROLLBACK
+        elif (isinstance(ast, exp.Column) and ast.name.upper() == "ABORT") or (
+            isinstance(ast, exp.Alias)
+            and isinstance(ast.this, exp.Column)
+            and ast.this.name.upper() == "ABORT"
+            and ast.alias.upper() in ("TRANSACTION", "WORK")
+        ):
+            tx_op = TxOp.ROLLBACK
         elif isinstance(ast, exp.Set):
             # SET AUTOCOMMIT = 0/OFF/FALSE → BEGIN, 1/ON/TRUE → COMMIT
             for item in ast.find_all(exp.SetItem):
@@ -784,6 +796,9 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
                     if target_node is not None:
                         write.add(target_node.name)
                         stmt_insert.add(target_node.name)
+                        alt = node.args.get("alternative")
+                        if alt is not None and str(alt).upper() == "REPLACE":
+                            stmt_delete.add(target_node.name)
                     # Source tables: read every table except the INSERT target
                     # node itself.  Identity comparison (not name) preserves
                     # self-table INSERT...SELECT (read AND write of the same
@@ -802,6 +817,10 @@ def _sqlglot_parse(sql: str) -> _CachedSqlAccessResult | None:
                         read.add(name)
                     if isinstance(node, exp.Delete):
                         stmt_delete.update(targets)
+                    else:
+                        alt = node.args.get("alternative")
+                        if alt is not None and str(alt).upper() == "REPLACE":
+                            stmt_delete.update(targets)
                     for t in node.find_all(exp.Table):
                         if t.name not in write:
                             read.add(t.name)

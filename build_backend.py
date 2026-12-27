@@ -20,20 +20,23 @@ Degradation is deliberate and quiet where a preload library is not expected:
 
 * On Windows there is no Unix preload library — the documented behavior is
   DPOR-only — so the compile step is skipped entirely.
-* If a Rust toolchain is unavailable or the compile fails, we emit a warning and
-  continue. maturin still needs Rust to build the ``_dpor`` extension, so a
-  genuinely toolchain-less environment fails there with a clearer error; this
-  fallback only matters for exotic setups and keeps us from turning a
-  best-effort enhancement into a hard build failure.
+* If a Rust toolchain is unavailable on ``PATH``, we emit a warning and
+  continue without deleting any pre-existing preload library. Because maturin
+  1.16+ can bootstrap a temporary Rust toolchain via ``puccinialin``, a fresh
+  wheel build that succeeds without building ``crates/io`` is rejected after
+  maturin returns rather than silently shipping a wheel missing the preload
+  library.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 # Re-export the maturin hooks we do not override so this module is a drop-in
@@ -85,11 +88,36 @@ def _warn(message: str) -> None:
     print(f"build_backend: {message}", file=sys.stderr)
 
 
-def _resolve_io_artifact(cargo: str, lib_name: str) -> Path:
+def _extract_build_target(config_settings: Mapping[str, object] | None) -> str | None:
+    """Extract the Cargo ``--target`` triple from ``config_settings`` or ``CARGO_BUILD_TARGET``."""
+    if config_settings:
+        for key in ("maturin.build-args", "build-args"):
+            raw = config_settings.get(key)
+            if isinstance(raw, str):
+                tokens = shlex.split(raw)
+            elif isinstance(raw, (list, tuple)):
+                tokens = [str(item) for item in raw]
+            else:
+                continue
+            for idx, token in enumerate(tokens):
+                if token == "--target" and idx + 1 < len(tokens):
+                    triple = tokens[idx + 1].strip()
+                    if triple:
+                        return triple
+                if token.startswith("--target="):
+                    triple = token.split("=", 1)[1].strip()
+                    if triple:
+                        return triple
+    env_target = os.environ.get("CARGO_BUILD_TARGET", "").strip()
+    return env_target or None
+
+
+def _resolve_io_artifact(cargo: str, lib_name: str, target: str | None = None) -> Path:
     """Resolve the compiled ``crates/io`` release artifact path.
 
     Honors ``CARGO_TARGET_DIR`` (via ``cargo metadata`` or env fallback) and
-    ``CARGO_BUILD_TARGET`` (cross-compilation target triple subdirectory).
+    ``target`` / ``CARGO_BUILD_TARGET`` (cross-compilation target triple
+    subdirectory).
     """
     target_dir: Path | None = None
     try:
@@ -110,7 +138,7 @@ def _resolve_io_artifact(cargo: str, lib_name: str) -> Path:
         env_target_dir = os.environ.get("CARGO_TARGET_DIR")
         target_dir = Path(env_target_dir) if env_target_dir else _IO_MANIFEST.parent / "target"
 
-    build_target = os.environ.get("CARGO_BUILD_TARGET", "").strip()
+    build_target = target if target is not None else (os.environ.get("CARGO_BUILD_TARGET", "").strip() or None)
     if build_target:
         return target_dir / build_target / "release" / lib_name
     return target_dir / "release" / lib_name
@@ -127,45 +155,58 @@ def _remove_stale_preload_libraries() -> None:
             pass
 
 
-def _compile_preload_library() -> None:
+def _compile_preload_library(config_settings: Mapping[str, object] | None = None) -> bool:
     """Compile ``crates/io`` and copy the result into the ``frontrun`` package.
 
-    Best-effort: any failure is reported but does not abort the build (see the
-    module docstring). Skipped on platforms without a preload library and when
-    the ``crates/io`` sources are absent (e.g. an unusual partial checkout).
+    Returns ``True`` when the build step was skipped specifically because
+    ``cargo`` was missing on ``PATH`` and no preload library was already
+    present in ``_PACKAGE_DIR``.
     """
     lib_name = _preload_library_name()
     if lib_name is None:
         _warn("no preload library on this platform (DPOR-only); skipping crates/io build")
-        return
+        return False
     if not _IO_MANIFEST.exists():
         _warn(f"crates/io sources not found at {_IO_MANIFEST}; skipping preload library build")
-        return
+        return False
 
     cargo = shutil.which("cargo")
     if cargo is None:
-        _warn("cargo not found on PATH; wheel will ship without the preload library")
-        return
+        _warn("cargo not found on PATH; cannot compile crates/io preload library")
+        return not (_PACKAGE_DIR / lib_name).exists()
 
     _remove_stale_preload_libraries()
 
+    target = _extract_build_target(config_settings)
+    cmd = [cargo, "build", "--release", "--manifest-path", str(_IO_MANIFEST)]
+    if target is not None:
+        cmd.extend(["--target", target])
+
     try:
-        subprocess.run(
-            [cargo, "build", "--release", "--manifest-path", str(_IO_MANIFEST)],
-            check=True,
-        )
+        subprocess.run(cmd, check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
         _warn(f"failed to build crates/io ({exc}); wheel will ship without the preload library")
-        return
+        return False
 
-    built = _resolve_io_artifact(cargo, lib_name)
+    built = _resolve_io_artifact(cargo, lib_name, target=target)
     if not built.exists():
         _warn(f"expected {built} after build but it is missing; wheel will ship without the preload library")
-        return
+        return False
 
     _PACKAGE_DIR.mkdir(parents=True, exist_ok=True)
     shutil.copy2(built, _PACKAGE_DIR / lib_name)
     _warn(f"bundled preload library {lib_name} into the wheel")
+    return False
+
+
+def _ensure_preload_built_if_cargo_was_missing(missing_cargo_without_lib: bool) -> None:
+    if missing_cargo_without_lib:
+        lib_name = _preload_library_name()
+        if lib_name is not None and not (_PACKAGE_DIR / lib_name).exists():
+            raise RuntimeError(
+                f"maturin finished without {lib_name}: cargo was not found on PATH to build crates/io "
+                "(install Rust/cargo on PATH before building from source)"
+            )
 
 
 def build_wheel(
@@ -173,8 +214,10 @@ def build_wheel(
     config_settings: dict[str, object] | None = None,
     metadata_directory: str | None = None,
 ) -> str:
-    _compile_preload_library()
-    return _maturin_build_wheel(wheel_directory, config_settings, metadata_directory)
+    missing_cargo = _compile_preload_library(config_settings)
+    wheel = _maturin_build_wheel(wheel_directory, config_settings, metadata_directory)
+    _ensure_preload_built_if_cargo_was_missing(missing_cargo)
+    return wheel
 
 
 def build_editable(
@@ -182,5 +225,7 @@ def build_editable(
     config_settings: dict[str, object] | None = None,
     metadata_directory: str | None = None,
 ) -> str:
-    _compile_preload_library()
-    return _maturin_build_editable(wheel_directory, config_settings, metadata_directory)
+    missing_cargo = _compile_preload_library(config_settings)
+    wheel = _maturin_build_editable(wheel_directory, config_settings, metadata_directory)
+    _ensure_preload_built_if_cargo_was_missing(missing_cargo)
+    return wheel

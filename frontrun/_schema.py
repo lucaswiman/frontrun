@@ -122,8 +122,8 @@ def _introspect_sqlite(conn: Any) -> Schema:
     schema = Schema()
     cur = conn.cursor()
     try:
-        # Get all user tables
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        # Get all user tables (escape '_' so user tables like 'sqlitejobs' are kept)
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'")
         tables: list[str] = [row[0] for row in cur.fetchall()]
 
         for table in tables:

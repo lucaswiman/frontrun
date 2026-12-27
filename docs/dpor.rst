@@ -473,7 +473,7 @@ effectiveness.
   ``max_executions``): use **bit-reversal** or **round-robin** to maximize
   diversity early.
 
-See :doc:`search` for a detailed comparison of all strategies and the
+See :doc:`search_strategies` for a detailed comparison of all strategies and the
 theoretical basis for the optimality trade-off.
 
 
@@ -626,8 +626,11 @@ branch 1 schedules T1 instead of T0:
 
    Result: counter = 1  (BUG! lost update)
 
-Both threads read ``counter = 0``, then both write ``1``. The engine has
-found the bug in just 2 executions out of the 6 possible interleavings.
+Both threads read ``counter = 0``, then both write ``1``. With
+``stop_on_first=True`` (the default), the engine stops as soon as it finds the
+bug on execution 2 of the 6 possible interleavings. (Exhaustive unbounded
+exploration of two dependent read-modify-write threads visits 4 distinct
+Mazurkiewicz traces; with the default ``preemption_bound=2`` it visits 6.)
 
 Why not more executions?
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -653,14 +656,18 @@ grow:
      - Naive
      - DPOR
      - Reduction
-   * - 2 threads, 2 ops each, same object
+   * - 2 threads, 2 ops each, same object (time to first bug)
      - 6
      - 2
      - 3x
-   * - 2 threads, 5 ops each, same object
+   * - 2 threads, 2 ops each, same object (exhaustive, unbounded)
+     - 6
+     - 4
+     - 1.5x
+   * - 2 threads, 5 ops each, same object (all R/W dependent, unbounded)
      - 252
-     - 2
-     - 126x
+     - 252
+     - 1x
    * - 2 threads, 2 ops each, disjoint objects
      - 6
      - 1

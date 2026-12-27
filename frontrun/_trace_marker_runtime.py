@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import linecache
 from collections.abc import Callable
 from typing import Any
@@ -50,6 +51,77 @@ def _wait_for_marker(coordinator: Any, execution_name: str, marker_name: str) ->
         raise coordinator.error
 
 
+_COMPOUND_STMTS = (
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.With,
+    ast.AsyncWith,
+    ast.Try,
+    ast.TryStar,
+    ast.Match,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+)
+
+# Per-file cache mapping source text -> {lineno: (start_line, end_line)} for
+# multiline statements (and compound statement headers). Keyed by filename with
+# source identity check via linecache.getlines so edits are picked up cleanly.
+_STMT_SPAN_CACHE: dict[str, tuple[str, dict[int, tuple[int, int]]]] = {}
+
+
+def _get_multiline_stmt_span(filename: str, lineno: int) -> tuple[int, int]:
+    """Return ``(start_line, end_line)`` for the statement at *lineno*.
+
+    Single-line statements (and unparseable files) return ``(lineno, lineno)``.
+    For compound statements, only the header lines before the body are spanned
+    so entering the loop/branch body immediately clears the active span.
+    """
+    lines = linecache.getlines(filename)
+    if not lines:
+        return (lineno, lineno)
+    source = "".join(lines)
+    cached = _STMT_SPAN_CACHE.get(filename)
+    if cached is not None and cached[0] == source:
+        return cached[1].get(lineno, (lineno, lineno))
+
+    spans: dict[int, tuple[int, int]] = {}
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError:
+        _STMT_SPAN_CACHE[filename] = (source, spans)
+        return (lineno, lineno)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.stmt):
+            continue
+        start = getattr(node, "lineno", None)
+        end = getattr(node, "end_lineno", None)
+        if start is None or end is None:
+            continue
+        if isinstance(node, _COMPOUND_STMTS):
+            body = getattr(node, "body", None) or None
+            if body is not None:
+                body_start = getattr(body[0], "lineno", start)
+                end = max(start, body_start - 1)
+            elif isinstance(node, ast.Match) and node.cases:
+                case_start = getattr(node.cases[0].pattern, "lineno", start)
+                end = max(start, case_start - 1)
+            else:
+                end = start
+        if end > start:
+            for ln in range(start, end + 1):
+                # Prefer the innermost multiline span when statements nest.
+                existing = spans.get(ln)
+                if existing is None or (end - start) < (existing[1] - existing[0]):
+                    spans[ln] = (start, end)
+
+    _STMT_SPAN_CACHE[filename] = (source, spans)
+    return spans.get(lineno, (lineno, lineno))
+
+
 def build_trace_function(
     coordinator: Any,
     marker_registry: Any,
@@ -59,7 +131,8 @@ def build_trace_function(
 ) -> Callable[[Any, str, Any], Any]:
     """Build a trace function that blocks execution when markers are reached."""
     _last_current_line_marker: dict[int, tuple[str, int]] = {}
-    _last_prev_line_fired: dict[int, tuple[str, int]] = {}
+    _last_prev_line_fired: dict[int, tuple[str, int, int, int]] = {}
+    _active_inline_span: dict[int, tuple[str, int, int]] = {}
     # Last executed (filename, lineno) per frame id, so we can tell whether the
     # physically-preceding line actually ran (vs. was skipped) — see finding 8.
     _last_executed: dict[int, tuple[str, int]] = {}
@@ -76,6 +149,7 @@ def build_trace_function(
                     _last_executed.pop(frame_id, None)
                     _last_current_line_marker.pop(frame_id, None)
                     _last_prev_line_fired.pop(frame_id, None)
+                    _active_inline_span.pop(frame_id, None)
                 return None
             if event != "line":
                 return trace_function
@@ -93,10 +167,32 @@ def build_trace_function(
             if include_previous_line:
                 prev_executed = _last_executed.get(frame_id)
                 _last_executed[frame_id] = (filename, lineno)
+                active_inline = _active_inline_span.get(frame_id)
+                if active_inline is not None and (
+                    active_inline[0] != filename or not (active_inline[1] <= lineno <= active_inline[2])
+                ):
+                    _active_inline_span.pop(frame_id, None)
+                    active_inline = None
+                last_prev = _last_prev_line_fired.get(frame_id)
+                if last_prev is not None and (last_prev[0] != filename or not (last_prev[2] <= lineno <= last_prev[3])):
+                    _last_prev_line_fired.pop(frame_id, None)
+                    last_prev = None
+            else:
+                active_inline = None
+                last_prev = None
 
             marker_name = marker_registry.get_marker(filename, lineno)
             if marker_name:
                 if include_previous_line:
+                    # Suppress re-entry to a multiline statement's opening line
+                    # after evaluating its arguments; single-line statements
+                    # (span_end == span_start) are never suppressed so tight
+                    # single-line loops still fire on every iteration.
+                    if active_inline is not None and active_inline[2] > active_inline[1]:
+                        return trace_function
+                    span_start, span_end = _get_multiline_stmt_span(filename, lineno)
+                    if span_end > span_start:
+                        _active_inline_span[frame_id] = (filename, span_start, span_end)
                     _last_current_line_marker[frame_id] = (filename, lineno)
                     _last_prev_line_fired.pop(frame_id, None)
                 _wait_for_marker(coordinator, execution_name, marker_name)
@@ -128,20 +224,16 @@ def build_trace_function(
                 elif prev_executed == (filename, lineno - 1):
                     prev_marker = marker_registry.get_marker(filename, lineno - 1)
 
-                if prev_marker is not None and _last_prev_line_fired.get(frame_id) != (filename, lineno):
-                    _last_prev_line_fired[frame_id] = (filename, lineno)
+                if prev_marker is not None and last_prev is None:
+                    span_start, span_end = _get_multiline_stmt_span(filename, lineno)
+                    _last_prev_line_fired[frame_id] = (filename, lineno, span_start, span_end)
                     _wait_for_marker(coordinator, execution_name, prev_marker)
-
-            if include_previous_line:
-                last_prev = _last_prev_line_fired.get(frame_id)
-                if last_prev is not None and last_prev != (filename, lineno):
-                    _last_prev_line_fired.pop(frame_id, None)
 
             return trace_function
         except Exception as error:
             _release_execution_lock_safely(coordinator)
             coordinator.report_error(error)
-            return None
+            raise
 
     return trace_function
 

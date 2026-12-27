@@ -58,8 +58,10 @@ commands like ``FLUSHDB``.  The parser covers all major Redis command groups:
   declared key arguments as writes (and fall back to a database-wide keyspace
   write when ``numkeys == 0`` or unparseable); ``EVAL_RO``/``EVALSHA_RO``/``FCALL_RO``
   report their declared key arguments as reads.
-- Transaction control: ``MULTI``/``EXEC``/``DISCARD``/``WATCH``/``UNWATCH`` are
-  flagged as ``is_transaction_control=True`` with no key sets.
+- Transaction control: ``MULTI``/``EXEC``/``DISCARD``/``UNWATCH`` are
+  flagged as ``is_transaction_control=True`` with no key sets. ``WATCH`` is
+  also flagged as ``is_transaction_control=True`` and reports its argument
+  keys as reads for conflict detection.
 - Server/cluster commands: ``PING``, ``INFO``, ``CONFIG``, ``CLUSTER``, etc. produce
   empty read/write sets (no DPOR conflict).
 
@@ -125,11 +127,12 @@ DPOR backtrack points from connection management code.
 Pipeline support
 -----------------
 
-Each command in a redis-py pipeline is intercepted individually when
-``pipe.execute()`` runs (the wrapper walks the accumulated command stack).
-The commands are batched and sent to Redis in one round trip, but DPOR sees
-each command's read/write set separately and can explore interleaving at the
-command level.
+Each command in a redis-py pipeline is parsed individually when
+``pipe.execute()`` runs (the wrapper walks the accumulated command stack), and
+each command's read/write key sets are reported to DPOR. However, the entire
+``pipe.execute()`` runs inside a single ``redis:PIPELINE`` scheduling envelope,
+so a peer cannot be scheduled *between* two queued commands inside the same
+pipeline execution.
 
 .. code-block:: python
 

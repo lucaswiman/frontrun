@@ -87,9 +87,11 @@ def test_blocked_thread_marked_blocked_in_engine() -> None:
     t = threading.Thread(target=waiter)
     t.start()
     try:
-        started.wait(timeout=2.0)
-        # Let the waiter reach the blocking wait.
-        time.sleep(0.2)
+        assert started.wait(timeout=2.0), "waiter thread did not start"
+        # Poll until the waiter has entered acquire_row_locks and marked itself blocked.
+        deadline = time.monotonic() + 2.0
+        while 1 not in host.execution.blocked and time.monotonic() < deadline:
+            time.sleep(0.005)
 
         assert not acquired.is_set(), "waiter should still be blocked"
         assert 1 in host.execution.blocked, "engine must see the waiting thread as blocked"

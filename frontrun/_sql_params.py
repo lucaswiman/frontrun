@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterator
 from decimal import Decimal
 from typing import Any
 
@@ -224,7 +225,7 @@ def resolve_parameters(sql: str, parameters: Any, paramstyle: str) -> str:
     Supports all five PEP 249 paramstyles plus '$1' style.
     Returns the original SQL unchanged if resolution fails.
     """
-    if parameters is None:
+    if parameters is None or isinstance(parameters, Iterator):
         return sql
     try:
         if paramstyle == "qmark":

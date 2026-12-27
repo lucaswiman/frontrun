@@ -241,19 +241,15 @@ def test_deadlock_exact_schedule():
     )
 
     executor = TraceExecutor(schedule)
-    # Run with a short timeout - threads won't complete due to deadlock
-    try:
+    # Run with a short timeout - threads won't complete due to deadlock.
+    with pytest.raises(TimeoutError):
         executor.run(
             {"thread1": lambda: bank.transfer_a_to_b(10), "thread2": lambda: bank.transfer_b_to_a(10)}, timeout=1.0
         )
-        raise AssertionError("Should have timed out due to deadlock")
-    except TimeoutError:
-        # Expected - deadlock occurred
-        pass
 
-    # Verify that threads are still alive (deadlocked)
-    alive_count = sum(1 for t in executor.threads if t.is_alive())
-    assert alive_count > 0, "At least one thread should be deadlocked"
+    # Deadlock stalled execution before step 4 (acquire_lock_a_reverse) could run.
+    assert executor.coordinator.current_step < len(schedule.steps)
+    assert isinstance(executor.coordinator.error, TimeoutError)
 
 
 # ============================================================================

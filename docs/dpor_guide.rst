@@ -236,7 +236,7 @@ The ``frontrun.explore()`` function is the main entry point:
     sleep-set effectiveness.  For exhaustive exploration where minimizing
     total executions matters, DFS is the best choice.
 
-    See :doc:`search` for a detailed comparison of all strategies.
+    See :doc:`search_strategies` for a detailed comparison of all strategies.
 
 
 Interpreting results
@@ -572,19 +572,27 @@ Python-level attribute accesses.
    import frontrun
 
    def test_async_redis_check_then_act(redis_port):
+       def reset():
+           r = redis.Redis(port=redis_port, decode_responses=True)
+           r.delete("resource")
+           r.close()
+           return {"inits": 0}
+
        async def maybe_init(state):
            r = aioredis.Redis(port=redis_port, decode_responses=True)
            if not await r.exists("resource"):
                await r.set("resource", "initialized")
+               state["inits"] += 1
            await r.aclose()
 
-       asyncio.run(frontrun.explore(
-           setup=lambda: None,
+       result = asyncio.run(frontrun.explore(
+           setup=reset,
            workers=maybe_init,
            count=2,
-           invariant=lambda s: True,
+           invariant=lambda s: s["inits"] <= 1,
            detect_io=True,
        ))
+       assert result.property_holds is False  # double-initialization race detected!
 
 DPOR inserts fine-grained scheduling points around each Redis command, so it
 can explore the gap between an ``EXISTS`` check and the subsequent ``SET`` ---

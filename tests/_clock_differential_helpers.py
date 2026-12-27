@@ -51,7 +51,7 @@ def run_clock_oracle(
 
     explored = explore_dpor(spec, "explored")
     for result, label in ((virtual, "clock=virtual"), (explored, "clock=explored")):
-        if found_counterexample(result):
+        if result.property_holds is False:
             assert_failure_evidence(result, label, spec, require_failures=require_failures)
 
     if certified_pass(explored, cap):
@@ -59,10 +59,14 @@ def run_clock_oracle(
             f"explored certified a pass but virtual found a counterexample: {virtual.explanation}; spec={spec}"
         )
         real = explore_dpor(spec, "real", reproduce=0)
+        if real.property_holds is False:
+            assert_failure_evidence(real, "clock=real", spec, require_failures=require_failures)
         assert not found_counterexample(real), (
             f"explored certified a pass but real DPOR found a counterexample: {real.explanation}; spec={spec}"
         )
         random = explore_random_real(spec)
+        if random.property_holds is False:
+            assert_failure_evidence(random, "random real", spec, require_failures=require_failures)
         assert not found_counterexample(random), (
             f"explored certified a pass but random real exploration found a counterexample: {random.explanation}; spec={spec}"
         )
