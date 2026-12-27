@@ -184,6 +184,10 @@ class DporScheduler:
         # between multiple awakened waiters.
         self._active_sync_thread: int | None = None
         self._next_thread_after_sync: int | None = None
+        # Nesting depth for CooperativeLock/RLock before_sync_retry probes
+        # re-entering while this thread already holds an exclusive IO or sync
+        # turn (e.g. redis-py ConnectionPool._lock inside before_io..after_io).
+        self._nested_sync_depth: int = 0
 
         # Row-lock registry: resource_id → thread_id holding the lock.
         # SELECT FOR UPDATE is exclusive — only one thread can hold it at a time.
@@ -672,10 +676,15 @@ class DporScheduler:
                 while True:
                     if self._finished or self._error:
                         return False
+                    if self._active_io_thread == thread_id or self._active_sync_thread == thread_id:
+                        self._nested_sync_depth += 1
+                        return True
                     if self._reschedule_done_current_unlocked():
                         continue
 
-                    if self._active_sync_thread is not None and self._active_sync_thread != thread_id:
+                    if (self._active_sync_thread is not None and self._active_sync_thread != thread_id) or (
+                        self._active_io_thread is not None and self._active_io_thread != thread_id
+                    ):
                         pass
                     elif self._current_thread == thread_id:
                         self._flush_other_pending_io_for_current_io_unlocked(thread_id)
@@ -722,12 +731,43 @@ class DporScheduler:
 
     def after_sync_retry(self, thread_id: int) -> None:
         with self._condition:
+            if (
+                self._active_io_thread == thread_id or self._active_sync_thread == thread_id
+            ) and self._nested_sync_depth > 0:
+                self._nested_sync_depth -= 1
+                return
             if self._active_sync_thread == thread_id:
                 self._active_sync_thread = None
                 self._current_thread = self._next_thread_after_sync
                 self._next_thread_after_sync = None
                 if self._current_thread is None and len(self._threads_done) >= self.num_threads:
                     self._finished = True
+                self._condition.notify_all()
+
+    def release_nested_turn(self, thread_id: int) -> None:
+        """Yield an active IO/sync turn when a nested cooperative lock is genuinely contended."""
+        with self._condition:
+            if self._nested_sync_depth > 0 and (
+                self._active_io_thread == thread_id or self._active_sync_thread == thread_id
+            ):
+                self._nested_sync_depth = 0
+                next_thread: int | None = None
+                if self._active_io_thread == thread_id:
+                    self._active_io_thread = None
+                    next_thread = self._next_thread_after_io
+                    self._next_thread_after_io = None
+                if self._active_sync_thread == thread_id:
+                    self._active_sync_thread = None
+                    if next_thread is None or next_thread == thread_id:
+                        next_thread = self._next_thread_after_sync
+                    self._next_thread_after_sync = None
+                if self._current_thread == thread_id:
+                    if next_thread is not None and next_thread != thread_id and next_thread not in self._threads_done:
+                        self._current_thread = next_thread
+                    else:
+                        self._current_thread = self._schedule_next()
+                    if self._current_thread is None and len(self._threads_done) >= self.num_threads:
+                        self._finished = True
                 self._condition.notify_all()
 
     def _all_other_live_threads_blocked_by_current(self, thread_id: int) -> bool:
@@ -863,9 +903,20 @@ class DporScheduler:
                 while True:
                     if self._finished or self._error:
                         return False
+                    active_io = getattr(self, "_active_io_thread", None)
+                    active_sync = getattr(self, "_active_sync_thread", None)
+                    if active_io == thread_id or active_sync == thread_id:
+                        if frame is not None:
+                            _process_opcode(frame, self, thread_id)
+                            frame = None
+                        return True
                     if self._reschedule_done_current_unlocked():
                         continue
-                    if self._current_thread == thread_id:
+                    if (active_io is not None and active_io != thread_id) or (
+                        active_sync is not None and active_sync != thread_id
+                    ):
+                        pass
+                    elif self._current_thread == thread_id:
                         current_pending = self._pending_io_by_thread.get(thread_id)
                         if (
                             frame is None
@@ -966,7 +1017,9 @@ class DporScheduler:
                     if self._reschedule_done_current_unlocked():
                         continue
 
-                    if self._active_io_thread is not None and self._active_io_thread != thread_id:
+                    if (self._active_io_thread is not None and self._active_io_thread != thread_id) or (
+                        self._active_sync_thread is not None and self._active_sync_thread != thread_id
+                    ):
                         pass
                     elif self._current_thread == thread_id:
                         current_pending = self._pending_io_by_thread.get(thread_id)
@@ -1072,9 +1125,11 @@ class DporScheduler:
                 if self._active_sync_thread == thread_id:
                     self._active_sync_thread = None
                     self._next_thread_after_sync = None
+                    self._nested_sync_depth = 0
                 if self._active_io_thread == thread_id:
                     self._active_io_thread = None
                     self._next_thread_after_io = None
+                    self._nested_sync_depth = 0
                 if self._turn_owner == thread_id:
                     self._turn_owner = None
                 # If the done thread was the current one, schedule next
@@ -1469,6 +1524,8 @@ class DporScheduler:
         graph = get_wait_for_graph()
         acquired: list[str] = []
         with self._condition:
+            if self._error is not None:
+                raise SchedulerAbort(str(self._error))
             for res_id in resource_ids:
                 lock_int_id = self._row_lock_int_id(res_id)
                 already_held = False
@@ -1513,6 +1570,7 @@ class DporScheduler:
                     if self._active_sync_thread == thread_id:
                         self._active_sync_thread = None
                         self._next_thread_after_sync = None
+                        self._nested_sync_depth = 0
                     # Yield scheduling to the holder if it is runnable; otherwise
                     # ask the engine for another runnable thread so we don't stall
                     # handing the turn to a done/blocked/sleeping holder.
@@ -1549,7 +1607,9 @@ class DporScheduler:
                     self._engine_unblock_thread(thread_id)
                     if graph is not None:
                         graph.remove_waiting(thread_id, lock_int_id, kind="row_lock")
-                    if self._finished or self._error:
+                    if self._error is not None:
+                        raise SchedulerAbort(str(self._error))
+                    if self._finished:
                         return acquired
                     if timed_out:
                         err = TimeoutError(
@@ -1561,6 +1621,8 @@ class DporScheduler:
                         self._condition.notify_all()
                         raise SchedulerAbort(str(err))
                     if not self._wait_for_row_lock_turn_unlocked(thread_id):
+                        if self._error is not None:
+                            raise SchedulerAbort(str(self._error))
                         return acquired
                 if already_held:
                     acquired.append(res_id)
@@ -1828,7 +1890,14 @@ class _ReplayDporScheduler(DporScheduler):
                 if self._gate_waiters > 0:
                     return True
 
-                if self._turn_owner is None and self._current_thread in self._threads_done:
+                if self._active_io_thread == thread_id or self._active_sync_thread == thread_id:
+                    return True
+
+                if (self._active_io_thread is not None and self._active_io_thread != thread_id) or (
+                    self._active_sync_thread is not None and self._active_sync_thread != thread_id
+                ):
+                    pass
+                elif self._turn_owner is None and self._current_thread in self._threads_done:
                     self._current_thread = self._schedule_next()
                     if self._current_thread is None and len(self._threads_done) >= self.num_threads:
                         self._finished = True
@@ -1836,8 +1905,7 @@ class _ReplayDporScheduler(DporScheduler):
                         return False
                     self._condition.notify_all()
                     continue
-
-                if self._turn_owner is None and self._current_thread == thread_id:
+                elif self._turn_owner is None and self._current_thread == thread_id:
                     self._turn_owner = thread_id
                     return True
 
@@ -2095,7 +2163,9 @@ class _IOAnchoredReplayScheduler(DporScheduler):
                         self._condition.notify_all()
                         continue
 
-                    if self._active_io_thread is not None and self._active_io_thread != thread_id:
+                    if (self._active_io_thread is not None and self._active_io_thread != thread_id) or (
+                        self._active_sync_thread is not None and self._active_sync_thread != thread_id
+                    ):
                         pass
                     elif self._current_thread == thread_id:
                         if self._io_index >= len(self._io_schedule):
@@ -2185,10 +2255,14 @@ class _IOAnchoredReplayScheduler(DporScheduler):
                     self._condition.notify_all()
                     continue
 
-                if self._active_io_thread == thread_id:
+                if self._active_io_thread == thread_id or self._active_sync_thread == thread_id:
                     return True
 
-                if self._current_thread == thread_id:
+                if (self._active_io_thread is not None and self._active_io_thread != thread_id) or (
+                    self._active_sync_thread is not None and self._active_sync_thread != thread_id
+                ):
+                    pass
+                elif self._current_thread == thread_id:
                     return True
 
                 # _condition_wait_timeout shortens the wait to the exact-deadlock

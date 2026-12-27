@@ -56,6 +56,7 @@ pub(crate) enum TraceStatus {
 pub struct ExploredStep {
     pub steps: Vec<AccessMap>,
     pub synchronization: bool,
+    pub opaque_sync: bool,
     pub runnable_change: bool,
     pub(crate) trace_status: TraceStatus,
 }
@@ -155,6 +156,11 @@ pub struct Branch {
     pub wakeup: WakeupTree,
     // Explicit synchronization operations (locks, spawn/join via `process_sync`).
     synchronization: bool,
+    // Synchronization whose dependencies are NOT captured by `active_accesses`
+    // (e.g. ThreadSpawn/ThreadJoin or raw `mark_synchronization`). Lock ops
+    // record `lock_id ^ LOCK_OBJECT_XOR` in `active_accesses`, so disjoint
+    // locks remain independent in `propagate_sleep`.
+    opaque_sync: bool,
     // Runnable-set changes (thread finished/blocked/unblocked) observed by `schedule_preferred`.
     runnable_change: bool,
     /// Sleep set: threads excluded from wakeup tree insertion because
@@ -182,6 +188,7 @@ impl Branch {
             preemptions,
             wakeup: WakeupTree::empty(),
             synchronization: false,
+            opaque_sync: false,
             runnable_change: false,
             sleep: vec![false; num_threads],
             active_accesses: HashMap::new(),
@@ -256,6 +263,15 @@ impl Path {
     }
 
     pub fn mark_synchronization(&mut self, position: usize) {
+        let Some(branch) = self.branches.get_mut(position) else { return };
+        if !branch.synchronization || !branch.opaque_sync {
+            branch.synchronization = true;
+            branch.opaque_sync = true;
+            self.refresh_sleep_after(position);
+        }
+    }
+
+    pub fn mark_lock_synchronization(&mut self, position: usize) {
         let Some(branch) = self.branches.get_mut(position) else { return };
         if !branch.synchronization {
             branch.synchronization = true;
@@ -349,6 +365,7 @@ impl Path {
             self.propagate_sleep(self.pos);
             self.branches[self.pos].active_accesses.clear();
             self.branches[self.pos].synchronization = false;
+            self.branches[self.pos].opaque_sync = false;
             self.branches[self.pos].runnable_change = false;
             self.pos += 1;
             return Some(chosen);
@@ -461,6 +478,7 @@ impl Path {
         let prev_branch = &self.branches[prev];
         let prev_active_thread = prev_branch.active_thread;
         let prev_sync = prev_branch.synchronization;
+        let prev_opaque_sync = prev_branch.opaque_sync;
         let prev_any_sync = prev_sync || prev_branch.runnable_change;
         let prev_accesses = &prev_branch.active_accesses;
 
@@ -470,7 +488,7 @@ impl Path {
                 TraceStatus::Incomplete if prev_any_sync || !prev_accesses.is_empty() => return false,
                 _ => {}
             }
-            if step.synchronization && prev_sync {
+            if (step.opaque_sync && prev_sync) || (step.synchronization && prev_opaque_sync) {
                 return false;
             }
             if (step.synchronization || step.runnable_change)
@@ -641,6 +659,7 @@ impl Path {
         let collect_future = self.preemption_bound.is_some();
         let mut popped_by_thread: HashMap<usize, Vec<AccessMap>> = HashMap::new();
         let mut popped_sync_by_thread: HashMap<usize, bool> = HashMap::new();
+        let mut popped_opaque_sync_by_thread: HashMap<usize, bool> = HashMap::new();
         let mut popped_runnable_by_thread: HashMap<usize, bool> = HashMap::new();
 
         while let Some(branch) = self.branches.last_mut() {
@@ -704,6 +723,7 @@ impl Path {
                         .unwrap_or(TraceStatus::Complete);
                     let mut steps = vec![accesses];
                     let mut synchronization = branch.synchronization;
+                    let mut opaque_sync = branch.opaque_sync;
                     let mut runnable_change = branch.runnable_change;
                     if collect_future {
                         if let Some(later) = popped_by_thread.get(&active) {
@@ -711,6 +731,9 @@ impl Path {
                         }
                         if popped_sync_by_thread.get(&active).copied().unwrap_or(false) {
                             synchronization = true;
+                        }
+                        if popped_opaque_sync_by_thread.get(&active).copied().unwrap_or(false) {
+                            opaque_sync = true;
                         }
                         if popped_runnable_by_thread.get(&active).copied().unwrap_or(false) {
                             runnable_change = true;
@@ -721,6 +744,7 @@ impl Path {
                         Arc::new(ExploredStep {
                             steps,
                             synchronization,
+                            opaque_sync,
                             runnable_change,
                             trace_status,
                         }),
@@ -748,6 +772,9 @@ impl Path {
                     if popped.synchronization {
                         popped_sync_by_thread.insert(popped_active, true);
                     }
+                    if popped.opaque_sync {
+                        popped_opaque_sync_by_thread.insert(popped_active, true);
+                    }
                     if popped.runnable_change {
                         popped_runnable_by_thread.insert(popped_active, true);
                     }
@@ -763,6 +790,9 @@ impl Path {
                     } else if let Some(step_arc) = popped.explored_steps.remove(&popped_active) {
                         if step_arc.synchronization {
                             popped_sync_by_thread.insert(popped_active, true);
+                        }
+                        if step_arc.opaque_sync {
+                            popped_opaque_sync_by_thread.insert(popped_active, true);
                         }
                         if step_arc.runnable_change {
                             popped_runnable_by_thread.insert(popped_active, true);

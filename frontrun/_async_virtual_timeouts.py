@@ -25,6 +25,7 @@ import asyncio
 import asyncio.tasks
 import asyncio.timeouts
 import contextlib
+import contextvars
 import math
 from collections.abc import Awaitable, Callable
 from threading import get_ident
@@ -414,11 +415,21 @@ async def _virtual_asyncio_wait_for(fut: Awaitable[Any], timeout: float | None) 
 
     inner_awaitable: Awaitable[Any] = fut
     wraps_logical_task = asyncio.iscoroutine(fut)
+    saved_inner_ctx: contextvars.Context | None = None
     if wraps_logical_task:
         from frontrun._async_autopause import _AutoPauseCoroutine
 
         inner_awaitable = _AutoPauseCoroutine(fut, task_id, scheduler)
-    inner = asyncio.ensure_future(inner_awaitable)
+        saved_inner_ctx = contextvars.copy_context()
+
+        async def _drive_inner() -> Any:
+            return await inner_awaitable
+
+        # Pass an explicit Context so Python 3.11 (which lacks Task.get_context)
+        # can still elevate _in_scheduler_pause before cancelling inner cleanup.
+        inner: asyncio.Future[Any] = asyncio.create_task(_drive_inner(), context=saved_inner_ctx)
+    else:
+        inner = asyncio.ensure_future(inner_awaitable)
     if inner.done():
         return await inner
 
@@ -443,8 +454,8 @@ async def _virtual_asyncio_wait_for(fut: Awaitable[Any], timeout: float | None) 
             _in_scheduler_pause.set(max(_in_scheduler_pause.get(), depth + 1))
         else:
             get_context = getattr(inner, "get_context", None)
-            if get_context is not None:
-                inner_ctx = get_context()
+            inner_ctx = get_context() if get_context is not None else saved_inner_ctx
+            if inner_ctx is not None:
                 inner_depth = inner_ctx.run(_in_scheduler_pause.get)
                 inner_ctx.run(_in_scheduler_pause.set, max(inner_depth, depth + 1))
         inner.cancel()

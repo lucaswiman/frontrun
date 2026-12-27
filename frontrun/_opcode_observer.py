@@ -1037,22 +1037,37 @@ _DIRECT_SHARED_OPCODES = frozenset(
     }
 )
 
-# Opcodes that MAY access shared state depending on shadow-stack operands.
-_CONDITIONAL_SHARED_OPCODES = frozenset(
+_POP_BOOL_JUMP_OPCODES = frozenset(
     {
-        "GET_ITER",
-        "FOR_ITER",
-        "CONTAINS_OP",
-        "TO_BOOL",
-        "UNPACK_SEQUENCE",
-        "UNPACK_EX",
-        "COMPARE_OP",
-        "DICT_UPDATE",
-        "DICT_MERGE",
-        "LIST_EXTEND",
-        "SET_UPDATE",
-        "BINARY_OP",
+        "POP_JUMP_IF_FALSE",
+        "POP_JUMP_IF_TRUE",
+        "POP_JUMP_FORWARD_IF_FALSE",
+        "POP_JUMP_FORWARD_IF_TRUE",
+        "POP_JUMP_BACKWARD_IF_FALSE",
+        "POP_JUMP_BACKWARD_IF_TRUE",
     }
+)
+_PEEK_BOOL_JUMP_OPCODES = frozenset({"JUMP_IF_FALSE_OR_POP", "JUMP_IF_TRUE_OR_POP"})
+_BOOL_TEST_OPCODES = frozenset({"TO_BOOL", "UNARY_NOT"}) | _POP_BOOL_JUMP_OPCODES | _PEEK_BOOL_JUMP_OPCODES
+
+# Opcodes that MAY access shared state depending on shadow-stack operands.
+_CONDITIONAL_SHARED_OPCODES = (
+    frozenset(
+        {
+            "GET_ITER",
+            "FOR_ITER",
+            "CONTAINS_OP",
+            "UNPACK_SEQUENCE",
+            "UNPACK_EX",
+            "COMPARE_OP",
+            "DICT_UPDATE",
+            "DICT_MERGE",
+            "LIST_EXTEND",
+            "SET_UPDATE",
+            "BINARY_OP",
+        }
+    )
+    | _BOOL_TEST_OPCODES
 )
 
 _CALL_OPCODES = frozenset({"CALL", "CALL_KW", "CALL_FUNCTION_EX"})
@@ -1128,7 +1143,7 @@ def _conditional_opcode_might_report(opname: str, arg: int, is_inplace: bool, sh
     if opname in ("CONTAINS_OP", "UNPACK_SEQUENCE", "UNPACK_EX"):
         top = shadow.peek(0)
         return top is not None and not isinstance(top, _IMMUTABLE_TYPES)
-    if opname == "TO_BOOL":
+    if opname in _BOOL_TEST_OPCODES:
         return isinstance(shadow.peek(0), _MUTABLE_CONTAINERS)
     if opname == "COMPARE_OP":
         return isinstance(shadow.peek(0), _MUTABLE_CONTAINERS) or isinstance(shadow.peek(1), _MUTABLE_CONTAINERS)
@@ -1536,13 +1551,34 @@ def _process_opcode(
                 )
         shadow.push(None)
 
-    elif op == "TO_BOOL":
+    elif op in ("TO_BOOL", "UNARY_NOT"):
         val = shadow.pop()
         if isinstance(val, _MUTABLE_CONTAINERS):
             _report_access(engine, execution, thread_id, val, "__cmethods__", elock, sids, "read")
             if recorder is not None:
                 recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name="__bool__", obj=val)
         shadow.push(None)
+
+    elif op in _POP_BOOL_JUMP_OPCODES:
+        val = shadow.pop()
+        if isinstance(val, _MUTABLE_CONTAINERS):
+            _report_access(engine, execution, thread_id, val, "__cmethods__", elock, sids, "read")
+            if recorder is not None:
+                recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name="__bool__", obj=val)
+
+    elif op in _PEEK_BOOL_JUMP_OPCODES:
+        val = shadow.peek(0)
+        if isinstance(val, _MUTABLE_CONTAINERS):
+            _report_access(engine, execution, thread_id, val, "__cmethods__", elock, sids, "read")
+            if recorder is not None:
+                recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name="__bool__", obj=val)
+        if precomputed_effect is not None:
+            for _ in range(max(0, -precomputed_effect)):
+                shadow.pop()
+            for _ in range(max(0, precomputed_effect)):
+                shadow.push(None)
+        else:
+            shadow.clear()
 
     elif op == "UNPACK_SEQUENCE":
         iterable = shadow.pop()

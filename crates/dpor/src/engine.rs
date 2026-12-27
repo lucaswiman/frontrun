@@ -504,7 +504,14 @@ impl DporEngine {
         path_id: Option<usize>,
     ) {
         let pid = path_id.unwrap_or_else(|| self.path.current_position().saturating_sub(1));
-        self.path.mark_synchronization(pid);
+        match event {
+            SyncEvent::LockAcquire { .. }
+            | SyncEvent::LockAttempt { .. }
+            | SyncEvent::LockRelease { .. } => self.path.mark_lock_synchronization(pid),
+            SyncEvent::ThreadJoin { .. } | SyncEvent::ThreadSpawn { .. } => {
+                self.path.mark_synchronization(pid);
+            }
+        }
         match event {
             SyncEvent::LockAcquire { lock_id } => {
                 if let Some(release_vv) = execution.lock_release_vv.get(&lock_id).cloned() {
@@ -2411,6 +2418,29 @@ mod tests {
             assert_eq!(
                 observed, expected,
                 "3-worker bounded DPOR (bound={bound}) outcomes mismatch exhaustive"
+            );
+        }
+    }
+
+    /// Regression: disjoint locks (`lock_id1 != lock_id2`) must remain independent
+    /// in `propagate_sleep` (both record `lock_id ^ LOCK_OBJECT_XOR` in `active_accesses`,
+    /// so `opaque_sync` is false). Otherwise N sequential shared locks explode past 2^N.
+    #[test]
+    fn test_disjoint_locks_preserve_sleep_propagation_2_to_n_traces() {
+        for n in [2usize, 3usize] {
+            let ops_t: Vec<(&str, u64)> = (0..n)
+                .flat_map(|i| {
+                    let lid = (i + 1) as u64;
+                    [("lock_acquire", lid), ("lock_release", lid)]
+                })
+                .collect();
+            let ops = [ops_t.clone(), ops_t];
+            let mut engine = DporEngine::new(2, None, 200, Some(500), SearchStrategy::Dfs);
+            let (exec_count, _) = explore_lock_program(&mut engine, &ops, |_, _| false);
+            let upper = (1u64 << n) * 2;
+            assert!(
+                exec_count <= upper,
+                "N={n} disjoint shared locks exploded: expected <= {upper}, explored {exec_count}"
             );
         }
     }

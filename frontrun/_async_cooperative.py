@@ -156,8 +156,15 @@ def _in_real_timed_wait() -> bool:
     """Whether the current task is guarded by a pending real-clock asyncio timeout.
 
     On Python 3.12+ both ``asyncio.timeout`` and ``asyncio.wait_for`` schedule
-    a ``Timeout._on_timeout`` timer handle targeting the current task.
+    a ``Timeout._on_timeout`` timer handle targeting the current task.  On
+    Python 3.11 ``asyncio.wait_for`` instead schedules a ``_release_waiter``
+    timer handle whose waiter Future is also bound in a ``functools.partial``
+    done-callback on the wrapped child task.
     """
+    from frontrun.async_scheduler import _in_frontrun_timer
+
+    if _in_frontrun_timer.get():
+        return False
     try:
         loop = asyncio.get_running_loop()
         task = asyncio.current_task(loop)
@@ -169,6 +176,7 @@ def _in_real_timed_wait() -> bool:
     if scheduled is None:
         return False
     timeout_cls = asyncio.timeouts.Timeout
+    wait_for_waiters: set[Any] = set()
     for handle in scheduled:
         if handle.cancelled():
             continue
@@ -176,6 +184,19 @@ def _in_real_timed_wait() -> bool:
         owner = getattr(callback, "__self__", None)
         if isinstance(owner, timeout_cls) and getattr(owner, "_task", None) is task:
             return True
+        if getattr(callback, "__name__", None) == "_release_waiter":
+            args = getattr(handle, "_args", ())
+            if args:
+                wait_for_waiters.add(args[0])
+    if wait_for_waiters:
+        for cb, _ctx in getattr(task, "_callbacks", None) or ():
+            if (
+                isinstance(cb, functools.partial)
+                and getattr(cb.func, "__name__", None) == "_release_waiter"
+                and cb.args
+                and cb.args[0] in wait_for_waiters
+            ):
+                return True
     return False
 
 

@@ -54,6 +54,7 @@ from frontrun._virtual_clock import real_monotonic
 _real_asyncio_sleep = asyncio.sleep
 _real_asyncio_lock = asyncio.Lock
 _real_asyncio_condition = asyncio.Condition
+_real_asyncio_timeout = asyncio.timeout
 
 
 def _make_real_asyncio_condition() -> asyncio.Condition:
@@ -114,10 +115,17 @@ class WorkerCancelledError(asyncio.CancelledError, RuntimeError):
 
 
 async def frontrun_wait_for(awaitable: Coroutine[Any, Any, _T] | Awaitable[_T], timeout: float) -> _T:
-    """``asyncio.wait_for`` whose timeout timer is tagged as frontrun-internal."""
+    """Await *awaitable* with a timeout timer tagged as frontrun-internal.
+
+    Uses ``asyncio.timeout`` (saved before virtual-clock patching) instead of
+    ``asyncio.wait_for`` so Python 3.11 runs ``Condition.wait()`` inline in the
+    caller's task rather than wrapping it in a child Task (which can swallow
+    external cancellation or strand the condition lock during abort cleanup).
+    """
     token = _in_frontrun_timer.set(True)
     try:
-        return await asyncio.wait_for(awaitable, timeout)
+        async with _real_asyncio_timeout(timeout):
+            return await awaitable
     finally:
         _in_frontrun_timer.reset(token)
 

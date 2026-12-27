@@ -480,10 +480,13 @@ def _report_single_sql_access(
 
                 if colset == primary:
                     if bridge_as_read:
-                        # FOR UPDATE keeps a strong "read" bridge so it stays
-                        # compatible with other primary-colset reads while
-                        # conflicting with non-primary accesses and writers.
-                        bridge_kind = "read" if lock_update else "weak_read"
+                        # Primary-colset reads (including SELECT ... FOR UPDATE)
+                        # emit a weak_read bridge so disjoint-row FOR UPDATE and
+                        # primary-colset UPDATE (weak_write) commute, while still
+                        # conflicting with non-primary colsets and table-level
+                        # writes (strong write).  Same-row FOR UPDATE vs UPDATE
+                        # conflicts remain enforced by the row resource and row lock.
+                        bridge_kind = "weak_read"
                     else:
                         bridge_kind = "weak_write"
                 else:

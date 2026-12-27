@@ -44,7 +44,6 @@ from frontrun._io_detection import set_dpor_scheduler, set_dpor_thread_id, set_i
 from frontrun._virtual_clock import VirtualClock
 from frontrun.async_scheduler import frontrun_wait_for
 
-
 # ---------------------------------------------------------------------------
 # 1. Pre-3.13 container truthiness opcodes (Python 3.11 / 3.12)
 # ---------------------------------------------------------------------------
@@ -108,9 +107,10 @@ class TestPre313ContainerBoolOpcodes:
             get_shadow_stack=lambda _fid: shadow,
         )
 
-        # Single synthetic instruction at offset 0.
-        instr_tuple = (opname, 0, None, -1 if opname != "UNARY_NOT" else 0, False, False, False, False)
-        monkeypatch.setattr(obs, "_get_instruction_table", lambda _code: ({0: instr_tuple}, None))
+        # Single synthetic instruction at offset 0:
+        # (op, instr_arg, instr_argval, is_shared, precomputed_effect, is_subscr_binop, is_inplace_binop)
+        instr_tuple = (opname, 0, None, True, -1 if opname != "UNARY_NOT" else 0, False, False)
+        monkeypatch.setattr(obs, "_get_fast_instructions", lambda _code: {0: instr_tuple})
 
         obs._process_opcode(fake_frame, fake_sched, 0)
 
@@ -191,10 +191,15 @@ class TestPython311AsyncCompat:
             loop.set_task_factory(lambda lp, coro, **kw: _NoGetContextTask(coro, loop=lp, **kw))
             try:
                 clock = VirtualClock()
+
+                async def _noop_pause(*_a: Any, **_kw: Any) -> None:
+                    return None
+
                 sched = SimpleNamespace(
                     virtual_clock=clock,
                     _event_blocked=set(),
                     _error=None,
+                    pause=_noop_pause,
                     add_timeout_deadline=lambda *_a, **_kw: None,
                     remove_timeout_deadline=lambda *_a, **_kw: None,
                 )
@@ -336,21 +341,22 @@ class TestNestedLockInsideBeforeIO:
             def __init__(self) -> None:
                 self.data = {"k": "0"}
                 self.lock = threading.Lock()
-                self.done = 0
+                self.holder_done = False
+                self.io_done = False
 
         def holder_worker(s: State) -> None:
             with s.lock:
-                s.done += 1
+                s.holder_done = True
 
         def io_worker(s: State) -> None:
             r = sim_cls(s.data, s.lock)
             r.set("k", "1")
-            s.done += 1
+            s.io_done = True
 
         res = frontrun.explore(
             setup=State,
             workers=[holder_worker, io_worker],
-            invariant=lambda s: s.done == 2,
+            invariant=lambda s: s.holder_done and s.io_done and s.data["k"] == "1",
             detect_io=True,
             max_executions=10,
             deadlock_timeout=2.0,
@@ -496,45 +502,41 @@ class TestSelectForUpdateBridgeWeakRead:
 
     @pytest.mark.parametrize("n", [2, 3])
     def test_disjoint_rows_select_for_update_plus_update_has_2_to_n_traces(self, n: int) -> None:
-        """Two threads doing N per-row (SELECT FOR UPDATE; UPDATE; COMMIT) must explore <= 2^N traces."""
+        """Two threads doing N per-row (SELECT FOR UPDATE; UPDATE; COMMIT) must explore <= 2^N * 3 traces."""
+        driver_code = """
+class _FakeCursor:
+    def __init__(self, conn):
+        self.connection = conn
+        self.rowcount = 1
+    def execute(self, _op, _params=None):
+        return None
+    def close(self):
+        pass
 
-        class _FakeCursor:
-            def __init__(self, conn: Any) -> None:
-                self.connection = conn
-                self.rowcount = 1
-
-            def execute(self, _op: Any, _params: Any = None) -> None:
-                return None
-
-            def close(self) -> None:
-                pass
-
-        class _FakeConn:
-            def __init__(self) -> None:
-                self.autocommit = False
-
-            def cursor(self, cursor_factory: Any = None) -> Any:
-                cls = cursor_factory or _FakeCursor
-                return cls(self)
-
-            def commit(self) -> None:
-                pass
-
-            def rollback(self) -> None:
-                pass
-
-            def close(self) -> None:
-                pass
-
-        traced_cur_cls = sql_cursor._make_traced_cursor_class(_FakeCursor, "pyformat")
-        traced_conn_cls = sql_cursor._get_traced_connection_class(_FakeConn, "pyformat")
-        row_ids = [f"row{i + 1}" for i in range(n)]
+class _FakeConn:
+    def __init__(self):
+        self.autocommit = False
+    def cursor(self, cursor_factory=None):
+        cls = cursor_factory or _FakeCursor
+        return cls(self)
+    def commit(self):
+        pass
+    def rollback(self):
+        pass
+    def close(self):
+        pass
+"""
+        ns: dict[str, Any] = {}
+        exec(compile(driver_code, "/usr/lib/python3.14/site-packages/fake_pg_driver.py", "exec"), ns)
+        traced_cur_cls = sql_cursor._make_traced_cursor_class(ns["_FakeCursor"], "pyformat")
+        traced_conn_cls = sql_cursor._get_traced_connection_class(ns["_FakeConn"], "pyformat")
 
         def make_worker(tid: int) -> Any:
             def worker(_state: Any) -> None:
                 conn = traced_conn_cls()
-                cur = conn.cursor(cursor_factory=traced_cur_cls)
-                for rid in row_ids:
+                cur = traced_cur_cls(conn)
+                for i in range(n):
+                    rid = f"row{i + 1}"
                     cur.execute("SELECT value FROM maz_trace_test WHERE id = %s FOR UPDATE", (rid,))
                     cur.execute("UPDATE maz_trace_test SET value = %s WHERE id = %s", (tid, rid))
                     conn.commit()
@@ -554,6 +556,4 @@ class TestSelectForUpdateBridgeWeakRead:
             warn_nondeterministic_sql=False,
         )
         assert res.property_holds is True
-        assert res.num_explored <= (2**n) * 3, (
-            f"N={n}: expected <= {(2**n) * 3} traces, got {res.num_explored}"
-        )
+        assert res.num_explored <= (2**n) * 3, f"N={n}: expected <= {(2**n) * 3} traces, got {res.num_explored}"

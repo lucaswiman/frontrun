@@ -556,9 +556,17 @@ class CooperativeLock:
                     _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                     return True
             elif scheduler._error:
+                # Allow uncontended locks (e.g. DB/Redis connection-pool cleanup
+                # locks during __exit__/finally teardown after DeadlockError) to
+                # succeed without blocking; genuinely contended locks still abort
+                # immediately so we never hang on a deadlocked holder.
                 if graph is not None:
                     graph.remove_waiting(thread_id, self._object_id)
                 _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+                with self._hb_lock:
+                    if self._lock.acquire(blocking=False):
+                        self._owner_thread_id = thread_id
+                        return True
                 raise SchedulerAbort("scheduler aborted")
         elif self._try_acquire_and_report(graph=graph, thread_id=thread_id):
             _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
@@ -600,6 +608,9 @@ class CooperativeLock:
                             pass
                         else:
                             self._report("lock_wait")
+                        release_nested = getattr(scheduler, "release_nested_turn", None)
+                        if release_nested is not None:
+                            release_nested(thread_id)
                     finally:
                         holding_sync_turn = False
                         after_sync_retry(thread_id)
@@ -852,6 +863,12 @@ class CooperativeRLock:
                 if graph is not None:
                     graph.remove_waiting(thread_id, self._object_id)
                 _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+                with self._hb_lock:
+                    if self._lock.acquire(blocking=False):
+                        self._owner = me
+                        self._count = 1
+                        self._owner_thread_id = thread_id
+                        return True
                 raise SchedulerAbort("scheduler aborted")
         elif self._try_acquire_and_report(me, graph=graph, thread_id=thread_id):
             _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
@@ -895,6 +912,9 @@ class CooperativeRLock:
                             pass
                         else:
                             self._report("lock_wait")
+                        release_nested = getattr(scheduler, "release_nested_turn", None)
+                        if release_nested is not None:
+                            release_nested(thread_id)
                     finally:
                         holding_sync_turn = False
                         after_sync_retry(thread_id)

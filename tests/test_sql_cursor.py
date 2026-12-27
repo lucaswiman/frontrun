@@ -1936,8 +1936,8 @@ def test_for_update_primary_colset_emits_read_bridge() -> None:
         # First access establishes "id" as the primary colset for users.
         _report_sql_access("SELECT * FROM users WHERE id = 1 FOR UPDATE")
         bridge_kinds = {k for r, k in log.events if r == "sql:users"}
-        assert "read" in bridge_kinds, (
-            f"FOR UPDATE on the primary colset must emit a READ bridge resource (got events: {log.events})"
+        assert "weak_read" in bridge_kinds, (
+            f"FOR UPDATE on the primary colset must emit a weak_read bridge resource (got events: {log.events})"
         )
 
         # A non-primary-colset access emits a WRITE bridge; READ vs WRITE on
