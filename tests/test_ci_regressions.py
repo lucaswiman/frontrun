@@ -389,6 +389,43 @@ class TestNestedLockInsideBeforeIO:
         )
         assert res.property_holds is True, f"contended lock inside before_io must not deadlock: {res!r}"
 
+    def test_gc_finalizer_acquiring_lock_during_after_io_does_not_self_deadlock(self) -> None:
+        """A GC __del__ (e.g. redis.Redis.__del__) acquiring a CooperativeLock inside after_io must not self-deadlock."""
+        from frontrun._dpor_core import make_dpor_engine
+
+        engine = make_dpor_engine(num_threads=2, preemption_bound=2, max_branches=100, max_executions=10)
+        execution = engine.begin_execution()
+        sched = DporScheduler(engine, execution, 2, deadlock_timeout=1.0)
+        pool_lock = coop.CooperativeLock()
+
+        class _TriggeringList(list[Any]):
+            def append(self, item: Any) -> None:
+                super().append(item)
+                # Simulate cyclic GC finalizing a dead redis.Redis -> ConnectionPool._lock
+                with pool_lock:
+                    pass
+
+        sched._io_trace = _TriggeringList()
+
+        done = threading.Event()
+        err: list[BaseException] = []
+
+        def worker() -> None:
+            coop.set_context(sched, 0)
+            try:
+                sched.after_io(0, "redis:k")
+            except BaseException as exc:  # noqa: BLE001
+                err.append(exc)
+            finally:
+                coop.clear_context()
+                done.set()
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        assert done.wait(timeout=1.0), "after_io self-deadlocked when GC finalizer acquired CooperativeLock"
+        t.join(timeout=1.0)
+        assert not err, f"unexpected error: {err}"
+
 
 # ---------------------------------------------------------------------------
 # 4. Abort-time cleanup safety (row locks + uncontended CooperativeLock/RLock)
