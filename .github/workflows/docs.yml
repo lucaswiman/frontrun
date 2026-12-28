@@ -20,8 +20,14 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Branch or tag to build docs from (e.g. v0.1.0)'
+        description: 'Branch or tag to build docs from (e.g. main or v0.8.0)'
         required: true
+        default: 'main'
+        type: string
+      version:
+        description: 'Optional SemVer version to inject (e.g. 0.8.0); defaults to ref if SemVer, else latest reachable tag'
+        required: false
+        default: ''
         type: string
       deploy:
         description: 'Deploy built docs to GitHub Pages'
@@ -44,24 +50,82 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
 
       - name: Inject release version
         if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
         env:
           RAW_REF: ${{ inputs.ref || github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          DEPLOY: ${{ inputs.deploy }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          VERSION="$RAW_REF"
-          if [[ $VERSION =~ ^v(.+)$ ]]; then VERSION="${BASH_REMATCH[1]}"; fi
-          if [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$ ]]; then
-            FRONTRUN_DOC_VERSION="$VERSION" python3 -c '
-          import os, pathlib, re
-          version = os.environ["FRONTRUN_DOC_VERSION"]
-          p = pathlib.Path("Cargo.toml")
-          p.write_text(re.sub(r"^version = .*", f"version = \"{version}\"", p.read_text(), count=1, flags=re.MULTILINE))
-          '
-          else
-            echo "Skipping Cargo.toml version injection for non-SemVer ref: $VERSION"
-          fi
+          python3 - <<'EOF'
+          from __future__ import annotations
+
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$")
+
+
+          def parse_semver(raw: str) -> str | None:
+              candidate = raw.strip()
+              if candidate.startswith("refs/tags/"):
+                  candidate = candidate[len("refs/tags/") :]
+              if candidate.startswith("v"):
+                  candidate = candidate[1:]
+              return candidate if SEMVER_RE.fullmatch(candidate) else None
+
+
+          explicit = os.environ.get("INPUT_VERSION", "").strip()
+          raw_ref = os.environ.get("RAW_REF", "").strip()
+          deploy = os.environ.get("DEPLOY", "").strip().lower() == "true"
+          event_name = os.environ.get("EVENT_NAME", "").strip()
+
+          version: str | None = None
+          if explicit:
+              version = parse_semver(explicit)
+              if version is None:
+                  sys.exit(f"Invalid SemVer version input: {explicit!r}")
+          else:
+              version = parse_semver(raw_ref)
+              if version is None:
+                  tags = subprocess.run(
+                      ["git", "-c", "versionsort.suffix=-", "tag", "--merged", "HEAD", "--sort=-v:refname"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  ).stdout.splitlines()
+                  for tag in tags:
+                      parsed = parse_semver(tag)
+                      if parsed is not None:
+                          version = parsed
+                          print(f"Resolved release version {version} from latest reachable tag {tag!r}")
+                          break
+
+          if version is None:
+              if deploy or event_name == "release":
+                  sys.exit(f"Could not resolve a SemVer release version from ref {raw_ref!r} or reachable tags")
+              print(f"Skipping Cargo.toml version injection for non-SemVer ref: {raw_ref!r}")
+          else:
+              p = pathlib.Path("Cargo.toml")
+              original = p.read_text(encoding="utf-8")
+              updated, count = re.subn(
+                  r"^version = .*",
+                  f'version = "{version}"',
+                  original,
+                  count=1,
+                  flags=re.MULTILINE,
+              )
+              if count != 1:
+                  sys.exit("Failed to update version in Cargo.toml")
+              p.write_text(updated, encoding="utf-8")
+              print(f"Injected release version {version} into Cargo.toml")
+          EOF
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
