@@ -659,3 +659,57 @@ class TestInPlaceStdlibPrimitivePatching:
         finally:
             while _coop._patch_count < orig_count:
                 patch_locks()
+
+    def test_dpor_still_traces_after_explore_random_on_same_function(self) -> None:
+        """Regression for Python 3.12 sys.monitoring local-event staleness across tools.
+
+        Running DPOR (PROFILER_ID), then explore_random (OPTIMIZER_ID), then DPOR
+        again on the exact same function must clear/re-install per-code local
+        monitoring events so the second DPOR run never silently drops to 0 opcodes.
+        """
+        import sys
+
+        class Counter:
+            def __init__(self) -> None:
+                self.value = 0
+
+        def increment(s: Counter) -> None:
+            tmp = s.value
+            s.value = tmp + 1
+
+        r1 = frontrun.explore(
+            setup=Counter,
+            workers=[increment, increment],
+            invariant=lambda s: True,
+            error_on_any_race=True,
+            detect_io=False,
+            reproduce_on_failure=0,
+        )
+        assert r1.property_holds is False
+
+        r_rand = frontrun.explore_random(
+            setup=Counter,
+            threads=[increment, increment],
+            invariant=lambda s: s.value == 2,
+            max_attempts=50,
+            seed=42,
+            detect_io=False,
+            reproduce_on_failure=0,
+        )
+        assert r_rand.property_holds is False
+
+        if hasattr(sys, "monitoring"):
+            mon = sys.monitoring
+            assert mon.get_local_events(mon.PROFILER_ID, increment.__code__) == 0
+            assert mon.get_local_events(mon.OPTIMIZER_ID, increment.__code__) == 0
+
+        r2 = frontrun.explore(
+            setup=Counter,
+            workers=[increment, increment],
+            invariant=lambda s: True,
+            error_on_any_race=True,
+            detect_io=False,
+            reproduce_on_failure=0,
+        )
+        assert r2.property_holds is False
+        assert r2.races_detected is True
