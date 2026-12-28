@@ -68,10 +68,12 @@ _ORIG_EVENT_SET = real_event.set
 _ORIG_EVENT_CLEAR = real_event.clear
 _ORIG_EVENT_IS_SET = real_event.is_set
 
+_ORIG_SEM_INIT = real_semaphore.__init__
 _ORIG_SEM_ACQUIRE = real_semaphore.acquire
 _ORIG_SEM_RELEASE = real_semaphore.release
 _ORIG_SEM_ENTER = real_semaphore.__enter__
 _ORIG_SEM_EXIT = real_semaphore.__exit__
+_ORIG_BSEM_INIT = real_bounded_semaphore.__init__
 _ORIG_BSEM_RELEASE = real_bounded_semaphore.release
 
 _ORIG_COND_ENTER = real_condition.__enter__
@@ -3310,6 +3312,15 @@ def _patched_sem_release(self: Any, n: int = 1) -> None:
     _ORIG_SEM_RELEASE(self, n)
 
 
+def _patched_bsem_init(self: Any, value: int = 1) -> None:
+    # Python 3.11's BoundedSemaphore.__init__ resolves ``Semaphore`` from
+    # ``threading`` module globals, which points to CooperativeSemaphore while
+    # patch_locks() is active. Calling the saved real Semaphore.__init__
+    # directly keeps pre-imported / real BoundedSemaphore instances valid.
+    _ORIG_SEM_INIT(self, value)
+    self._initial_value = value
+
+
 def _patched_bsem_release(self: Any, n: int = 1) -> None:
     bridge = _get_sem_bridge(self, create=get_context() is not None)
     if bridge is not None:
@@ -3446,6 +3457,7 @@ def _patch_stdlib_class_methods() -> None:
     real_semaphore.__enter__ = _patched_sem_acquire  # type: ignore[method-assign,assignment]
     real_semaphore.release = _patched_sem_release  # type: ignore[method-assign]
     real_semaphore.__exit__ = _patched_sem_exit  # type: ignore[method-assign]
+    real_bounded_semaphore.__init__ = _patched_bsem_init  # type: ignore[method-assign]
     real_bounded_semaphore.release = _patched_bsem_release  # type: ignore[method-assign]
 
     real_condition.__enter__ = _patched_cond_enter  # type: ignore[method-assign]
@@ -3477,6 +3489,7 @@ def _unpatch_stdlib_class_methods() -> None:
     real_semaphore.__enter__ = _ORIG_SEM_ENTER  # type: ignore[method-assign]
     real_semaphore.release = _ORIG_SEM_RELEASE  # type: ignore[method-assign]
     real_semaphore.__exit__ = _ORIG_SEM_EXIT  # type: ignore[method-assign]
+    real_bounded_semaphore.__init__ = _ORIG_BSEM_INIT  # type: ignore[method-assign]
     real_bounded_semaphore.release = _ORIG_BSEM_RELEASE  # type: ignore[method-assign]
 
     real_condition.__enter__ = _ORIG_COND_ENTER  # type: ignore[method-assign]

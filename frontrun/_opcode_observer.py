@@ -290,12 +290,45 @@ _WRAPPER_DESCRIPTOR_TYPE = type(object.__setattr__)  # wrapper_descriptor
 _METHOD_DESCRIPTOR_TYPE = type(list.append)  # method_descriptor (unbound builtin C methods)
 _METHOD_WRAPPER_TYPE = type("".__str__)  # method-wrapper
 
+
 # Pure immutable value types.  types.ModuleType is intentionally excluded:
 # module attributes are mutable (e.g. setattr(mod, "x", 1) vs mod.x = 2).
 # For bound C functions whose __self__ is a module (e.g. math.sqrt, builtins.int),
 # Strategy 2 uses _C_METHOD_SKIP_SELF_TYPES so calling module-level C functions
 # does not report spurious writes on the module itself.
-_IMMUTABLE_TYPES = (str, bytes, int, float, bool, complex, tuple, frozenset, range, type(None))
+#
+# _ShadowBuiltMap / _ShadowBuiltList wrap freshly built temporary containers
+# (BUILD_MAP / BUILD_LIST / DICT_MERGE / LIST_EXTEND) so CALL_FUNCTION_EX can
+# inspect ``*args`` / ``**kwargs`` without reporting spurious shared-memory
+# accesses on thread-local temporaries.
+class _ShadowBuiltMap:
+    __slots__ = ("data",)
+
+    def __init__(self, data: dict[Any, Any]) -> None:
+        self.data = data
+
+
+class _ShadowBuiltList:
+    __slots__ = ("items",)
+
+    def __init__(self, items: list[Any]) -> None:
+        self.items = items
+
+
+_IMMUTABLE_TYPES = (
+    str,
+    bytes,
+    int,
+    float,
+    bool,
+    complex,
+    tuple,
+    frozenset,
+    range,
+    type(None),
+    _ShadowBuiltMap,
+    _ShadowBuiltList,
+)
 _C_METHOD_SKIP_SELF_TYPES = _IMMUTABLE_TYPES + (types.ModuleType,)
 
 # File-backed I/O types whose conflicts are tracked by the I/O detection layer
@@ -1654,6 +1687,16 @@ def _process_opcode(
             _report_access(engine, execution, thread_id, src, "__cmethods__", elock, sids, "read")
         if dst is not None and not isinstance(dst, _IMMUTABLE_TYPES):
             _report_access(engine, execution, thread_id, dst, "__cmethods__", elock, sids, "write")
+        if op in ("DICT_UPDATE", "DICT_MERGE") and isinstance(dst, _ShadowBuiltMap):
+            if isinstance(src, dict):
+                dst.data.update(src)
+            elif isinstance(src, _ShadowBuiltMap):
+                dst.data.update(src.data)
+        elif op == "LIST_EXTEND" and isinstance(dst, _ShadowBuiltList):
+            if isinstance(src, (list, tuple)):
+                dst.items.extend(src)
+            elif isinstance(src, _ShadowBuiltList):
+                dst.items.extend(src.items)
 
     # === Arithmetic and binary operations ===
 
@@ -1755,6 +1798,43 @@ def _process_opcode(
         tuple_items.reverse()
         shadow.push(tuple(tuple_items))
 
+    elif op == "BUILD_LIST":
+        argc = instr_arg or 0
+        list_items: list[Any] = [shadow.pop() for _ in range(argc)]
+        list_items.reverse()
+        shadow.push(_ShadowBuiltList(list_items))
+
+    elif op == "LIST_TO_TUPLE":
+        src_list = shadow.pop()
+        if isinstance(src_list, _ShadowBuiltList):
+            shadow.push(tuple(src_list.items))
+        elif isinstance(src_list, (list, tuple)):
+            shadow.push(tuple(src_list))
+        else:
+            shadow.push(None)
+
+    elif op == "BUILD_MAP":
+        argc = instr_arg or 0
+        pairs: list[tuple[Any, Any]] = []
+        for _ in range(argc):
+            val = shadow.pop()
+            key = shadow.pop()
+            pairs.append((key, val))
+        map_data: dict[Any, Any] = {key: val for key, val in reversed(pairs) if isinstance(key, str)}
+        shadow.push(_ShadowBuiltMap(map_data))
+
+    elif op == "BUILD_CONST_KEY_MAP":
+        argc = instr_arg or 0
+        keys_tuple = shadow.pop()
+        vals: list[Any] = [shadow.pop() for _ in range(argc)]
+        vals.reverse()
+        map_data = (
+            {key: val for key, val in zip(keys_tuple, vals, strict=False) if isinstance(key, str)}
+            if isinstance(keys_tuple, tuple) and len(keys_tuple) == argc
+            else {}
+        )
+        shadow.push(_ShadowBuiltMap(map_data))
+
     elif op == "BUILD_SLICE":
         argc = instr_arg or 2
         items: list[Any] = [shadow.pop() for _ in range(argc)]
@@ -1834,7 +1914,9 @@ def _process_opcode(
         _ex_unknown = False
         if op == "CALL_FUNCTION_EX":
             _star = shadow.stack[-arg_top_offset] if 0 < arg_top_offset <= _slen else None
-            if isinstance(_star, (tuple, list)):
+            if isinstance(_star, _ShadowBuiltList):
+                _ex_args = _star.items
+            elif isinstance(_star, (tuple, list)):
                 _ex_args = _star
             else:
                 _ex_unknown = True
@@ -2266,10 +2348,16 @@ def _parse_raw_lock_acquire_args(
                 kw_args[kname] = stack[-depth]
     elif opname == "CALL_FUNCTION_EX":
         star = stack[-arg_top_offset] if 0 < arg_top_offset <= slen else None
-        if isinstance(star, (tuple, list)):
+        if isinstance(star, _ShadowBuiltList):
+            pos_args = list(star.items)
+        elif isinstance(star, (tuple, list)):
             pos_args = list(star)
-        if arg_top_offset >= 2 and slen >= 1 and isinstance(stack[-1], dict):
-            kw_args = {k: v for k, v in stack[-1].items() if isinstance(k, str)}
+        if arg_top_offset >= 2 and slen >= 1:
+            kw_obj = stack[-1]
+            if isinstance(kw_obj, _ShadowBuiltMap):
+                kw_args = {k: v for k, v in kw_obj.data.items() if isinstance(k, str)}
+            elif isinstance(kw_obj, dict):
+                kw_args = {k: v for k, v in kw_obj.items() if isinstance(k, str)}
 
     if pos_offset > 0:
         pos_args = pos_args[pos_offset:]
@@ -2337,7 +2425,9 @@ def _detect_raw_lock_op(opname: str, arg: int, shadow: ShadowStack) -> tuple[Any
                 target = None
                 if opname == "CALL_FUNCTION_EX":
                     star = shadow.stack[-arg_top_offset] if 0 < arg_top_offset <= len(shadow.stack) else None
-                    if isinstance(star, (tuple, list)) and star:
+                    if isinstance(star, _ShadowBuiltList) and star.items:
+                        target = star.items[0]
+                    elif isinstance(star, (tuple, list)) and star:
                         target = star[0]
                 elif eff_argc >= 1:
                     depth = eff_argc + arg_top_offset
@@ -2449,6 +2539,55 @@ def _advance_lightweight_shadow_stack(code: Any, offset: int, frame: Any, shadow
         tuple_items: list[Any] = [shadow.pop() for _ in range(argc)]
         tuple_items.reverse()
         shadow.push(tuple(tuple_items))
+    elif op == "BUILD_LIST":
+        argc = instr_arg or 0
+        list_items: list[Any] = [shadow.pop() for _ in range(argc)]
+        list_items.reverse()
+        shadow.push(_ShadowBuiltList(list_items))
+    elif op == "LIST_TO_TUPLE":
+        src_list = shadow.pop()
+        if isinstance(src_list, _ShadowBuiltList):
+            shadow.push(tuple(src_list.items))
+        elif isinstance(src_list, (list, tuple)):
+            shadow.push(tuple(src_list))
+        else:
+            shadow.push(None)
+    elif op == "BUILD_MAP":
+        argc = instr_arg or 0
+        pairs: list[tuple[Any, Any]] = []
+        for _ in range(argc):
+            val = shadow.pop()
+            key = shadow.pop()
+            pairs.append((key, val))
+        map_data: dict[Any, Any] = {key: val for key, val in reversed(pairs) if isinstance(key, str)}
+        shadow.push(_ShadowBuiltMap(map_data))
+    elif op == "BUILD_CONST_KEY_MAP":
+        argc = instr_arg or 0
+        keys_tuple = shadow.pop()
+        vals: list[Any] = [shadow.pop() for _ in range(argc)]
+        vals.reverse()
+        map_data = (
+            {key: val for key, val in zip(keys_tuple, vals, strict=False) if isinstance(key, str)}
+            if isinstance(keys_tuple, tuple) and len(keys_tuple) == argc
+            else {}
+        )
+        shadow.push(_ShadowBuiltMap(map_data))
+    elif op in ("DICT_UPDATE", "DICT_MERGE"):
+        src = shadow.pop()
+        dst = shadow.peek(instr_arg - 1) if instr_arg > 0 else None
+        if isinstance(dst, _ShadowBuiltMap):
+            if isinstance(src, dict):
+                dst.data.update(src)
+            elif isinstance(src, _ShadowBuiltMap):
+                dst.data.update(src.data)
+    elif op == "LIST_EXTEND":
+        src = shadow.pop()
+        dst = shadow.peek(instr_arg - 1) if instr_arg > 0 else None
+        if isinstance(dst, _ShadowBuiltList):
+            if isinstance(src, (list, tuple)):
+                dst.items.extend(src)
+            elif isinstance(src, _ShadowBuiltList):
+                dst.items.extend(src.items)
     elif op in _PEEK_BOOL_JUMP_OPCODES:
         shadow.pending_fallthrough_pop_offset = _next_instruction_offset(code, offset)
     elif op == "POP_ITER":

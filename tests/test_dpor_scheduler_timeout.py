@@ -8,7 +8,6 @@ the invariant must not be checked against the free-run state.
 
 from __future__ import annotations
 
-import _thread
 import time
 
 import pytest
@@ -72,11 +71,10 @@ def test_later_timeout_does_not_unprove_an_earlier_counterexample() -> None:
 
     def blocks_after_the_race_is_found(state: dict[str, int]) -> None:
         if executions["n"] >= 3:
-            # A raw lock the cooperative layer cannot see: the scheduler gives
-            # up on this execution with a TimeoutError.
-            unschedulable = _thread.allocate_lock()
-            unschedulable.acquire()
-            unschedulable.acquire()
+            # An unpatched real sleep forces the scheduler to hit its run
+            # timeout (unlike raw _thread.allocate_lock, which is cooperatively
+            # intercepted and detected as a deterministic DeadlockError).
+            time.sleep(2.0)
         racer(state)
 
     result = frontrun.explore(
@@ -84,7 +82,8 @@ def test_later_timeout_does_not_unprove_an_earlier_counterexample() -> None:
         workers=[blocks_after_the_race_is_found, racer],
         invariant=lambda state: state["c"] == 2,
         stop_on_first=False,
-        timeout_per_run=3,
+        patch_sleep=False,
+        timeout_per_run=0.3,
         deadlock_timeout=1,
         reproduce_on_failure=0,
     )

@@ -420,8 +420,8 @@ class TestOpcodeInterceptionOfRawCLocks:
                     self.lock = _rt.lock()
                     self.work = 0
                     self.got_trylock = False
-                    self.kw: dict[str, object] = {"blocking": False}
-                    self.args: list[object] = [False]
+                    self.kw: dict[str, bool] = {"blocking": False}
+                    self.args: list[bool] = [False]
 
             def holder(s: State) -> None:
                 with s.lock:
