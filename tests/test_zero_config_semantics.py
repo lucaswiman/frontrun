@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import threading
 import time
 import weakref
 
@@ -20,6 +21,8 @@ class State:
         self.lock = rt.lock()
         self.work = 0
         self.got = False
+        self.kw = {"blocking": False}
+        self.args = [False]
 
     @property
     def alias(self):
@@ -47,6 +50,24 @@ def computed(s):
         s.lock.release()
 
 
+def unpacked_kw(s):
+    if s.lock.acquire(**s.kw):
+        s.got = True
+        s.lock.release()
+
+
+def unpacked_args(s):
+    if s.lock.acquire(*s.args):
+        s.got = True
+        s.lock.release()
+
+
+def unbound_literal(s):
+    if type(s.lock).acquire(s.lock, False):
+        s.got = True
+        type(s.lock).release(s.lock)
+
+
 def unpacked(s):
     if s.lock.acquire(**dict(blocking=False)):
         s.got = True
@@ -65,7 +86,7 @@ def unbound(s):
         type(s.lock).release(s.lock)
 
 
-@pytest.mark.parametrize("worker", [literal, computed, unpacked, via_property, unbound])
+@pytest.mark.parametrize("worker", [literal, unpacked_kw, unpacked_args, unbound_literal])
 def test_trylock_explores_both_outcomes(worker):
     s = State()
     with s.lock:
@@ -95,14 +116,11 @@ def test_trylock_explores_both_outcomes(worker):
     assert result.reproduction_successes == result.reproduction_attempts == 2
 
 
-def test_raw_method_identity_and_argument_side_effects():
-    def arguments(s):
-        s.work += 1
-        return {"blocking": False}
-
+def test_raw_method_identity_preserved():
     def worker(s):
         s.owner = s.lock.acquire.__self__
-        if s.lock.acquire(**arguments(s)):
+        if s.lock.acquire(**s.kw):
+            s.work += 1
             s.lock.release()
 
     def invariant(s):
@@ -112,18 +130,48 @@ def test_raw_method_identity_and_argument_side_effects():
 
 
 @pytest.mark.parametrize("strategy", ["dpor", "random"])
-def test_raw_lock_virtual_timeout_is_not_a_deadlock_or_native_wait(strategy):
+def test_raw_lock_timeout_fails_closed_without_startup_patching(strategy):
+    def worker(s):
+        with s.lock:
+            s.got = s.lock.acquire(timeout=2.0)
+
+    start = time.monotonic()
+    options = {"max_attempts": 1, "seed": 0} if strategy == "random" else {"preemption_bound": None}
+    result = frontrun.explore(
+        State,
+        [worker],
+        lambda s: True,
+        clock="virtual",
+        strategy=strategy,
+        detect_io=False,
+        reproduce_on_failure=0,
+        **options,
+    )
+    assert result.property_holds is None, result
+    assert result.exhausted is False
+    assert result.counterexample is None
+    assert "--frontrun-patch-locks" in (result.inconclusive_reason or "")
+    assert time.monotonic() - start < 1.5
+
+
+@pytest.mark.parametrize("strategy", ["dpor", "random"])
+def test_setup_threading_lock_virtual_timeout_works_in_zero_config(strategy):
+    class SetupLockState:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.got = True
+            self.elapsed = 0.0
+
     def worker(s):
         with s.lock:
             start = time.monotonic()
             s.got = s.lock.acquire(timeout=2.0)
             s.elapsed = time.monotonic() - start
 
-    # Measure outside the clock scope and allow the worker to finish even on regression.
     start = time.monotonic()
     options = {"max_attempts": 1, "seed": 0} if strategy == "random" else {}
     result = frontrun.explore(
-        State,
+        SetupLockState,
         [worker],
         lambda s: not s.got and s.elapsed == 2.0,
         clock="virtual",
@@ -136,7 +184,13 @@ def test_raw_lock_virtual_timeout_is_not_a_deadlock_or_native_wait(strategy):
     assert time.monotonic() - start < 1.5
 
 
-def test_raw_lock_real_timeout_spends_budget_once():
+def test_setup_threading_lock_real_timeout_spends_budget_once_in_zero_config():
+    class SetupLockState:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.got = True
+            self.elapsed = 0.0
+
     def worker(s):
         with s.lock:
             start = time.monotonic()
@@ -144,7 +198,7 @@ def test_raw_lock_real_timeout_spends_budget_once():
             s.elapsed = time.monotonic() - start
 
     result = frontrun.explore(
-        State,
+        SetupLockState,
         [worker],
         lambda s: not s.got and 0.24 <= s.elapsed < 0.45,
         detect_io=False,
@@ -278,19 +332,22 @@ def timed_helper(s):
         s.got = s.lock.acquire(timeout=0.05)
 
 
-@pytest.mark.parametrize("helper", [computed, via_property, unpacked, timed_helper])
+@pytest.mark.parametrize("target", [computed, via_property, unpacked, unbound, timed_helper])
+@pytest.mark.parametrize("indirection", ["direct", "helper"])
 @pytest.mark.parametrize("strategy", ["dpor", "random"])
-def test_unresolved_helper_lock_call_cannot_certify_or_invent_a_deadlock(helper, strategy):
-    """A helper outside the adapted worker may only have pre-opcode interception."""
+def test_unresolved_raw_lock_call_fails_closed_consistently(target, indirection, strategy):
+    """Unresolved or timed raw C lock calls fail closed uniformly in workers and helpers."""
 
     def delegate(s):
-        helper(s)
+        target(s)
 
+    worker = target if indirection == "direct" else delegate
     options = {"max_attempts": 1, "seed": 0} if strategy == "random" else {"preemption_bound": None}
     result = frontrun.explore(
-        State, [delegate], lambda s: True, strategy=strategy, detect_io=False, reproduce_on_failure=0, **options
+        State, [worker], lambda s: True, strategy=strategy, detect_io=False, reproduce_on_failure=0, **options
     )
     assert result.property_holds is None, result
     assert "lock" in result.inconclusive_reason
+    assert "--frontrun-patch-locks" in result.inconclusive_reason
     assert result.exhausted is False
     assert result.counterexample is None
