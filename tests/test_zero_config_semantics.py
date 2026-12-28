@@ -354,3 +354,33 @@ def test_unresolved_raw_lock_call_fails_closed_consistently(target, indirection,
     assert "--frontrun-patch-locks" in result.inconclusive_reason
     assert result.exhausted is False
     assert result.counterexample is None
+
+
+@pytest.mark.parametrize("strategy", ["dpor", "random"])
+def test_property_bound_acquire_method_fails_closed(strategy):
+    """A @property directly returning a raw lock's acquire method must fail closed, not bypass interception."""
+
+    class PropLockWrapper:
+        def __init__(self):
+            self._lock = rt.lock()
+
+        @property
+        def acquire(self):
+            return self._lock.acquire
+
+        @property
+        def release(self):
+            return self._lock.release
+
+    def worker(s):
+        if s.acquire(False):
+            s.release()
+
+    options = {"max_attempts": 1, "seed": 0} if strategy == "random" else {"preemption_bound": None}
+    result = frontrun.explore(
+        PropLockWrapper, [worker], lambda s: True, strategy=strategy, detect_io=False, reproduce_on_failure=0, **options
+    )
+    assert result.property_holds is None, result
+    assert "--frontrun-patch-locks" in (result.inconclusive_reason or "")
+    assert result.exhausted is False
+    assert result.counterexample is None

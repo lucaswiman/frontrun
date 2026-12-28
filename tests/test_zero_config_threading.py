@@ -272,6 +272,48 @@ class TestPlainPythonAndPytestZeroConfig:
         assert strict_proc.returncode == 0, f"stdout:\n{strict_proc.stdout}\nstderr:\n{strict_proc.stderr}"
         assert "ENV_WARNING_FILTERABLE_OK" in strict_proc.stdout
 
+    def test_scoped_patch_locks_for_run_does_not_suppress_environment_warning(self) -> None:
+        script = textwrap.dedent("""\
+            import warnings
+            import frontrun
+            from frontrun._cooperative import patch_locks_for_run, unpatch_locks_for_run
+
+            class Counter:
+                def __init__(self):
+                    self.value = 0
+                def increment(self):
+                    temp = self.value
+                    self.value = temp + 1
+
+            patch_locks_for_run()
+            try:
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    frontrun.explore(
+                        setup=Counter,
+                        workers=Counter.increment,
+                        count=2,
+                        invariant=lambda c: c.value == 2,
+                        reproduce_on_failure=0,
+                    )
+            finally:
+                unpatch_locks_for_run()
+
+            env_warnings = [w for w in caught if issubclass(w.category, frontrun.FrontrunEnvironmentWarning)]
+            assert len(env_warnings) == 1, f"scoped patch_locks_for_run should not suppress warning: {caught}"
+            print("SCOPED_PATCH_STILL_WARNS_OK")
+        """)
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(_REPO_ROOT),
+            env=_clean_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        assert "SCOPED_PATCH_STILL_WARNS_OK" in proc.stdout
+
 
 @pytest.mark.usefixtures("zero_config_locks")
 class TestOpcodeInterceptionOfRawCLocks:

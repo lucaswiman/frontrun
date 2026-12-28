@@ -403,6 +403,7 @@ def check_sync() -> None:
         setup=Counter,
         workers=[Counter.increment, Counter.increment],
         invariant=lambda c: c.value == 2,
+        trace_packages=("mylib",),
     )
     assert_type(r2, InterleavingResult)
 
