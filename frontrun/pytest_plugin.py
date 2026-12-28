@@ -15,7 +15,8 @@ Register via the ``pytest11`` entry point.  Two key behaviors:
 2. **Compatibility warning** — ``frontrun.explore`` and
    ``frontrun.explore_random`` work directly under plain ``pytest`` via
    scoped stdlib method patching and opcode-level interception of raw C
-   locks, emitting a ``UserWarning`` recommending ``pytest --frontrun-patch-locks``
+   locks, emitting a once-per-process :class:`~frontrun.FrontrunEnvironmentWarning`
+   (a ``UserWarning`` subclass) recommending ``pytest --frontrun-patch-locks``
    or ``frontrun pytest`` for early patching and C-level I/O.
    Patching remains **off** by default under plain ``pytest`` so unrelated
    tests are never affected.

@@ -2660,7 +2660,6 @@ class _RawLockProxy:
         is_trylock: bool = False,
         graph: Any = None,
         thread_id: int | None = None,
-        record_holding: bool = False,
     ) -> bool:
         with self._hb_lock:
             acquired = self._raw_lock.acquire(blocking=False)
@@ -2768,7 +2767,7 @@ class _RawLockProxy:
                     if _timed_acquire_expired(deadline, clock):
                         _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=True)
                         return False
-                    if self._try_acquire_direct(graph=graph, thread_id=thread_id, record_holding=True):
+                    if self._try_acquire_direct(graph=graph, thread_id=thread_id):
                         _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                         return True
                     try:
@@ -2806,11 +2805,11 @@ class _RawLockProxy:
                     if note_spin is not None:
                         note_spin(thread_id, self._object_id, True)
                         spin_flagged = True
-                        if self._try_acquire_direct(graph=graph, thread_id=thread_id, record_holding=True):
+                        if self._try_acquire_direct(graph=graph, thread_id=thread_id):
                             _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                             return True
                     scheduler.wait_for_turn(thread_id)
-                    if self._try_acquire_direct(graph=graph, thread_id=thread_id, record_holding=True):
+                    if self._try_acquire_direct(graph=graph, thread_id=thread_id):
                         _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                         return True
                     if clock is None and deadline is not None:
@@ -2972,7 +2971,7 @@ class _RawLockProxy:
             return False
 
     def intercept_acquire_pre_opcode(self, *, blocking: bool = True, timeout: float = -1) -> None:
-        """Coordinate a raw C lock acquire right before CPython executes it."""
+        """Coordinate an untimed or non-blocking raw C lock acquire before CPython executes it."""
         try:
             _validate_lock_timeout(blocking, timeout)
         except (ValueError, OverflowError, TypeError):
@@ -3006,7 +3005,11 @@ class _RawLockProxy:
                 self._probe_for_pre_opcode(thread_id=thread_id, is_trylock=True)
             return
 
-        deadline, graph, clock = _timed_acquire_state(timeout, scheduler, thread_id, self._raw_lock)
+        # Positive timeouts are rejected pre-opcode by _parse_raw_lock_acquire_args.
+        assert timeout < 0, f"pre-opcode interception only supports untimed or non-blocking acquires, got {timeout!r}"
+        from frontrun._deadlock import get_wait_for_graph
+
+        graph = get_wait_for_graph()
         if graph is not None:
             _check_lock_cycle(graph, thread_id, self._object_id, scheduler)
 
@@ -3014,35 +3017,18 @@ class _RawLockProxy:
             assert after_sync_retry is not None
             if before_sync_retry(thread_id):
                 acquired = False
-                expired = False
                 try:
-                    if _timed_acquire_expired(deadline, clock):
-                        expired = True
-                    else:
-                        acquired = self._probe_for_pre_opcode(
-                            thread_id=thread_id,
-                            graph=graph,
-                            is_trylock=(timeout >= 0),
-                        )
+                    acquired = self._probe_for_pre_opcode(thread_id=thread_id, graph=graph)
                 except BaseException:
                     after_sync_retry(thread_id)
                     if graph is not None:
                         graph.remove_waiting(thread_id, self._object_id)
-                    _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                     raise
                 if acquired:
-                    _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                     _append_pending_raw_lock_op(("after_sync_retry", scheduler, thread_id))
                     return
-                if expired:
-                    after_sync_retry(thread_id)
-                    _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=True)
-                    return
                 try:
-                    if clock is None and deadline is not None:
-                        pass
-                    else:
-                        self._report("lock_wait")
+                    self._report("lock_wait")
                     release_nested = getattr(scheduler, "release_nested_turn", None)
                     if release_nested is not None:
                         release_nested(thread_id)
@@ -3051,63 +3037,40 @@ class _RawLockProxy:
             elif scheduler._error:
                 if graph is not None:
                     graph.remove_waiting(thread_id, self._object_id)
-                _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
-                with self._hb_lock:
-                    if self._raw_lock.acquire(blocking=False):
-                        self._raw_lock.release()
-                        self._owner_thread_id = thread_id
-                        return
                 raise SchedulerAbort("scheduler aborted")
             else:
                 if graph is not None:
                     graph.remove_waiting(thread_id, self._object_id)
-                _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                 return
-        elif self._probe_for_pre_opcode(thread_id=thread_id, graph=graph, is_trylock=(timeout >= 0)):
-            _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
+        elif self._probe_for_pre_opcode(thread_id=thread_id, graph=graph):
             return
 
-        note_spin = _spin_note_hook(scheduler) if timeout < 0 else None
+        note_spin = _spin_note_hook(scheduler)
         spin_flagged = False
         holding_sync_turn = False
         try:
             while True:
-                if _timed_acquire_expired(deadline, clock):
-                    _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=True)
-                    return
                 if before_sync_retry is not None:
                     assert after_sync_retry is not None
                     if not before_sync_retry(thread_id):
                         if graph is not None:
                             graph.remove_waiting(thread_id, self._object_id)
-                        _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                         if scheduler._error:
                             raise SchedulerAbort("scheduler aborted")
                         return
                     holding_sync_turn = True
-                    if _timed_acquire_expired(deadline, clock):
-                        _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=True)
-                        return
                     if self._probe_for_pre_opcode(thread_id=thread_id, graph=graph):
-                        _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                         holding_sync_turn = False
                         _append_pending_raw_lock_op(("after_sync_retry", scheduler, thread_id))
                         return
                     try:
-                        if clock is None and deadline is not None:
-                            pass
-                        else:
-                            self._report("lock_wait")
+                        self._report("lock_wait")
                         release_nested = getattr(scheduler, "release_nested_turn", None)
                         if release_nested is not None:
                             release_nested(thread_id)
                     finally:
                         holding_sync_turn = False
                         after_sync_retry(thread_id)
-                    if clock is None and deadline is not None:
-                        remaining = deadline - _real_monotonic()
-                        if remaining > 0:
-                            _real_time_sleep(min(0.0005, remaining))
                 else:
                     self._report("lock_wait")
                     if scheduler._error:
@@ -3115,28 +3078,18 @@ class _RawLockProxy:
                     if scheduler._finished:
                         if graph is not None:
                             graph.remove_waiting(thread_id, self._object_id)
-                        if _finish_virtual_timed_wait(scheduler, thread_id, deadline, clock):
-                            return
-                        _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                         return
                     if note_spin is not None:
                         note_spin(thread_id, self._object_id, True)
                         spin_flagged = True
                         if self._probe_for_pre_opcode(thread_id=thread_id, graph=graph):
-                            _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                             return
                     scheduler.wait_for_turn(thread_id)
                     if self._probe_for_pre_opcode(thread_id=thread_id, graph=graph):
-                        _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
                         return
-                    if clock is None and deadline is not None:
-                        remaining = deadline - _real_monotonic()
-                        if remaining > 0:
-                            _real_time_sleep(min(0.0005, remaining))
         except BaseException:
             if graph is not None:
                 graph.remove_waiting(thread_id, self._object_id)
-            _timed_acquire_cleanup(scheduler, thread_id, clock, gave_up=False)
             raise
         finally:
             if holding_sync_turn and after_sync_retry is not None:

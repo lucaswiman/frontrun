@@ -85,16 +85,15 @@ def test_skill_includes_orm_and_redis_recipes_and_updated_guidance() -> None:
     ):
         assert token in skill, f"skills/frontrun/SKILL.md should document {token!r}"
     assert "exhausted is not False" not in skill
-    assert "move the call directly into the Python worker" not in skill
 
 
-def test_readme_and_docs_document_run_modes_without_bytecode_rewriting_claims() -> None:
+def test_readme_and_docs_document_run_modes_consistently() -> None:
     readme = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
     after_example = readme.split("## Sixty seconds", 1)[1].split("## Use with AI Coding Agents", 1)[0]
     assert "--frontrun-patch-locks" in after_example
     assert "frontrun pytest" in after_example
-    assert "**Tip:**" not in after_example
+    assert "FrontrunEnvironmentWarning" in after_example
 
     installation = (_REPO_ROOT / "docs" / "installation.rst").read_text(encoding="utf-8")
-    assert "adapts\na private copy" not in installation
-    assert "adapts a private copy" not in installation
+    assert "pytest --frontrun-patch-locks" in installation
+    assert "fails closed as inconclusive" in installation

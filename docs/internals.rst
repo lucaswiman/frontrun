@@ -151,14 +151,16 @@ scheduler turn between each attempt:
                if self._real_lock.acquire(blocking=False):
                    return True
 
-Under ``frontrun pytest`` or ``pytest --frontrun-patch-locks``,
-``patch_locks()`` replaces the threading/queue module classes eagerly at
-session startup (and restores them on teardown).  Under plain ``python`` or
-``pytest``, patching is scoped to each exploration call: pure-Python stdlib
-classes (``Event``, ``Semaphore``, ``BoundedSemaphore``, ``Condition``,
-``Queue``) receive in-place method bridges, while raw C ``_thread.lock`` and
-``_thread.RLock`` instances are cooperatively intercepted at the opcode layer
-in ``_opcode_observer.py``.  Originals are saved at import time in
+Both startup and scoped patching install cooperative module classes and
+in-place method bridges on pure-Python stdlib classes (``Event``,
+``Semaphore``, ``BoundedSemaphore``, ``Condition``, ``Queue``).  Under
+``frontrun pytest`` or ``pytest --frontrun-patch-locks``, ``patch_locks()``
+runs eagerly before initial ``conftest.py`` and test imports (and restores
+the originals on teardown), letting workers skip native-lock opcode
+inspection.  Under plain ``python`` or ``pytest``, patching is scoped to each
+exploration call and pre-existing raw C ``_thread.lock`` / ``_thread.RLock``
+instances are cooperatively intercepted at the opcode layer in
+``_opcode_observer.py``.  Originals are saved at import time in
 ``_real_threading.py`` to avoid circular imports.
 
 **I/O detection (Layer 1):**

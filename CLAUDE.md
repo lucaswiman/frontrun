@@ -65,7 +65,7 @@ Use the Makefile to build virtualenvs. Prefer working in the **3.14** virtualenv
 
 ## Running tests
 
-Always use `make test-<version>` to run the full test suite. This builds the DPOR extension and I/O library, then runs pytest through the `frontrun` CLI wrapper (which enables startup lock patching and sets up `LD_PRELOAD` for C-level I/O interception). Plain `.venv-3.14/bin/pytest` works for pure-Python threading tests (emitting a `UserWarning`), while `pytest --frontrun-patch-locks` adds startup lock patching, and `frontrun pytest` is required for C-level `LD_PRELOAD` I/O tests.
+Always use `make test-<version>` to run the full test suite. This builds the DPOR extension and I/O library, then runs pytest through the `frontrun` CLI wrapper (which enables startup lock patching and sets up `LD_PRELOAD` for C-level I/O interception). Plain `.venv-3.14/bin/pytest` works for pure-Python threading tests (emitting a once-per-process `FrontrunEnvironmentWarning`), while `pytest --frontrun-patch-locks` adds startup lock patching, and `frontrun pytest` is required for C-level `LD_PRELOAD` I/O tests.
 
 - `make test-3.14` / `make test-3.11` / `make test-3.14t` / `make test-3.15` / `make test-3.15t` — single version
 - `make test` — all Python versions (3.11, 3.12, 3.13, 3.14, 3.14t, 3.15, 3.15t)

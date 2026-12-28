@@ -3,7 +3,7 @@
 Handles per-task async connection management and optional lock_timeout
 injection automatically.
 
-Prefer the unified ``sqlalchemy_dpor`` dispatcher (pass ``tasks=`` for async)::
+Prefer the unified ``sqlalchemy_dpor`` dispatcher (pass ``workers=`` or ``tasks=`` for async)::
 
     from frontrun.contrib.sqlalchemy import sqlalchemy_dpor, get_async_connection
 

@@ -268,9 +268,9 @@ def require_active(caller: str) -> None:
 
     # Also allow if cooperative patching is explicitly active
     # (e.g. --frontrun-patch-locks or direct patch_locks() call)
-    from frontrun._cooperative import is_patched
+    from frontrun._cooperative import inspect_native_locks
 
-    if is_patched():
+    if not inspect_native_locks():
         return
 
     msg = (
@@ -309,9 +309,9 @@ def warn_if_unpatched_env(caller: str) -> None:
     if is_active():
         return
 
-    from frontrun._cooperative import is_patched
+    from frontrun._cooperative import inspect_native_locks
 
-    if is_patched():
+    if not inspect_native_locks():
         return
 
     _unpatched_env_warned = True

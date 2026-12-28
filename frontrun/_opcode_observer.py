@@ -1430,7 +1430,7 @@ def _process_opcode(
                 val = _safe_getattr(obj, attr)
             except Exception:
                 val = None
-            shadow.push(val)
+            shadow.push(val if val is not None else _unknown_method(attr))
             if val is not None and type(val) is not _BUILTIN_METHOD_TYPE and isinstance(val, (list, dict, set)):
                 _report_access(engine, execution, thread_id, val, "__cmethods__", elock, sids, "weak_read")
         else:
@@ -1478,7 +1478,7 @@ def _process_opcode(
                 _method_val = _safe_getattr(obj, attr)
             except Exception:
                 _method_val = None
-            shadow.push(_method_val)
+            shadow.push(_method_val if _method_val is not None else _unknown_method(attr))
         else:
             shadow.push(_unknown_method(attr))
         shadow.push(None)
@@ -2524,8 +2524,8 @@ def _advance_lightweight_shadow_stack(
             shadow.stack[-1], shadow.stack[-instr_arg] = shadow.stack[-instr_arg], shadow.stack[-1]
     elif op == "LOAD_ATTR":
         obj = shadow.pop()
-        val = _safe_getattr(obj, instr_argval) if obj is not None else _unknown_method(instr_argval)
-        shadow.push(val)
+        val = _safe_getattr(obj, instr_argval) if obj is not None else None
+        shadow.push(val if val is not None else _unknown_method(instr_argval))
         if _PY_VERSION >= (3, 12) and instr_arg & 1:
             if _PY_VERSION >= (3, 13):
                 shadow.push(None)
@@ -2535,7 +2535,8 @@ def _advance_lightweight_shadow_stack(
                 shadow.push(None)
     elif op == "LOAD_METHOD":
         obj = shadow.pop()
-        shadow.push(_safe_getattr(obj, instr_argval) if obj is not None else _unknown_method(instr_argval))
+        val = _safe_getattr(obj, instr_argval) if obj is not None else None
+        shadow.push(val if val is not None else _unknown_method(instr_argval))
         shadow.push(None)
     elif op == "LOAD_SPECIAL":
         attr = _SPECIAL_NAMES.get(instr_arg, f"__special_{instr_arg}__")

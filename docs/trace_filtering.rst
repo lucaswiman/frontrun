@@ -17,9 +17,10 @@ the filter to include specific installed packages.
 ``trace_packages`` parameter
 -----------------------------
 
-All exploration entry points accept an optional ``trace_packages``
-argument — a list of package names or :mod:`fnmatch` patterns
-(``*`` matches any string, ``?`` matches one character).  Plain dotted package
+All thread and async exploration entry points accept an optional
+``trace_packages`` argument — a list of package names or :mod:`fnmatch`
+patterns (``*`` matches any string, ``?`` matches one character).
+(``execution="process"`` rejects ``trace_packages=``.)  Plain dotted package
 names without glob characters (e.g. ``"mylib"`` or ``"django.contrib.sites"``)
 automatically match both the package itself (``__init__.py``) and all
 submodules (``mylib.*``), without matching sibling prefixes like
@@ -67,10 +68,11 @@ file's path inside ``site-packages``.  For example, a file at
 
 These entry points accept ``trace_packages``:
 
-- :func:`frontrun.explore`
+- :func:`frontrun.explore` (thread and async modes; rejected with ``execution="process"``)
 - :func:`frontrun.explore_random`
 - :func:`frontrun.explore_async_random`
 - :func:`frontrun.contrib.django.django_dpor` (has Django-specific defaults)
+- :func:`frontrun.contrib.sqlalchemy.sqlalchemy_dpor`
 
 
 Django integration

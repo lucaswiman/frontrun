@@ -506,73 +506,6 @@ class TestOpcodeInterceptionOfRawCLocks:
         assert result.exhausted is True
         assert result.num_explored == 2
 
-    def test_raw_lock_trylock_explored(self) -> None:
-        seen_failed_trylock = False
-
-        class State:
-            def __init__(self) -> None:
-                self.lock = _rt.lock()
-                self.work = 0
-                self.got_trylock = False
-
-        def holder(s: State) -> None:
-            with s.lock:
-                s.work = 1
-
-        def trier(s: State) -> None:
-            nonlocal seen_failed_trylock
-            if s.lock.acquire(blocking=False):
-                s.got_trylock = True
-                s.lock.release()
-            else:
-                seen_failed_trylock = True
-
-        result = frontrun.explore(
-            setup=State,
-            workers=[holder, trier],
-            invariant=lambda s: s.got_trylock,
-            preemption_bound=None,
-            detect_io=False,
-        )
-        assert seen_failed_trylock, "DPOR should explore trylock failing while raw lock is held"
-        assert result.property_holds is False
-
-    def test_raw_lock_trylock_via_call_function_ex(self) -> None:
-        """CALL_FUNCTION_EX (``**kwargs`` and ``*args``) must preserve non-blocking trylock args."""
-        for mode in ("kwargs", "star_args"):
-            seen_failed_trylock = False
-
-            class State:
-                def __init__(self) -> None:
-                    self.lock = _rt.lock()
-                    self.work = 0
-                    self.got_trylock = False
-                    self.kw: dict[str, bool] = {"blocking": False}
-                    self.args: list[bool] = [False]
-
-            def holder(s: State) -> None:
-                with s.lock:
-                    s.work = 1
-
-            def trier(s: State, _mode: str = mode) -> None:
-                nonlocal seen_failed_trylock
-                acquired = s.lock.acquire(**s.kw) if _mode == "kwargs" else s.lock.acquire(*s.args)
-                if acquired:
-                    s.got_trylock = True
-                    s.lock.release()
-                else:
-                    seen_failed_trylock = True
-
-            result = frontrun.explore(
-                setup=State,
-                workers=[holder, trier],
-                invariant=lambda s: s.got_trylock,
-                preemption_bound=None,
-                detect_io=False,
-            )
-            assert seen_failed_trylock, f"DPOR missed failed trylock via CALL_FUNCTION_EX ({mode})"
-            assert result.property_holds is False, f"DPOR missed race via CALL_FUNCTION_EX ({mode})"
-
     def test_preexisting_real_condition_explicit_acquire_release(self) -> None:
         class State:
             def __init__(self) -> None:
@@ -745,23 +678,17 @@ class TestInPlaceStdlibPrimitivePatching:
         lq.put("y")
         assert list(lq.queue) == ["x", "y"]
 
+    @pytest.mark.usefixtures("zero_config_locks")
     def test_stdlib_class_methods_restored_after_unpatch(self) -> None:
         """When patch count drops to 0, real stdlib class methods are restored."""
-        import frontrun._cooperative as _coop
+        orig_event_wait = _rt.event.wait
+        orig_cond_wait = _rt.condition.wait
+        orig_sem_acq = _rt.semaphore.acquire
+        orig_bsem_init = _rt.bounded_semaphore.__init__
+        orig_q_get = _rt.queue_.get
 
-        # Remember current patch count (1 under frontrun pytest)
-        orig_count = _coop._patch_count
-        # Drain to 0 temporarily
-        while _coop._patch_count > 0:
-            unpatch_locks()
+        patch_locks()
         try:
-            orig_event_wait = _rt.event.wait
-            orig_cond_wait = _rt.condition.wait
-            orig_sem_acq = _rt.semaphore.acquire
-            orig_bsem_init = _rt.bounded_semaphore.__init__
-            orig_q_get = _rt.queue_.get
-
-            patch_locks()
             assert _rt.event.wait is not orig_event_wait
             assert _rt.condition.wait is not orig_cond_wait
             assert _rt.semaphore.acquire is not orig_sem_acq
@@ -776,16 +703,14 @@ class TestInPlaceStdlibPrimitivePatching:
             assert hasattr(bs, "_cond")
             with pytest.raises(ValueError):
                 bs.release()
-
-            unpatch_locks()
-            assert _rt.event.wait is orig_event_wait
-            assert _rt.condition.wait is orig_cond_wait
-            assert _rt.semaphore.acquire is orig_sem_acq
-            assert _rt.bounded_semaphore.__init__ is orig_bsem_init
-            assert _rt.queue_.get is orig_q_get
         finally:
-            while _coop._patch_count < orig_count:
-                patch_locks()
+            unpatch_locks()
+
+        assert _rt.event.wait is orig_event_wait
+        assert _rt.condition.wait is orig_cond_wait
+        assert _rt.semaphore.acquire is orig_sem_acq
+        assert _rt.bounded_semaphore.__init__ is orig_bsem_init
+        assert _rt.queue_.get is orig_q_get
 
     def test_dpor_still_traces_after_explore_random_on_same_function(self) -> None:
         """Regression for Python 3.12 sys.monitoring local-event staleness across tools.

@@ -3,7 +3,7 @@
 Handles per-task Django async database connection management and optional
 lock_timeout injection automatically.
 
-Prefer the unified ``django_dpor`` dispatcher (pass ``tasks=`` for async)::
+Prefer the unified ``django_dpor`` dispatcher (pass ``workers=`` or ``tasks=`` for async)::
 
     from frontrun.contrib.django import django_dpor
 
