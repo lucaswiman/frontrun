@@ -32,12 +32,22 @@ unbounded proof over modeled accesses. No annotations needed:
        )
        result.assert_holds()
 
-Run it through the ``frontrun`` CLI wrapper --- plain ``pytest`` skips
-``frontrun.explore()`` tests (see :doc:`installation`):
+Run it directly with plain ``pytest`` --- no wrapper or special flags needed
+for pure-Python threading code:
 
 .. code-block:: bash
 
-   frontrun pytest test_counter.py
+   pytest test_counter.py
+
+When run without initial lock patching, frontrun handles pre-imported stdlib
+primitives automatically and emits a ``UserWarning`` recommending
+``pytest --frontrun-patch-locks`` (for pre-imported third-party libraries) or
+``frontrun pytest test_counter.py`` (for C-level ``LD_PRELOAD`` I/O
+interception; see :doc:`installation`).
+
+If you use an AI coding agent (Claude Code, OpenAI Codex, or Antigravity), you
+can also install the bundled Frontrun skill with
+``gh skill install lucaswiman/frontrun frontrun``.
 
 The failure output names the conflicting accesses, shows the interleaved
 source-line trace, and replays the counterexample schedule to confirm it

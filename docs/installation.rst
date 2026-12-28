@@ -64,19 +64,41 @@ Pytest Plugin
 --------------
 
 Installing frontrun registers a pytest plugin via the ``pytest11`` entry point.
-The plugin patches ``threading.Lock``, ``threading.RLock``, ``queue.Queue``,
-and related primitives with cooperative versions **before test collection**.
+When enabled, the plugin patches ``threading.Lock``, ``threading.RLock``,
+``queue.Queue``, and related primitives with cooperative versions **before test
+collection**.
 
-Patching is **on by default when running under the ``frontrun`` CLI**.
-When running plain ``pytest`` without the CLI, patching is off unless
-explicitly requested:
+Patching is **off by default under plain ``pytest``** so unrelated tests in
+your suite never see patched threading internals, and **on by default when
+running under the ``frontrun`` CLI**:
 
 .. code-block:: bash
 
-   frontrun pytest                    # cooperative lock patching is active (auto)
-   pytest --frontrun-patch-locks      # explicitly enable without CLI
+   pytest                             # zero-config for pure-Python threading tests (warns about stronger modes)
+   pytest --frontrun-patch-locks      # patch locks before collection without CLI
+   frontrun pytest                    # lock patching + C-level LD_PRELOAD I/O interception (best compatibility)
    pytest --no-frontrun-patch-locks   # explicitly disable even under CLI
 
-Tests that use ``frontrun.explore()`` or ``frontrun.explore_random()`` will be
-automatically skipped when run without the frontrun CLI, preventing
-confusing failures when the environment isn't properly set up.
+Pure-Python ``frontrun.explore()`` and ``frontrun.explore_random()`` tests run
+directly under plain ``pytest`` via scoped in-place stdlib method patching and
+opcode-level interception of raw C locks, emitting a ``UserWarning``
+recommending ``pytest --frontrun-patch-locks`` or ``frontrun pytest ...`` for
+pre-imported third-party libraries and C-level I/O interception.
+
+AI Coding Agent Skill
+---------------------
+
+Frontrun ships an Agent Skill at ``skills/frontrun/SKILL.md``. Install it with
+the GitHub CLI (v2.90+):
+
+.. code-block:: bash
+
+   gh skill install lucaswiman/frontrun frontrun
+   # Or target a specific agent:
+   gh skill install lucaswiman/frontrun frontrun --agent claude-code
+   gh skill install lucaswiman/frontrun frontrun --agent codex
+   gh skill install lucaswiman/frontrun frontrun --agent antigravity
+
+Without ``gh skill``, copy ``skills/frontrun/SKILL.md`` to
+``.claude/skills/frontrun/SKILL.md`` (Claude Code) or
+``.agents/skills/frontrun/SKILL.md`` (OpenAI Codex / Antigravity).

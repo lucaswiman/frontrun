@@ -33,6 +33,12 @@ def test_counter_is_atomic():
     result.assert_holds()
 ```
 
+Run it directly with plain `pytest` (no wrapper or flags needed for pure-Python code):
+
+```bash
+pytest test_counter.py
+```
+
 The test fails, and the failure message is the deliverable — a causal trace of the conflicting accesses:
 
 ```
@@ -54,11 +60,44 @@ Race condition found after 2 interleavings.
 
 Behind that output: frontrun detected the shared-memory accesses at the bytecode level, used DPOR (dynamic partial order reduction, powered by a Rust engine with vector clocks), stopped on the first failing interleaving (execution 2 of 6 total; with `stop_on_first=False` and `preemption_bound=None`, DPOR explores 4 distinct traces out of 6, or 6 under the default `preemption_bound=2`), and replayed the counterexample schedule 10 more times to confirm it reproduces deterministically. For a detailed walkthrough of how this works, see the [DPOR algorithm documentation](docs/dpor.rst).
 
+> **Tip:** Plain `pytest` and `python` work out of the box for pure-Python concurrency tests (frontrun emits a compatibility warning reminding you of the stronger modes). For pre-imported third-party libraries that hold locks inside untraced code, pass `pytest --frontrun-patch-locks`; for C-level I/O interception (Postgres/libpq, SQLite, Redis C clients), run `frontrun pytest test_counter.py`.
+
+## Use with AI Coding Agents (Skill)
+
+Frontrun ships an [Agent Skill](skills/frontrun/SKILL.md) that teaches coding agents how to hunt for race conditions, write `frontrun.explore()` harnesses, triage real bugs from false alarms, and pin deterministic regression tests.
+
+**Recommended (GitHub CLI v2.90+):**
+
+```bash
+gh skill install lucaswiman/frontrun frontrun
+```
+
+Target a specific agent or scope (`--scope user` or `--scope project`):
+
+```bash
+gh skill install lucaswiman/frontrun frontrun --agent claude-code
+gh skill install lucaswiman/frontrun frontrun --agent codex
+gh skill install lucaswiman/frontrun frontrun --agent antigravity
+```
+
+**Native installation (without `gh skill`):**
+
+- **Claude Code:** download [skills/frontrun/SKILL.md](skills/frontrun/SKILL.md) to `.claude/skills/frontrun/SKILL.md` (project) or `~/.claude/skills/frontrun/SKILL.md` (user)
+- **OpenAI Codex:** download [skills/frontrun/SKILL.md](skills/frontrun/SKILL.md) to `.agents/skills/frontrun/SKILL.md` (project) or `~/.codex/skills/frontrun/SKILL.md` (user)
+- **Antigravity (`agy`):** download [skills/frontrun/SKILL.md](skills/frontrun/SKILL.md) to `.agents/skills/frontrun/SKILL.md` (project) or `~/.gemini/config/skills/frontrun/SKILL.md` (user)
+
+```bash
+# Example: install directly into a project for Codex / Antigravity
+mkdir -p .agents/skills/frontrun
+curl -fsSL https://raw.githubusercontent.com/lucaswiman/frontrun/main/skills/frontrun/SKILL.md \
+  -o .agents/skills/frontrun/SKILL.md
+```
+
 ## Not just toy counters: real, unmodified libraries
 
-The counter above is deliberately small so the mechanics are clear, but the same `frontrun.explore()` workflow runs unchanged against code you already depend on — no forks, no injected `sleep()`, no rewritten internals. Two worked examples, each reproduced 10/10 against the released package, both in libraries whose *documented* usage is to share one object across threads (see [case studies](docs/case_studies.rst) for the full traces and reproduction commands):
+The counter above is deliberately small so the mechanics are clear, but the same `frontrun.explore()` workflow runs unchanged against code you already depend on — no forks, no injected `sleep()`, no rewritten internals. Two worked examples, each reproduced 10/10 against the upstream package, both in libraries whose *documented* usage shares one object across threads (see [case studies](docs/case_studies.rst) for the full traces and reproduction commands):
 
-- **[sendgrid](docs/case_studies.rst)** (6.12.5, via python-http-client 3.3.7; ~10M downloads/month) — the docs' own pattern is a module-level `SendGridAPIClient` reused across requests. That client's `request_headers` dict is shared and mutated without a lock, so two concurrent requests setting per-call headers race, and one request's outgoing headers (`Authorization` override, subuser, custom `X-`) are built from the other's. DPOR points at the shared `request_headers.update()` in `client.py:145`.
+- **[kafka-python](docs/case_studies.rst)** (~21M downloads/month) — `ClusterMetadata.update_metadata()` swaps `self._partitions` under `self._lock` on the background sender thread, while `partitions_for_topic()` reads `self._partitions` twice without holding the lock. When a refresh drops a topic between the membership check and the dict lookup, the reader crashes with an uncaught `KeyError`. DPOR pinpoints the read–write–read conflict on `ClusterMetadata._partitions` (`cluster.py:282`, `624`, `284`).
 - **[python-socketio](docs/case_studies.rst)** (5.16.3, ~5.6M downloads/month) — under `async_mode='threading'`, two clients entering rooms in the same fresh namespace both pass the `namespace not in self.rooms` check before either writes, so the second `self.rooms[namespace] = {}` overwrites the first and a client's room registration is silently lost. DPOR reports the write-write conflict on the shared dict at `base_manager.py:116`.
 
 These are ordinary check-then-act and read-modify-write patterns — easy to write, hard to see in review, and narrow enough under the GIL that they usually pass. frontrun makes the losing interleaving deterministic and hands you a replayable counterexample.
@@ -536,22 +575,25 @@ The CLI:
 ## Pytest Plugin
 
 Frontrun ships a pytest plugin (registered via the `pytest11` entry point) that
-patches `threading.Lock`, `threading.RLock`, `queue.Queue`, and related
+can patch `threading.Lock`, `threading.RLock`, `queue.Queue`, and related
 primitives with cooperative versions **before test collection**.
 
-Patching is **on by default when running under the `frontrun` CLI**. When
-running plain `pytest` without the CLI, patching is off unless explicitly
-requested:
+Patching is **off by default under plain `pytest`** so unrelated tests in your
+suite never see patched threading internals, and **on by default under the
+`frontrun` CLI**:
 
 ```bash
-frontrun pytest                    # cooperative lock patching is active (auto)
-pytest --frontrun-patch-locks      # explicitly enable without CLI
-pytest --no-frontrun-patch-locks   # explicitly disable even under CLI
+pytest                             # zero-config for pure-Python threading tests (warns about stronger modes)
+pytest --frontrun-patch-locks      # patch locks before collection (for pre-imported libraries, no LD_PRELOAD)
+frontrun pytest                    # lock patching + C-level LD_PRELOAD I/O interception (best compatibility)
+pytest --no-frontrun-patch-locks   # explicitly disable lock patching even under CLI
 ```
 
-Tests that use `frontrun.explore()` or `frontrun.explore_random()` will be
-**automatically skipped** when run without the frontrun CLI, preventing
-confusing failures when the environment isn't properly set up.
+Pure-Python `frontrun.explore()` and `frontrun.explore_random()` tests run
+directly under plain `pytest` via scoped in-place stdlib method patching and
+opcode-level interception of raw C locks, emitting a `UserWarning` recommending
+`pytest --frontrun-patch-locks` or `frontrun pytest ...` when initial patching
+is not enabled.
 
 ## Platform Compatibility
 
