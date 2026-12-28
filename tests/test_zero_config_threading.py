@@ -410,6 +410,42 @@ class TestOpcodeInterceptionOfRawCLocks:
         assert seen_failed_trylock, "DPOR should explore trylock failing while raw lock is held"
         assert result.property_holds is False
 
+    def test_raw_lock_trylock_via_call_function_ex(self) -> None:
+        """CALL_FUNCTION_EX (``**kwargs`` and ``*args``) must preserve non-blocking trylock args."""
+        for mode in ("kwargs", "star_args"):
+            seen_failed_trylock = False
+
+            class State:
+                def __init__(self) -> None:
+                    self.lock = _rt.lock()
+                    self.work = 0
+                    self.got_trylock = False
+                    self.kw: dict[str, object] = {"blocking": False}
+                    self.args: list[object] = [False]
+
+            def holder(s: State) -> None:
+                with s.lock:
+                    s.work = 1
+
+            def trier(s: State, _mode: str = mode) -> None:
+                nonlocal seen_failed_trylock
+                acquired = s.lock.acquire(**s.kw) if _mode == "kwargs" else s.lock.acquire(*s.args)
+                if acquired:
+                    s.got_trylock = True
+                    s.lock.release()
+                else:
+                    seen_failed_trylock = True
+
+            result = frontrun.explore(
+                setup=State,
+                workers=[holder, trier],
+                invariant=lambda s: s.got_trylock,
+                preemption_bound=None,
+                detect_io=False,
+            )
+            assert seen_failed_trylock, f"DPOR missed failed trylock via CALL_FUNCTION_EX ({mode})"
+            assert result.property_holds is False, f"DPOR missed race via CALL_FUNCTION_EX ({mode})"
+
     def test_preexisting_real_condition_explicit_acquire_release(self) -> None:
         class State:
             def __init__(self) -> None:
@@ -595,18 +631,30 @@ class TestInPlaceStdlibPrimitivePatching:
             orig_event_wait = _rt.event.wait
             orig_cond_wait = _rt.condition.wait
             orig_sem_acq = _rt.semaphore.acquire
+            orig_bsem_init = _rt.bounded_semaphore.__init__
             orig_q_get = _rt.queue_.get
 
             patch_locks()
             assert _rt.event.wait is not orig_event_wait
             assert _rt.condition.wait is not orig_cond_wait
             assert _rt.semaphore.acquire is not orig_sem_acq
+            assert _rt.bounded_semaphore.__init__ is not orig_bsem_init
             assert _rt.queue_.get is not orig_q_get
+
+            # Even when threading.Semaphore is patched (Python 3.11 BoundedSemaphore.__init__
+            # resolves Semaphore from threading globals), constructing a real BoundedSemaphore
+            # must initialize _cond and _initial_value cleanly.
+            with _rt._with_real_threading_primitives():
+                bs = _rt.bounded_semaphore(1)
+            assert hasattr(bs, "_cond")
+            with pytest.raises(ValueError):
+                bs.release()
 
             unpatch_locks()
             assert _rt.event.wait is orig_event_wait
             assert _rt.condition.wait is orig_cond_wait
             assert _rt.semaphore.acquire is orig_sem_acq
+            assert _rt.bounded_semaphore.__init__ is orig_bsem_init
             assert _rt.queue_.get is orig_q_get
         finally:
             while _coop._patch_count < orig_count:
