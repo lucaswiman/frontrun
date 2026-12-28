@@ -604,6 +604,7 @@ def explore_marker_interleavings(
     num_explored = 0
     failures: list[tuple[int, Schedule]] = []
     first_explanation: str | None = None
+    exhausted = True
     # Pass-certificate evidence: each worker's body entered at least once.
     workers_entered = dict.fromkeys(threads, False)
 
@@ -627,6 +628,7 @@ def explore_marker_interleavings(
             # treat as a genuine schedule failure rather than a live-thread timeout.
             if str(exc).startswith("Schedule incomplete:") and all(not t.is_alive() for t in executor.threads):
                 num_explored += 1
+                exhausted = False
                 explanation = f"TimeoutError: {exc}"
                 if first_explanation is None:
                     first_explanation = explanation
@@ -665,7 +667,8 @@ def explore_marker_interleavings(
                 inconclusive_reason=explanation,
             )
         except Exception as exc:
-            # Thread exceptions are violations, just like failed invariants.
+            # A worker exception can prevent the schedule from completing.
+            exhausted = False
             num_explored += 1
             explanation = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             if first_explanation is None:
@@ -683,6 +686,7 @@ def explore_marker_interleavings(
             continue
 
         if executor.coordinator.current_step < len(schedule.steps) and not executor.coordinator.completed:
+            exhausted = False
             remaining = schedule.steps[executor.coordinator.current_step :]
             step_strs = [f"Step({s.execution_name!r}, {s.marker_name!r})" for s in remaining]
             num_explored += 1
@@ -734,7 +738,7 @@ def explore_marker_interleavings(
             unique_interleavings=num_explored,
             failures=failures,  # type: ignore[arg-type]
             explanation=first_explanation,
-            exhausted=True,
+            exhausted=exhausted,
         )
 
     return certify_pass(

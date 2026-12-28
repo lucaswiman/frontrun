@@ -630,6 +630,13 @@ opcode-level interception of raw C locks, emitting a once-per-process
 `pytest --frontrun-patch-locks` or `frontrun pytest ...` when initial patching
 is not enabled.
 
+For a pre-existing native lock, put timed calls and calls with computed
+arguments directly in the Python worker. Frontrun adapts a private copy of
+the worker to run those calls cooperatively. A helper that makes a timed or
+unresolved native lock call can make the search inconclusive. To keep the
+helper, construct the lock with `threading.Lock()` or `threading.RLock()`
+inside `setup()`.
+
 ## Platform Compatibility
 
 | Feature | Linux | macOS | Windows |

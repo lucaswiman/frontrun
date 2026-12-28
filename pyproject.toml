@@ -49,7 +49,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Software Development :: Testing",
 ]
-dependencies = []
+dependencies = ["bytecode>=0.19.3,<0.20"]
 
 [project.scripts]
 frontrun = "frontrun.cli:main"

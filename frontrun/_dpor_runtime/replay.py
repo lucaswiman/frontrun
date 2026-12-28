@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from frontrun._dpor_core import is_reproduction_run
+from frontrun._lock_calls import UnmodeledLockCallError, adapt_lock_calls
 from frontrun._virtual_clock import ClockConfig, VirtualClock, clock_scope, validate_clock
 from frontrun.common import _call_sync_setup
 
@@ -106,7 +107,7 @@ def _run_dpor_schedule(
 
             return thread_wrapper
 
-        funcs: list[Callable[[], None]] = [make_thread_func(t, state) for t in threads]
+        funcs: list[Callable[[], None]] = [make_thread_func(adapt_lock_calls(t), state) for t in threads]
         try:
             runner.run(funcs, timeout=timeout)
         except TimeoutError:
@@ -217,7 +218,7 @@ def _reproduce_dpor_counterexample_with_status(
                     break
                 except _WorkerExecutionError:
                     continue  # user worker crash during replay — not a reproduction
-                except _ReplayDesyncError:
+                except (_ReplayDesyncError, UnmodeledLockCallError):
                     continue
                 if is_reproduction_run(
                     deadlocked=deadlocked, has_invariant=invariant is not None, invariant_failed=inv_failed

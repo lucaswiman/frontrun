@@ -68,6 +68,7 @@ from frontrun._io_detection import (
     set_io_reporter,
     unpatch_io,
 )
+from frontrun._lock_calls import UnmodeledLockCallError, adapt_lock_calls
 from frontrun._opcode_observer import (
     OpcodeTraceHandle,
     ShadowStack,
@@ -875,7 +876,9 @@ def run_with_schedule(
 
             return thread_wrapper
 
-        funcs: list[Callable[[], None]] = [make_thread_func(i, t, state) for i, t in enumerate(threads)]
+        funcs: list[Callable[[], None]] = [
+            make_thread_func(i, adapt_lock_calls(t), state) for i, t in enumerate(threads)
+        ]
         timed_out = False
         try:
             runner.run(funcs, timeout=timeout)
@@ -900,7 +903,7 @@ def run_with_schedule(
                 _recorded_schedule[:] = scheduler.schedule[: scheduler._index]
         # Re-raise DeadlockError so callers (e.g. reproduction logic) can
         # detect that a deadlock occurred during replay.
-        if isinstance(scheduler._error, DeadlockError):
+        if isinstance(scheduler._error, (DeadlockError, UnmodeledLockCallError)):
             raise scheduler._error
         # Surface a timeout (from runner.run or a scheduler-recorded
         # TimeoutError) instead of returning a state that timed-out daemon
@@ -1020,6 +1023,9 @@ def explore_random(
         from frontrun._dpor_core import compute_serializable_baseline_sync
 
         serial_valid_states, serial_hash_fn = compute_serializable_baseline_sync(setup, threads, serializable_invariant)
+        # Assemble once for all attempts. run_with_schedule also accepts
+        # unprepared workers when invoked directly.
+        threads = [adapt_lock_calls(t) for t in threads]
 
         rng = random.Random(seed)
         num_threads = len(threads)
@@ -1069,6 +1075,12 @@ def explore_random(
                 result.explanation = (
                     f"Deadlock detected after {result.num_explored} interleaving(s).\n\n{dl_err.cycle_description}"
                 )
+                return result
+            except UnmodeledLockCallError as gap:
+                result.num_explored += 1
+                seen_schedule_hashes.add(hash(tuple(schedule)))
+                result.unique_interleavings = len(seen_schedule_hashes)
+                result.inconclusive_reason = result.explanation = str(gap)
                 return result
             except _MaxOpsExhaustedError:
                 result.num_explored += 1
@@ -1166,7 +1178,7 @@ def explore_random(
                                 replay_failed, _ = check_invariant(invariant, replay_state)
                             if replay_failed:
                                 successes += 1
-                        except (_WorkerExecutionError, DeadlockError, _MaxOpsExhaustedError):
+                        except (_WorkerExecutionError, DeadlockError, _MaxOpsExhaustedError, UnmodeledLockCallError):
                             pass
                         except TimeoutError:
                             # Python threads cannot be killed safely; stop launching

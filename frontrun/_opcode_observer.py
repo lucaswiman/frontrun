@@ -27,7 +27,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable
 from itertools import chain, dropwhile, islice
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from frontrun._cooperative import (
     _RAW_LOCK_TYPES,
@@ -39,6 +39,7 @@ from frontrun._cooperative import (
     report_raw_lock_locked,
 )
 from frontrun._cooperative import CooperativeLock as _CooperativeLock
+from frontrun._lock_calls import abort_lock_call, bind_lock_method, is_raw_lock_method
 from frontrun._tracing import is_cmdline_user_code as _is_cmdline_user_code
 from frontrun._tracing import is_dynamic_code as _is_dynamic_code
 from frontrun._tracing import should_trace_file as _should_trace_file
@@ -97,10 +98,11 @@ class ShadowStack:
     to identify which object is being accessed.
     """
 
-    __slots__ = ("last_opcode", "pending_fallthrough_pop_offset", "stack")
+    __slots__ = ("kw_names", "last_opcode", "pending_fallthrough_pop_offset", "stack")
 
     def __init__(self) -> None:
         self.stack: list[Any] = []
+        self.kw_names: tuple[str, ...] = ()
         self.last_opcode: str | None = None
         self.pending_fallthrough_pop_offset: int | None = None
 
@@ -116,6 +118,7 @@ class ShadowStack:
 
     def clear(self) -> None:
         self.stack.clear()
+        self.kw_names = ()
         self.last_opcode = None
         self.pending_fallthrough_pop_offset = None
 
@@ -252,6 +255,7 @@ def unwind_shadow_stack_for_exception(code: Any, offset: int, frame: Any, schedu
     depth, push_lasti = entry
     shadow = scheduler.get_shadow_stack(id(frame))
     shadow.pending_fallthrough_pop_offset = None
+    shadow.kw_names = ()
     if len(shadow.stack) > depth:
         del shadow.stack[depth:]
     else:
@@ -296,39 +300,26 @@ _METHOD_WRAPPER_TYPE = type("".__str__)  # method-wrapper
 # For bound C functions whose __self__ is a module (e.g. math.sqrt, builtins.int),
 # Strategy 2 uses _C_METHOD_SKIP_SELF_TYPES so calling module-level C functions
 # does not report spurious writes on the module itself.
-#
-# _ShadowBuiltMap / _ShadowBuiltList wrap freshly built temporary containers
-# (BUILD_MAP / BUILD_LIST / DICT_MERGE / LIST_EXTEND) so CALL_FUNCTION_EX can
-# inspect ``*args`` / ``**kwargs`` without reporting spurious shared-memory
-# accesses on thread-local temporaries.
-class _ShadowBuiltMap:
-    __slots__ = ("data",)
-
-    def __init__(self, data: dict[Any, Any]) -> None:
-        self.data = data
 
 
-class _ShadowBuiltList:
-    __slots__ = ("items",)
+class _ShadowKwargs:
+    """A snapshot of exact dicts merged into an empty **kwargs temporary."""
 
-    def __init__(self, items: list[Any]) -> None:
-        self.items = items
+    __slots__ = ("pairs",)
+
+    def __init__(self) -> None:
+        self.pairs: tuple[tuple[Any, Any], ...] | None = ()
+
+    def merge(self, source: Any) -> None:
+        # Never run user mapping, hashing or equality hooks in the observer.
+        # Unknown input poisons the whole snapshot, including earlier merges.
+        if self.pairs is None or type(source) is not dict:
+            self.pairs = None
+        else:
+            self.pairs += tuple(source.items())
 
 
-_IMMUTABLE_TYPES = (
-    str,
-    bytes,
-    int,
-    float,
-    bool,
-    complex,
-    tuple,
-    frozenset,
-    range,
-    type(None),
-    _ShadowBuiltMap,
-    _ShadowBuiltList,
-)
+_IMMUTABLE_TYPES = (str, bytes, int, float, bool, complex, tuple, frozenset, range, type(None), _ShadowKwargs)
 _C_METHOD_SKIP_SELF_TYPES = _IMMUTABLE_TYPES + (types.ModuleType,)
 
 # File-backed I/O types whose conflicts are tracked by the I/O detection layer
@@ -724,10 +715,15 @@ class StableObjectIds:
                     queue.append(slot_descriptors[name].__get__(obj, obj_type))
                 except AttributeError:
                     pass
-        if isinstance(obj, (list, tuple, deque)):
-            queue.extend(obj)
-        elif isinstance(obj, dict):
-            queue.extend(obj.values())
+        # Traverse builtin storage without invoking subclass iteration hooks.
+        if issubclass(obj_type, list):
+            queue.extend(list.__iter__(cast(list[Any], obj)))
+        elif issubclass(obj_type, tuple):
+            queue.extend(tuple.__iter__(cast(tuple[Any, ...], obj)))
+        elif issubclass(obj_type, deque):
+            queue.extend(deque.__iter__(cast(deque[Any], obj)))
+        elif issubclass(obj_type, dict):
+            queue.extend(dict.values(cast(dict[Any, Any], obj)))
 
     def is_preregistered(self, obj: object) -> bool:
         """Whether *obj* got its stable ID from :meth:`pre_register`."""
@@ -1429,7 +1425,7 @@ def _process_opcode(
             if val is not None and type(val) is not _BUILTIN_METHOD_TYPE and isinstance(val, (list, dict, set)):
                 _report_access(engine, execution, thread_id, val, "__cmethods__", elock, sids, "weak_read")
         else:
-            shadow.push(None)
+            shadow.push(_unknown_method(attr))
         if _PY_VERSION >= (3, 12) and instr_arg & 1:
             if _PY_VERSION >= (3, 13):
                 shadow.push(None)
@@ -1475,7 +1471,7 @@ def _process_opcode(
                 _method_val = None
             shadow.push(_method_val)
         else:
-            shadow.push(None)
+            shadow.push(_unknown_method(attr))
         shadow.push(None)
 
     elif op == "LOAD_SUPER_ATTR":
@@ -1687,16 +1683,8 @@ def _process_opcode(
             _report_access(engine, execution, thread_id, src, "__cmethods__", elock, sids, "read")
         if dst is not None and not isinstance(dst, _IMMUTABLE_TYPES):
             _report_access(engine, execution, thread_id, dst, "__cmethods__", elock, sids, "write")
-        if op in ("DICT_UPDATE", "DICT_MERGE") and isinstance(dst, _ShadowBuiltMap):
-            if isinstance(src, dict):
-                dst.data.update(src)
-            elif isinstance(src, _ShadowBuiltMap):
-                dst.data.update(src.data)
-        elif op == "LIST_EXTEND" and isinstance(dst, _ShadowBuiltList):
-            if isinstance(src, (list, tuple)):
-                dst.items.extend(src)
-            elif isinstance(src, _ShadowBuiltList):
-                dst.items.extend(src.items)
+        if isinstance(dst, _ShadowKwargs):
+            dst.merge(src if op == "DICT_MERGE" else None)
 
     # === Arithmetic and binary operations ===
 
@@ -1798,42 +1786,14 @@ def _process_opcode(
         tuple_items.reverse()
         shadow.push(tuple(tuple_items))
 
-    elif op == "BUILD_LIST":
-        argc = instr_arg or 0
-        list_items: list[Any] = [shadow.pop() for _ in range(argc)]
-        list_items.reverse()
-        shadow.push(_ShadowBuiltList(list_items))
-
-    elif op == "LIST_TO_TUPLE":
-        src_list = shadow.pop()
-        if isinstance(src_list, _ShadowBuiltList):
-            shadow.push(tuple(src_list.items))
-        elif isinstance(src_list, (list, tuple)):
-            shadow.push(tuple(src_list))
-        else:
-            shadow.push(None)
-
-    elif op == "BUILD_MAP":
-        argc = instr_arg or 0
-        pairs: list[tuple[Any, Any]] = []
-        for _ in range(argc):
-            val = shadow.pop()
-            key = shadow.pop()
-            pairs.append((key, val))
-        map_data: dict[Any, Any] = {key: val for key, val in reversed(pairs) if isinstance(key, str)}
-        shadow.push(_ShadowBuiltMap(map_data))
-
-    elif op == "BUILD_CONST_KEY_MAP":
-        argc = instr_arg or 0
-        keys_tuple = shadow.pop()
-        vals: list[Any] = [shadow.pop() for _ in range(argc)]
-        vals.reverse()
-        map_data = (
-            {key: val for key, val in zip(keys_tuple, vals, strict=False) if isinstance(key, str)}
-            if isinstance(keys_tuple, tuple) and len(keys_tuple) == argc
-            else {}
-        )
-        shadow.push(_ShadowBuiltMap(map_data))
+    elif op == "BUILD_MAP" and instr_arg == 0:
+        shadow.push(_ShadowKwargs())
+    elif op in ("BUILD_LIST", "BUILD_MAP", "BUILD_CONST_KEY_MAP", "LIST_TO_TUPLE"):
+        # Record the stack effect only. Reconstructing these containers can
+        # execute user-defined iteration, comparison or hashing a second time.
+        for _ in range(1 - (precomputed_effect or 0)):
+            shadow.pop()
+        shadow.push(None)
 
     elif op == "BUILD_SLICE":
         argc = instr_arg or 2
@@ -1900,10 +1860,13 @@ def _process_opcode(
 
     # === Function/method calls ===
 
+    elif op == "KW_NAMES":
+        shadow.kw_names = code.co_consts[instr_arg]
     elif op == "PRECALL":
         pass
 
     elif op in _CALL_OPCODES:
+        shadow.kw_names = ()
         _, arg_top_offset, eff_argc = _call_stack_layout(op, instr_arg, len(shadow.stack))
         _constructor_source: Any = None
         _slen = len(shadow.stack)
@@ -1914,9 +1877,7 @@ def _process_opcode(
         _ex_unknown = False
         if op == "CALL_FUNCTION_EX":
             _star = shadow.stack[-arg_top_offset] if 0 < arg_top_offset <= _slen else None
-            if isinstance(_star, _ShadowBuiltList):
-                _ex_args = _star.items
-            elif isinstance(_star, (tuple, list)):
+            if type(_star) is tuple or type(_star) is list:
                 _ex_args = _star
             else:
                 _ex_unknown = True
@@ -1934,6 +1895,14 @@ def _process_opcode(
 
         for item in _iter_call_callable_candidates(shadow, op, instr_arg):
             item_type = type(item)
+
+            # The worker adapter passes unrelated callables through unchanged.
+            # Keep observing those calls, especially C methods with *args.
+            if item is bind_lock_method:
+                method = shadow.peek(0)
+                if method is not _UNKNOWN_LOCK_METHOD and not is_raw_lock_method(method):
+                    _constructor_source = method
+                break
 
             # --- Strategy 1: Passthrough builtins ---
             _pt = _PASSTHROUGH_BUILTINS.get(id(item))
@@ -2340,62 +2309,51 @@ def teardown_opcode_monitoring(
 _RAW_LOCK_SPECIAL_OPS = frozenset({"BEFORE_WITH", "WITH_EXCEPT_START"})
 
 
+_UNKNOWN_LOCK_METHOD = object()
+
+
+def _unknown_method(name: str) -> Any:
+    # A descriptor, for example, may have produced the receiver. Never
+    # execute it from the observer to recover the value.
+    return _UNKNOWN_LOCK_METHOD if name in ("acquire", "release", "locked") else None
+
+
 def _parse_raw_lock_acquire_args(
-    shadow: ShadowStack,
-    opname: str,
-    arg: int,
-    *,
-    pos_offset: int = 0,
+    shadow: ShadowStack, opname: str, arg: int, *, pos_offset: int = 0
 ) -> tuple[bool, float]:
-    """Extract ``(blocking, timeout)`` for ``raw_lock.acquire(...)`` from the shadow stack."""
-    stack = shadow.stack
-    slen = len(stack)
-    _, arg_top_offset, eff_argc = _call_stack_layout(opname, arg, slen)
-    pos_args: list[Any] = []
-    kw_args: dict[str, Any] = {}
+    """Handle direct C calls left in helpers outside the adapted worker.
 
-    if opname == "CALL":
-        for idx in range(eff_argc):
-            depth = eff_argc - idx + arg_top_offset
-            pos_args.append(stack[-depth] if arg_top_offset < depth <= slen else None)
-    elif opname == "CALL_KW":
-        kwnames: tuple[Any, ...] = stack[-1] if slen >= 1 and isinstance(stack[-1], tuple) else ()
-        n_kw = len(kwnames)
-        n_pos = max(0, eff_argc - n_kw)
-        for idx in range(n_pos):
-            depth = eff_argc - idx + arg_top_offset
-            pos_args.append(stack[-depth] if arg_top_offset < depth <= slen else None)
-        for k_i, kname in enumerate(kwnames):
-            depth = eff_argc - (n_pos + k_i) + arg_top_offset
-            if isinstance(kname, str) and arg_top_offset < depth <= slen:
-                kw_args[kname] = stack[-depth]
-    elif opname == "CALL_FUNCTION_EX":
-        star = stack[-arg_top_offset] if 0 < arg_top_offset <= slen else None
-        if isinstance(star, _ShadowBuiltList):
-            pos_args = list(star.items)
-        elif isinstance(star, (tuple, list)):
-            pos_args = list(star)
-        if arg_top_offset >= 2 and slen >= 1:
-            kw_obj = stack[-1]
-            if isinstance(kw_obj, _ShadowBuiltMap):
-                kw_args = {k: v for k, v in kw_obj.data.items() if isinstance(k, str)}
-            elif isinstance(kw_obj, dict):
-                kw_args = {k: v for k, v in kw_obj.items() if isinstance(k, str)}
-
-    if pos_offset > 0:
-        pos_args = pos_args[pos_offset:]
-
-    blocking_val: Any = True
-    timeout_val: Any = -1.0
-    if len(pos_args) >= 1 and pos_args[0] is not None:
-        blocking_val = pos_args[0]
-    if len(pos_args) >= 2 and pos_args[1] is not None:
-        timeout_val = pos_args[1]
-    if "blocking" in kw_args and kw_args["blocking"] is not None:
-        blocking_val = kw_args["blocking"]
-    if "timeout" in kw_args and kw_args["timeout"] is not None:
-        timeout_val = kw_args["timeout"]
-    return blocking_val, timeout_val
+    Only a proven untimed acquisition or immediate probe is safe here.
+    Unknown values must never silently become a blocking wait. A positive
+    deadline needs a replacement call because CPython still runs this CALL.
+    """
+    _, offset, argc = _call_stack_layout(opname, arg, len(shadow.stack))
+    if opname == "CALL_FUNCTION_EX":
+        star = shadow.peek(offset - 1)
+        kw = shadow.peek(0) if offset == 2 else None
+        if type(star) is not tuple or type(kw) is not _ShadowKwargs or kw.pairs is None:
+            abort_lock_call("unresolved unpacked arguments")
+        names = tuple(name for name, _ in kw.pairs)
+        args = list(star[pos_offset:]) + [value for _, value in kw.pairs]
+    else:
+        names = shadow.peek(0) if opname == "CALL_KW" else shadow.kw_names
+        if type(names) is not tuple or len(names) > argc - pos_offset:
+            abort_lock_call("unresolved keyword names")
+        args = [shadow.peek(offset + i) for i in reversed(range(argc - pos_offset))]
+    positional = len(args) - len(names)
+    if positional > 2 or any(type(name) is not str for name in names):
+        abort_lock_call("unresolved arguments")
+    params = ("blocking", "timeout")[:positional] + names
+    if len(set(params)) != len(args) or not set(params) <= {"blocking", "timeout"}:
+        abort_lock_call("invalid arguments")
+    kwargs = dict(zip(params, args, strict=True))
+    blocking = kwargs.get("blocking", True)
+    timeout = kwargs.get("timeout", -1)
+    if type(blocking) not in (bool, int) or type(timeout) not in (int, float, bool):
+        abort_lock_call("unresolved arguments")
+    if timeout > 0:
+        abort_lock_call("timed acquisition outside the worker")
+    return bool(blocking), timeout
 
 
 def _detect_raw_lock_op(opname: str, arg: int, shadow: ShadowStack) -> tuple[Any, str, Any, Any] | None:
@@ -2425,6 +2383,8 @@ def _detect_raw_lock_op(opname: str, arg: int, shadow: ShadowStack) -> tuple[Any
         return None
 
     for item in _iter_call_callable_candidates(shadow, opname, arg):
+        if item is _UNKNOWN_LOCK_METHOD:
+            abort_lock_call("unresolved receiver")
         item_type = type(item)
         if item_type is _BUILTIN_METHOD_TYPE or item_type is _METHOD_WRAPPER_TYPE:
             self_obj = getattr(item, "__self__", None)
@@ -2448,9 +2408,7 @@ def _detect_raw_lock_op(opname: str, arg: int, shadow: ShadowStack) -> tuple[Any
                 target = None
                 if opname == "CALL_FUNCTION_EX":
                     star = shadow.stack[-arg_top_offset] if 0 < arg_top_offset <= len(shadow.stack) else None
-                    if isinstance(star, _ShadowBuiltList) and star.items:
-                        target = star.items[0]
-                    elif isinstance(star, (tuple, list)) and star:
+                    if (type(star) is tuple or type(star) is list) and star:
                         target = star[0]
                 elif eff_argc >= 1:
                     depth = eff_argc + arg_top_offset
@@ -2531,7 +2489,7 @@ def _advance_lightweight_shadow_stack(code: Any, offset: int, frame: Any, shadow
             shadow.stack[-1], shadow.stack[-instr_arg] = shadow.stack[-instr_arg], shadow.stack[-1]
     elif op == "LOAD_ATTR":
         obj = shadow.pop()
-        val = _safe_getattr(obj, instr_argval) if obj is not None else None
+        val = _safe_getattr(obj, instr_argval) if obj is not None else _unknown_method(instr_argval)
         shadow.push(val)
         if _PY_VERSION >= (3, 12) and instr_arg & 1:
             if _PY_VERSION >= (3, 13):
@@ -2542,7 +2500,7 @@ def _advance_lightweight_shadow_stack(code: Any, offset: int, frame: Any, shadow
                 shadow.push(None)
     elif op == "LOAD_METHOD":
         obj = shadow.pop()
-        shadow.push(_safe_getattr(obj, instr_argval) if obj is not None else None)
+        shadow.push(_safe_getattr(obj, instr_argval) if obj is not None else _unknown_method(instr_argval))
         shadow.push(None)
     elif op == "LOAD_SPECIAL":
         attr = _SPECIAL_NAMES.get(instr_arg, f"__special_{instr_arg}__")
@@ -2562,55 +2520,20 @@ def _advance_lightweight_shadow_stack(code: Any, offset: int, frame: Any, shadow
         tuple_items: list[Any] = [shadow.pop() for _ in range(argc)]
         tuple_items.reverse()
         shadow.push(tuple(tuple_items))
-    elif op == "BUILD_LIST":
-        argc = instr_arg or 0
-        list_items: list[Any] = [shadow.pop() for _ in range(argc)]
-        list_items.reverse()
-        shadow.push(_ShadowBuiltList(list_items))
-    elif op == "LIST_TO_TUPLE":
-        src_list = shadow.pop()
-        if isinstance(src_list, _ShadowBuiltList):
-            shadow.push(tuple(src_list.items))
-        elif isinstance(src_list, (list, tuple)):
-            shadow.push(tuple(src_list))
-        else:
-            shadow.push(None)
-    elif op == "BUILD_MAP":
-        argc = instr_arg or 0
-        pairs: list[tuple[Any, Any]] = []
-        for _ in range(argc):
-            val = shadow.pop()
-            key = shadow.pop()
-            pairs.append((key, val))
-        map_data: dict[Any, Any] = {key: val for key, val in reversed(pairs) if isinstance(key, str)}
-        shadow.push(_ShadowBuiltMap(map_data))
-    elif op == "BUILD_CONST_KEY_MAP":
-        argc = instr_arg or 0
-        keys_tuple = shadow.pop()
-        vals: list[Any] = [shadow.pop() for _ in range(argc)]
-        vals.reverse()
-        map_data = (
-            {key: val for key, val in zip(keys_tuple, vals, strict=False) if isinstance(key, str)}
-            if isinstance(keys_tuple, tuple) and len(keys_tuple) == argc
-            else {}
-        )
-        shadow.push(_ShadowBuiltMap(map_data))
-    elif op in ("DICT_UPDATE", "DICT_MERGE"):
+    elif op == "DICT_MERGE" or op == "DICT_UPDATE":
         src = shadow.pop()
         dst = shadow.peek(instr_arg - 1) if instr_arg > 0 else None
-        if isinstance(dst, _ShadowBuiltMap):
-            if isinstance(src, dict):
-                dst.data.update(src)
-            elif isinstance(src, _ShadowBuiltMap):
-                dst.data.update(src.data)
-    elif op == "LIST_EXTEND":
-        src = shadow.pop()
-        dst = shadow.peek(instr_arg - 1) if instr_arg > 0 else None
-        if isinstance(dst, _ShadowBuiltList):
-            if isinstance(src, (list, tuple)):
-                dst.items.extend(src)
-            elif isinstance(src, _ShadowBuiltList):
-                dst.items.extend(src.items)
+        if isinstance(dst, _ShadowKwargs):
+            dst.merge(src if op == "DICT_MERGE" else None)
+    elif op == "BUILD_MAP" and instr_arg == 0:
+        shadow.push(_ShadowKwargs())
+    elif op in ("BUILD_LIST", "BUILD_MAP", "BUILD_CONST_KEY_MAP", "LIST_TO_TUPLE"):
+        # Record the stack effect only. Reconstructing these containers can
+        # execute user-defined iteration, comparison or hashing a second time.
+        for _ in range(1 - (precomputed_effect or 0)):
+            shadow.pop()
+        shadow.push(None)
+
     elif op in _PEEK_BOOL_JUMP_OPCODES:
         shadow.pending_fallthrough_pop_offset = _next_instruction_offset(code, offset)
     elif op == "POP_ITER":
@@ -2625,9 +2548,12 @@ def _advance_lightweight_shadow_stack(code: Any, offset: int, frame: Any, shadow
             shadow.push(frame.f_locals.get(instr_argval[1]))
         else:
             shadow.push(None)
+    elif op == "KW_NAMES":
+        shadow.kw_names = code.co_consts[instr_arg]
     elif op == "PRECALL":
         pass
     elif op in _CALL_OPCODES:
+        shadow.kw_names = ()
         if precomputed_effect is not None:
             effect = precomputed_effect
             if _PY_VERSION[:2] == (3, 11) and op == "CALL" and instr_arg > 0:

@@ -32,7 +32,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypeVar
 
 from frontrun import _real_threading as _rt
 from frontrun._deadlock import DeadlockError, SchedulerAbort, format_cycle
@@ -85,8 +85,6 @@ _ORIG_COND_NOTIFY_ALL = real_condition.notify_all
 
 _ORIG_QUEUE_GET = real_queue.get
 _ORIG_QUEUE_PUT = real_queue.put
-_ORIG_QUEUE_GET_NOWAIT = real_queue.get_nowait
-_ORIG_QUEUE_PUT_NOWAIT = real_queue.put_nowait
 _ORIG_QUEUE_QSIZE = real_queue.qsize
 _ORIG_QUEUE_EMPTY = real_queue.empty
 _ORIG_QUEUE_FULL = real_queue.full
@@ -1766,9 +1764,8 @@ class CooperativeCondition:
     def locked(self) -> bool:
         return self._lock.locked()
 
-    def __enter__(self) -> "CooperativeCondition":
-        self.acquire()
-        return self
+    def __enter__(self) -> bool:
+        return self.acquire()
 
     def __exit__(self, *args: Any) -> None:
         self.release()
@@ -3162,21 +3159,42 @@ class _RawLockProxy:
             self._report("lock_probe")
 
 
-_RAW_LOCK_PROXIES: weakref.WeakKeyDictionary[Any, _RawLockProxy] = weakref.WeakKeyDictionary()
-_RAW_LOCK_PROXIES_LOCK = real_lock()
+_Bridge = TypeVar("_Bridge")
+# Every bridge strongly owns its source, so id(source) cannot be reused
+# while the bridge is live. Weak *values* avoid retaining that whole graph
+# globally. In particular, WeakKeyDictionary would retain its own keys via
+# the values, conflate equal objects and reject unhashable subclasses.
+_BRIDGES: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
+_BRIDGES_LOCK = real_rlock()
+
+
+def _bridge_for(source: Any, factory: Callable[[Any], _Bridge], *, create: bool) -> _Bridge | None:
+    """Share a bridge with unmanaged callers and keep it alive across worker turns."""
+    key = id(source)
+    with _BRIDGES_LOCK:
+        bridge = _BRIDGES.get(key)
+        if not create:
+            return bridge
+        if bridge is None:
+            bridge = factory(source)
+            _BRIDGES[key] = bridge
+        ctx = get_context()
+        if ctx is not None:
+            # A runner owns its bridges for one execution, even if the CLI
+            # keeps stdlib patching installed for the entire pytest session.
+            scheduler = ctx[0]
+            retained = getattr(scheduler, "_sync_bridges", None)
+            if retained is None:
+                retained = scheduler._sync_bridges = {}
+            retained[key] = bridge
+        return bridge
 
 
 def get_raw_lock_proxy(raw_lock: Any) -> _RawLockProxy:
-    """Return the shared :class:`_RawLockProxy` for a C ``_thread.lock``/``RLock``."""
-    proxy = _RAW_LOCK_PROXIES.get(raw_lock)
-    if proxy is not None:
-        return proxy
-    with _RAW_LOCK_PROXIES_LOCK:
-        proxy = _RAW_LOCK_PROXIES.get(raw_lock)
-        if proxy is None:
-            proxy = _RawLockProxy(raw_lock)
-            _RAW_LOCK_PROXIES[raw_lock] = proxy
-        return proxy
+    """Return the shared proxy for a raw lock, including Condition's lock."""
+    proxy = _bridge_for(raw_lock, _RawLockProxy, create=True)
+    assert proxy is not None
+    return proxy
 
 
 def intercept_raw_lock_acquire(raw_lock: Any, *, blocking: bool = True, timeout: float = -1) -> None:
@@ -3198,73 +3216,30 @@ def report_raw_lock_locked(raw_lock: Any) -> None:
 # In-place stdlib class method bridges (for pre-imported / pre-existing primitives)
 # ---------------------------------------------------------------------------
 
-_EVENT_BRIDGES: weakref.WeakKeyDictionary[Any, CooperativeEvent] = weakref.WeakKeyDictionary()
-_EVENT_BRIDGES_LOCK = real_lock()
-_SEM_BRIDGES: weakref.WeakKeyDictionary[Any, CooperativeSemaphore] = weakref.WeakKeyDictionary()
-_SEM_BRIDGES_LOCK = real_lock()
-_COND_BRIDGES: weakref.WeakKeyDictionary[Any, CooperativeCondition] = weakref.WeakKeyDictionary()
-_COND_BRIDGES_LOCK = real_lock()
-_QUEUE_BRIDGES: weakref.WeakKeyDictionary[Any, CooperativeQueue] = weakref.WeakKeyDictionary()
-_QUEUE_BRIDGES_LOCK = real_lock()
-
 
 def _get_event_bridge(ev: Any, *, create: bool) -> CooperativeEvent | None:
     if getattr(ev, "_frontrun_internal", False) or _in_dpor_machinery():
         return None
-    bridge = _EVENT_BRIDGES.get(ev)
-    if bridge is not None or not create:
-        return bridge
-    with _EVENT_BRIDGES_LOCK:
-        bridge = _EVENT_BRIDGES.get(ev)
-        if bridge is None:
-            bridge = CooperativeEvent._wrap_existing(ev)
-            _EVENT_BRIDGES[ev] = bridge
-        return bridge
+    return _bridge_for(ev, CooperativeEvent._wrap_existing, create=create)
 
 
 def _get_sem_bridge(sem: Any, *, create: bool) -> CooperativeSemaphore | None:
     if getattr(sem, "_frontrun_internal", False) or _in_dpor_machinery():
         return None
-    bridge = _SEM_BRIDGES.get(sem)
-    if bridge is not None or not create:
-        return bridge
-    with _SEM_BRIDGES_LOCK:
-        bridge = _SEM_BRIDGES.get(sem)
-        if bridge is None:
-            if isinstance(sem, real_bounded_semaphore):
-                bridge = CooperativeBoundedSemaphore._wrap_existing(sem)
-            else:
-                bridge = CooperativeSemaphore._wrap_existing(sem)
-            _SEM_BRIDGES[sem] = bridge
-        return bridge
+    cls = CooperativeBoundedSemaphore if isinstance(sem, real_bounded_semaphore) else CooperativeSemaphore
+    return _bridge_for(sem, cls._wrap_existing, create=create)
 
 
 def _get_cond_bridge(cond: Any, *, create: bool) -> CooperativeCondition | None:
     if getattr(cond, "_frontrun_internal", False) or _in_dpor_machinery():
         return None
-    bridge = _COND_BRIDGES.get(cond)
-    if bridge is not None or not create:
-        return bridge
-    with _COND_BRIDGES_LOCK:
-        bridge = _COND_BRIDGES.get(cond)
-        if bridge is None:
-            bridge = CooperativeCondition._wrap_existing(cond)
-            _COND_BRIDGES[cond] = bridge
-        return bridge
+    return _bridge_for(cond, CooperativeCondition._wrap_existing, create=create)
 
 
 def _get_queue_bridge(q: Any, *, create: bool) -> CooperativeQueue | None:
     if getattr(q, "_frontrun_internal", False) or _in_dpor_machinery():
         return None
-    bridge = _QUEUE_BRIDGES.get(q)
-    if bridge is not None or not create:
-        return bridge
-    with _QUEUE_BRIDGES_LOCK:
-        bridge = _QUEUE_BRIDGES.get(q)
-        if bridge is None:
-            bridge = CooperativeQueue._wrap_existing(q)
-            _QUEUE_BRIDGES[q] = bridge
-        return bridge
+    return _bridge_for(q, CooperativeQueue._wrap_existing, create=create)
 
 
 def _patched_event_wait(self: Any, timeout: float | None = None) -> bool:
@@ -3336,8 +3311,7 @@ def _patched_sem_exit(self: Any, *args: Any) -> None:
 def _patched_cond_enter(self: Any) -> Any:
     bridge = _get_cond_bridge(self, create=get_context() is not None)
     if bridge is not None:
-        bridge.acquire()
-        return self
+        return bridge.acquire()
     return _ORIG_COND_ENTER(self)
 
 
@@ -3392,21 +3366,6 @@ def _patched_queue_put(self: Any, item: Any, block: bool = True, timeout: float 
         bridge.put(item, block=block, timeout=timeout)
         return
     _ORIG_QUEUE_PUT(self, item, block, timeout)
-
-
-def _patched_queue_get_nowait(self: Any) -> Any:
-    bridge = _get_queue_bridge(self, create=get_context() is not None)
-    if bridge is not None:
-        return bridge.get_nowait()
-    return _ORIG_QUEUE_GET_NOWAIT(self)
-
-
-def _patched_queue_put_nowait(self: Any, item: Any) -> None:
-    bridge = _get_queue_bridge(self, create=get_context() is not None)
-    if bridge is not None:
-        bridge.put_nowait(item)
-        return
-    _ORIG_QUEUE_PUT_NOWAIT(self, item)
 
 
 def _patched_queue_qsize(self: Any) -> int:
@@ -3467,10 +3426,10 @@ def _patch_stdlib_class_methods() -> None:
     real_condition.notify = _patched_cond_notify  # type: ignore[method-assign]
     real_condition.notify_all = _patched_cond_notify_all  # type: ignore[method-assign]
 
+    # The stdlib *_nowait methods already call self.get/put(block=False).
+    # Keep that dynamic dispatch so subclass overrides run exactly once.
     real_queue.get = _patched_queue_get  # type: ignore[method-assign]
     real_queue.put = _patched_queue_put  # type: ignore[method-assign]
-    real_queue.get_nowait = _patched_queue_get_nowait  # type: ignore[method-assign]
-    real_queue.put_nowait = _patched_queue_put_nowait  # type: ignore[method-assign]
     real_queue.qsize = _patched_queue_qsize  # type: ignore[method-assign]
     real_queue.empty = _patched_queue_empty  # type: ignore[method-assign]
     real_queue.full = _patched_queue_full  # type: ignore[method-assign]
@@ -3501,22 +3460,11 @@ def _unpatch_stdlib_class_methods() -> None:
 
     real_queue.get = _ORIG_QUEUE_GET  # type: ignore[method-assign]
     real_queue.put = _ORIG_QUEUE_PUT  # type: ignore[method-assign]
-    real_queue.get_nowait = _ORIG_QUEUE_GET_NOWAIT  # type: ignore[method-assign]
-    real_queue.put_nowait = _ORIG_QUEUE_PUT_NOWAIT  # type: ignore[method-assign]
     real_queue.qsize = _ORIG_QUEUE_QSIZE  # type: ignore[method-assign]
     real_queue.empty = _ORIG_QUEUE_EMPTY  # type: ignore[method-assign]
     real_queue.full = _ORIG_QUEUE_FULL  # type: ignore[method-assign]
     real_queue.task_done = _ORIG_QUEUE_TASK_DONE  # type: ignore[method-assign]
     real_queue.join = _ORIG_QUEUE_JOIN  # type: ignore[method-assign]
-
-    with _EVENT_BRIDGES_LOCK:
-        _EVENT_BRIDGES.clear()
-    with _SEM_BRIDGES_LOCK:
-        _SEM_BRIDGES.clear()
-    with _COND_BRIDGES_LOCK:
-        _COND_BRIDGES.clear()
-    with _QUEUE_BRIDGES_LOCK:
-        _QUEUE_BRIDGES.clear()
 
 
 # ---------------------------------------------------------------------------

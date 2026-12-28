@@ -410,6 +410,10 @@ patching is off.  If your test exercises untraced third-party locks (created at
 import time inside untraced libraries) or C-extension I/O (libpq, sqlite3/C
 sockets), run with `pytest --frontrun-patch-locks` or `frontrun pytest ...`.
 
+If a helper makes a timed or unresolved native lock call and exploration is
+inconclusive, create the lock with `threading.Lock()` or `threading.RLock()`
+in `setup()`, or move the call directly into the Python worker.
+
 ### Pitfall 2 — Tracing installed packages
 
 ```python

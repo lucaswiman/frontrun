@@ -11,6 +11,7 @@ from frontrun._dpor_core import (
     make_dpor_engine,
     record_dpor_failure,
 )
+from frontrun._lock_calls import UnmodeledLockCallError, adapt_lock_calls
 from frontrun._tracing import trace_filter_scope
 from frontrun._virtual_clock import ClockConfig, ClockMode, clock_scope, real_monotonic
 from frontrun.common import _call_sync_setup, _reject_deferred_sync_result
@@ -293,7 +294,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
             if report is None or report_path is None:
                 return
             was_deadlock = isinstance(scheduler._error, DeadlockError)
-            was_truncated = scheduler._truncated
+            was_truncated = scheduler._truncated or isinstance(scheduler._error, UnmodeledLockCallError)
             was_timeout = isinstance(scheduler._error, TimeoutError)
             this_exec_failed = bool(result.failures and result.failures[-1][0] == result.num_explored)
             if not _collecting_report:
@@ -394,6 +395,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
         # deadlocks / stalls under a virtual clock).
         baseline_threads = [t for t in threading.enumerate() if t.is_alive()]
         with trace_filter_scope(trace_packages):
+            prepared_threads = [adapt_lock_calls(t) for t in threads]
             for step in dpor_exploration_iter(
                 engine=engine,
                 engine_lock=engine_lock,
@@ -463,7 +465,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
 
                         return wrapper
 
-                    funcs = [make_thread_func(i, t, state) for i, t in enumerate(threads)]
+                    funcs = [make_thread_func(i, t, state) for i, t in enumerate(prepared_threads)]
                     try:
                         runner.run(funcs, timeout=timeout_per_run)
                     except TimeoutError:
@@ -521,6 +523,11 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                         )
                         result.explanation = result.inconclusive_reason
                         return result
+                    if isinstance(scheduler._error, UnmodeledLockCallError):
+                        exhausted = False
+                        degradation_events.append(str(scheduler._error))
+                        _record_execution(emit=True)
+                        break
                     if scheduler_truncated:
                         exhausted = False
                         result.exhausted = False

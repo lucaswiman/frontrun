@@ -46,6 +46,14 @@ filterable via ``ignore::frontrun.FrontrunEnvironmentWarning``) recommending
 ``frontrun pytest test_counter.py`` (for C-level ``LD_PRELOAD`` I/O
 interception; see :doc:`installation`).
 
+For pre-existing native locks, call ``lock.acquire(...)`` directly in the
+Python worker when using a timeout or computed arguments. Frontrun adapts
+a private copy of the worker so Python evaluates the arguments once and the
+scheduler controls the wait. In a separate helper, a timed acquisition or
+one whose arguments or receiver cannot be resolved can make the search
+inconclusive. To keep the helper, create the lock in ``setup()`` with
+``threading.Lock()`` or ``threading.RLock()`` so it is cooperative from the start.
+
 .. note::
 
    **Coverage & bounds:** By default, DPOR explores up to
