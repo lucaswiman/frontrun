@@ -1,0 +1,508 @@
+"""Tests for zero-config pure-Python threading exploration (without initial lock patching or CLI).
+
+Covers:
+- Running ``frontrun.explore()`` and ``frontrun.explore_random()`` in plain
+  ``python`` and plain ``pytest`` (no ``frontrun`` CLI, no ``--frontrun-patch-locks``),
+  emitting a compatibility warning instead of skipping/crashing, and leaving
+  ``threading`` / ``queue`` unpatched afterward.
+- Pre-existing and ``from threading import Lock, RLock`` raw C locks intercepted
+  at the opcode layer (mutual exclusion, lock-order reversal, AB-BA deadlock
+  detection, explicit acquire/release, reentrant RLock, random strategy).
+- Pre-existing and ``from threading import Event, Condition, Semaphore`` /
+  ``from queue import Queue, LifoQueue`` pure-Python stdlib instances handled
+  via scoped in-place class method patching, plus ``CooperativeLifoQueue.queue``
+  compatibility (defect #16).
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+import frontrun
+from frontrun import _real_threading as _rt
+from frontrun._cooperative import CooperativeLifoQueue, CooperativeQueue, patch_locks, unpatch_locks
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _clean_env() -> dict[str, str]:
+    """Build a subprocess environment with frontrun CLI / preload variables stripped."""
+    env = os.environ.copy()
+    for key in ("FRONTRUN_ACTIVE", "FRONTRUN_PRELOAD_LIB", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"):
+        env.pop(key, None)
+    return env
+
+
+class TestPlainPythonAndPytestZeroConfig:
+    """Running explore() / explore_random() without the frontrun CLI or --frontrun-patch-locks."""
+
+    def test_explore_runs_in_plain_python_and_warns(self) -> None:
+        script = textwrap.dedent("""\
+            import warnings
+            import frontrun
+
+            class Counter:
+                def __init__(self):
+                    self.value = 0
+                def increment(self):
+                    temp = self.value
+                    self.value = temp + 1
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                result = frontrun.explore(
+                    setup=Counter,
+                    workers=Counter.increment,
+                    count=2,
+                    invariant=lambda c: c.value == 2,
+                )
+
+            assert result.property_holds is False, f"expected race, got {result}"
+            assert result.reproduction_successes == result.reproduction_attempts == 10
+            msgs = [str(w.message) for w in caught]
+            assert any("--frontrun-patch-locks" in m for m in msgs), f"expected compatibility warning, got {msgs}"
+            print("PLAIN_PYTHON_DPOR_OK")
+        """)
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(_REPO_ROOT),
+            env=_clean_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        assert "PLAIN_PYTHON_DPOR_OK" in proc.stdout
+
+    def test_explore_random_runs_in_plain_python_and_warns(self) -> None:
+        script = textwrap.dedent("""\
+            import warnings
+            import frontrun
+
+            class Counter:
+                def __init__(self):
+                    self.value = 0
+                def increment(self):
+                    temp = self.value
+                    self.value = temp + 1
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                result = frontrun.explore(
+                    setup=Counter,
+                    workers=Counter.increment,
+                    count=2,
+                    invariant=lambda c: c.value == 2,
+                    strategy="random",
+                    seed=42,
+                    max_attempts=50,
+                )
+
+            assert result.property_holds is False, f"expected race, got {result}"
+            msgs = [str(w.message) for w in caught]
+            assert any("--frontrun-patch-locks" in m for m in msgs), f"expected compatibility warning, got {msgs}"
+            print("PLAIN_PYTHON_RANDOM_OK")
+        """)
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(_REPO_ROOT),
+            env=_clean_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        assert "PLAIN_PYTHON_RANDOM_OK" in proc.stdout
+
+    def test_plain_pytest_runs_without_skip_and_leaves_threading_unpatched(self, tmp_path: Path) -> None:
+        test_file = tmp_path / "test_plain_quickstart.py"
+        test_file.write_text(
+            textwrap.dedent("""\
+                import threading
+                from threading import Lock
+                import frontrun
+                from frontrun._cooperative import CooperativeLock, is_patched
+
+                def test_before_explore_threading_not_patched():
+                    assert not is_patched()
+                    assert threading.Lock is not CooperativeLock
+
+                def test_explore_finds_race_without_cli():
+                    class Counter:
+                        def __init__(self):
+                            self.value = 0
+                        def increment(self):
+                            temp = self.value
+                            self.value = temp + 1
+
+                    result = frontrun.explore(
+                        setup=Counter,
+                        workers=Counter.increment,
+                        count=2,
+                        invariant=lambda c: c.value == 2,
+                    )
+                    assert result.property_holds is False
+
+                def test_explore_handles_from_threading_import_lock_without_cli():
+                    class SafeCounter:
+                        def __init__(self):
+                            self.lock = Lock()
+                            self.value = 0
+                        def increment(self):
+                            with self.lock:
+                                temp = self.value
+                                self.value = temp + 1
+
+                    result = frontrun.explore(
+                        setup=SafeCounter,
+                        workers=SafeCounter.increment,
+                        count=2,
+                        invariant=lambda c: c.value == 2,
+                        preemption_bound=None,
+                    )
+                    assert result.property_holds is True
+                    assert result.exhausted is True
+
+                def test_after_explore_threading_still_unpatched():
+                    assert not is_patched()
+                    assert threading.Lock is not CooperativeLock
+            """),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-v", str(test_file)],
+            cwd=str(_REPO_ROOT),
+            env=_clean_env(),
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        assert "4 passed" in proc.stdout
+        assert "skipped" not in proc.stdout
+
+
+class TestOpcodeInterceptionOfRawCLocks:
+    """Opcode-level cooperative handling of unpatched C _thread.lock and _thread.RLock."""
+
+    def test_raw_lock_mutual_exclusion_dpor(self) -> None:
+        class State:
+            def __init__(self) -> None:
+                self.lock = _rt.lock()
+                self.value = 0
+
+        def inc(s: State) -> None:
+            with s.lock:
+                tmp = s.value
+                s.value = tmp + 1
+
+        result = frontrun.explore(
+            setup=State,
+            workers=[inc, inc],
+            invariant=lambda s: s.value == 2,
+            preemption_bound=None,
+            detect_io=False,
+        )
+        assert result.property_holds is True, result.explanation
+        assert result.exhausted is True
+
+    def test_raw_lock_order_reversal_explored_and_replayed(self) -> None:
+        orders: list[list[int]] = []
+
+        class State:
+            def __init__(self) -> None:
+                self.lock = _rt.lock()
+                self.order: list[int] = []
+                self.x = 0
+
+        def setup() -> State:
+            s = State()
+            orders.append(s.order)
+            return s
+
+        def first(s: State) -> None:
+            with s.lock:
+                s.order.append(0)
+                s.x = 1
+
+        def second(s: State) -> None:
+            with s.lock:
+                s.order.append(1)
+                s.x = 2
+
+        result = frontrun.explore(
+            setup=setup,
+            workers=[first, second],
+            invariant=lambda s: s.x == 2,
+            preemption_bound=None,
+            stop_on_first=False,
+            detect_io=False,
+            reproduce_on_failure=5,
+        )
+        assert [1, 0] in orders, f"reversed critical-section order never ran: {orders}"
+        assert result.property_holds is False
+        assert result.reproduction_successes == result.reproduction_attempts == 5
+
+    def test_raw_lock_ab_ba_deadlock_detected_without_timeout(self) -> None:
+        class State:
+            def __init__(self) -> None:
+                self.a = _rt.lock()
+                self.b = _rt.lock()
+
+        def t0(s: State) -> None:
+            with s.a:
+                with s.b:
+                    pass
+
+        def t1(s: State) -> None:
+            with s.b:
+                with s.a:
+                    pass
+
+        result = frontrun.explore(
+            setup=State,
+            workers=[t0, t1],
+            invariant=lambda s: True,
+            detect_io=False,
+            deadlock_timeout=3.0,
+            timeout_per_run=4.0,
+            reproduce_on_failure=0,
+        )
+        assert result.property_holds is False, f"expected deadlock finding, got {result}"
+        assert result.explanation is not None and "deadlock" in result.explanation.lower()
+
+    def test_raw_lock_explicit_acquire_and_release(self) -> None:
+        class State:
+            def __init__(self) -> None:
+                self.lock = _rt.lock()
+                self.value = 0
+
+        def inc(s: State) -> None:
+            s.lock.acquire()
+            try:
+                tmp = s.value
+                s.value = tmp + 1
+            finally:
+                s.lock.release()
+
+        result = frontrun.explore(
+            setup=State,
+            workers=[inc, inc],
+            invariant=lambda s: s.value == 2,
+            preemption_bound=None,
+            detect_io=False,
+        )
+        assert result.property_holds is True, result.explanation
+        assert result.exhausted is True
+
+    def test_raw_rlock_reentrant_and_contended(self) -> None:
+        class State:
+            def __init__(self) -> None:
+                self.lock = _rt.rlock()
+                self.value = 0
+
+        def inc(s: State) -> None:
+            with s.lock:
+                with s.lock:
+                    tmp = s.value
+                    s.value = tmp + 1
+
+        result = frontrun.explore(
+            setup=State,
+            workers=[inc, inc],
+            invariant=lambda s: s.value == 2,
+            preemption_bound=None,
+            detect_io=False,
+        )
+        assert result.property_holds is True, result.explanation
+        assert result.exhausted is True
+
+    def test_raw_lock_with_random_strategy(self) -> None:
+        class State:
+            def __init__(self) -> None:
+                self.lock = _rt.lock()
+                self.value = 0
+
+        def inc(s: State) -> None:
+            with s.lock:
+                tmp = s.value
+                s.value = tmp + 1
+
+        result = frontrun.explore(
+            setup=State,
+            workers=[inc, inc],
+            invariant=lambda s: s.value == 2,
+            strategy="random",
+            seed=7,
+            max_attempts=30,
+            detect_io=False,
+            deadlock_timeout=2.0,
+        )
+        assert result.property_holds is True, result.explanation
+
+
+class TestInPlaceStdlibPrimitivePatching:
+    """Pre-existing real Event, Condition, Semaphore, and Queue instances work cooperatively."""
+
+    def test_preexisting_real_event_wait_and_set(self) -> None:
+        class State:
+            def __init__(self) -> None:
+                self.event = _rt.make_event()
+                self.data = 0
+                self.seen = 0
+
+        def waiter(s: State) -> None:
+            s.event.wait()
+            s.seen = s.data
+
+        def setter(s: State) -> None:
+            s.data = 42
+            s.event.set()
+
+        result = frontrun.explore(
+            setup=State,
+            workers=[waiter, setter],
+            invariant=lambda s: s.seen == 42,
+            preemption_bound=None,
+            detect_io=False,
+            deadlock_timeout=3.0,
+        )
+        assert result.property_holds is True, result.explanation
+        assert result.exhausted is True
+
+    def test_preexisting_real_semaphore_and_bounded_semaphore(self) -> None:
+        class State:
+            def __init__(self) -> None:
+                with _rt._with_real_threading_primitives():
+                    self.sem = _rt.bounded_semaphore(1)
+                self.value = 0
+
+        def inc(s: State) -> None:
+            with s.sem:
+                tmp = s.value
+                s.value = tmp + 1
+
+        result = frontrun.explore(
+            setup=State,
+            workers=[inc, inc],
+            invariant=lambda s: s.value == 2,
+            preemption_bound=None,
+            detect_io=False,
+            deadlock_timeout=3.0,
+        )
+        assert result.property_holds is True, result.explanation
+        assert result.exhausted is True
+
+        # Over-release still raises ValueError on BoundedSemaphore
+        with _rt._with_real_threading_primitives():
+            bs = _rt.bounded_semaphore(1)
+        with pytest.raises(ValueError):
+            bs.release()
+
+    def test_preexisting_real_condition_wait_and_notify(self) -> None:
+        class State:
+            def __init__(self) -> None:
+                with _rt._with_real_threading_primitives():
+                    self.cond = _rt.condition()
+                self.ready = False
+                self.seen = False
+
+        def waiter(s: State) -> None:
+            with s.cond:
+                while not s.ready:
+                    s.cond.wait()
+                s.seen = s.ready
+
+        def notifier(s: State) -> None:
+            with s.cond:
+                s.ready = True
+                s.cond.notify()
+
+        result = frontrun.explore(
+            setup=State,
+            workers=[waiter, notifier],
+            invariant=lambda s: s.seen is True,
+            preemption_bound=None,
+            detect_io=False,
+            deadlock_timeout=3.0,
+        )
+        assert result.property_holds is True, result.explanation
+        assert result.exhausted is True
+
+    def test_preexisting_real_queue_and_lifo_subclass(self) -> None:
+        with _rt._with_real_threading_primitives():
+            class CustomLifo(_rt.lifo_queue):  # type: ignore[misc]
+                pass
+
+        class State:
+            def __init__(self) -> None:
+                with _rt._with_real_threading_primitives():
+                    self.q: CustomLifo = CustomLifo()
+                self.got: list[int] = []
+
+        def consumer(s: State) -> None:
+            item = s.q.get()
+            s.got.append(item)
+            s.q.task_done()
+
+        def producer(s: State) -> None:
+            s.q.put(99)
+            s.q.join()
+
+        result = frontrun.explore(
+            setup=State,
+            workers=[consumer, producer],
+            invariant=lambda s: s.got == [99],
+            preemption_bound=None,
+            detect_io=False,
+            deadlock_timeout=3.0,
+        )
+        assert result.property_holds is True, result.explanation
+        assert result.exhausted is True
+
+    def test_cooperative_queue_exposes_underlying_queue_attribute(self) -> None:
+        """Defect #16: kombu ConnectionPool inspects LifoQueue.queue directly."""
+        q: CooperativeQueue = CooperativeQueue()
+        q.put("a")
+        assert list(q.queue) == ["a"]
+
+        lq: CooperativeLifoQueue = CooperativeLifoQueue()
+        lq.put("x")
+        lq.put("y")
+        assert list(lq.queue) == ["x", "y"]
+
+    def test_stdlib_class_methods_restored_after_unpatch(self) -> None:
+        """When patch count drops to 0, real stdlib class methods are restored."""
+        import frontrun._cooperative as _coop
+
+        # Remember current patch count (1 under frontrun pytest)
+        orig_count = _coop._patch_count
+        # Drain to 0 temporarily
+        while _coop._patch_count > 0:
+            unpatch_locks()
+        try:
+            orig_event_wait = _rt.event.wait
+            orig_cond_wait = _rt.condition.wait
+            orig_sem_acq = _rt.semaphore.acquire
+            orig_q_get = _rt.queue_.get
+
+            patch_locks()
+            assert _rt.event.wait is not orig_event_wait
+            assert _rt.condition.wait is not orig_cond_wait
+            assert _rt.semaphore.acquire is not orig_sem_acq
+            assert _rt.queue_.get is not orig_q_get
+
+            unpatch_locks()
+            assert _rt.event.wait is orig_event_wait
+            assert _rt.condition.wait is orig_cond_wait
+            assert _rt.semaphore.acquire is orig_sem_acq
+            assert _rt.queue_.get is orig_q_get
+        finally:
+            while _coop._patch_count < orig_count:
+                patch_locks()
