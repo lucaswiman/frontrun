@@ -96,6 +96,19 @@ class NondeterministicSQLError(Exception):
     """
 
 
+class FrontrunEnvironmentWarning(UserWarning):
+    """Advisory warning emitted once per process without ``--frontrun-patch-locks`` or the ``frontrun`` CLI.
+
+    Pure-Python concurrency tests run automatically without initial lock
+    patching, so exploration proceeds rather than skipping or raising.
+    Because this subclasses :class:`UserWarning`, existing ``UserWarning``
+    filters continue to work while strict ``filterwarnings = ["error"]``
+    suites can filter this specific warning cleanly::
+
+        pytest --filterwarnings="ignore::frontrun.FrontrunEnvironmentWarning"
+    """
+
+
 @dataclass
 class Step:
     """Represents a single step in the execution schedule.
@@ -173,14 +186,14 @@ class InterleavingResult:
         sql_anomaly: Classified SQL isolation anomaly (if any SQL I/O events
             were recorded).  A :class:`~frontrun._sql_anomaly.SqlAnomaly`
             instance, or None if the failure did not involve SQL.
-        exhausted: Whether the search space was fully covered.  Populated by
-            ``execution="process"`` (from
-            :class:`~frontrun.CrossProcessResult` ``.exhausted``); ``None``
-            means the mode that produced this result does not report it
-            (thread/async execution currently leaves it unset).  A
-            preemption-bounded DPOR search (the default,
-            ``preemption_bound=2``) never claims ``True`` — full coverage
-            requires ``preemption_bound=None``.
+        exhausted: Whether the search space was fully covered under the
+            stated model.  ``True`` only when an exhaustive strategy
+            (unbounded DPOR with ``preemption_bound=None``, marker schedule
+            exploration, or cross-process exhaustive / unbounded DPOR)
+            completed without hitting any bound, early stop, timeout,
+            truncation, or schedule divergence; ``False`` otherwise
+            (including all preemption-bounded DPOR runs and all random
+            explorations).
         failure_kind: Structured category of the failure for
             ``execution="process"`` — one of ``"invariant"``,
             ``"worker_error"``, ``"deadlock"``, ``"timeout"``,
@@ -204,7 +217,7 @@ class InterleavingResult:
     reproduction_successes: int = 0
     sql_anomaly: SqlAnomaly | None = None
     races_detected: bool = False
-    exhausted: bool | None = None
+    exhausted: bool = False
     failure_kind: str | None = None
     inconclusive_reason: str | None = None
 

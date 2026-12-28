@@ -6,12 +6,9 @@ Finding a race automatically
 
 The front door is :func:`frontrun.explore`: hand it a way to build shared
 state, some workers, and an invariant, and DPOR systematically explores
-meaningfully different thread interleavings (up to ``preemption_bound=2`` by
-default) until one breaks the invariant or the explored space is clean. Pass
-``preemption_bound=None`` for an unbounded proof over modeled accesses
-(verify ``result.exhausted is not False`` in thread/async mode, or
-``result.exhausted is True`` with ``execution="process"``). No annotations
-needed:
+meaningfully different thread interleavings until one breaks the invariant or
+the explored space is clean --- no annotations, no ``sleep()`` tuning, and no
+flaky retries:
 
 .. code-block:: python
 
@@ -42,10 +39,20 @@ for pure-Python threading code:
    pytest test_counter.py
 
 When run without initial lock patching, frontrun handles pre-imported stdlib
-primitives automatically and emits a ``UserWarning`` recommending
+primitives automatically and emits a once-per-process
+:class:`~frontrun.FrontrunEnvironmentWarning` (a ``UserWarning`` subclass,
+filterable via ``ignore::frontrun.FrontrunEnvironmentWarning``) recommending
 ``pytest --frontrun-patch-locks`` (for pre-imported third-party libraries) or
 ``frontrun pytest test_counter.py`` (for C-level ``LD_PRELOAD`` I/O
 interception; see :doc:`installation`).
+
+.. note::
+
+   **Coverage & bounds:** By default, DPOR explores up to
+   ``preemption_bound=2`` preemptions per execution. Pass
+   ``preemption_bound=None`` for unbounded coverage over modeled accesses and
+   check ``result.exhausted is True`` (reported uniformly as a ``bool`` across
+   thread, async, marker, and process modes).
 
 If you use an AI coding agent (Claude Code, OpenAI Codex, or Antigravity), you
 can also install the bundled Frontrun skill with

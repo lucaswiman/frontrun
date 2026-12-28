@@ -734,6 +734,7 @@ def explore_marker_interleavings(
             unique_interleavings=num_explored,
             failures=failures,  # type: ignore[arg-type]
             explanation=first_explanation,
+            exhausted=True,
         )
 
     return certify_pass(
@@ -741,10 +742,12 @@ def explore_marker_interleavings(
             property_holds=None,
             num_explored=num_explored,
             unique_interleavings=num_explored,
+            exhausted=True,
         ),
         evidence=PassEvidence(
             executions=num_explored,
             workers_executed=[workers_entered[name] for name in threads],
+            exhausted_claim=True,
             vacuous_reason=(
                 "no marker interleaving was executed; declare at least one marker per thread "
                 "so schedules can be generated"

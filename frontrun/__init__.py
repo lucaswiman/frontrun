@@ -44,7 +44,7 @@ Async shuffler (random) exploration::
     import frontrun
     await frontrun.explore_async_random(...)
 
-Contrib helpers (use threads= for sync, tasks= for async)::
+Contrib helpers (pass workers= + optional count=, or threads= / tasks=)::
 
     from frontrun.contrib.django import django_dpor
     from frontrun.contrib.sqlalchemy import sqlalchemy_dpor, get_connection, get_async_connection
@@ -55,7 +55,7 @@ from importlib.metadata import version as _metadata_version
 from typing import TYPE_CHECKING, Any
 
 from frontrun._certificate import FrontrunInternalError, InconclusiveExploration
-from frontrun.common import NondeterministicSQLError
+from frontrun.common import FrontrunEnvironmentWarning, NondeterministicSQLError
 from frontrun.explore import explore
 
 if TYPE_CHECKING:
@@ -102,6 +102,7 @@ def __dir__() -> list[str]:
 __all__ = [
     "ClockMode",
     "CrossProcessResult",
+    "FrontrunEnvironmentWarning",
     "FrontrunInternalError",
     "InconclusiveExploration",
     "NondeterministicSQLError",

@@ -23,9 +23,8 @@ some workers, and an invariant.  By default it runs **DPOR** (Dynamic Partial
 Order Reduction) with `preemption_bound=2`, systematically exploring
 meaningfully different interleavings up to that bound without re-running
 redundant orderings.  For a completeness proof over the entire modeled space,
-pass `preemption_bound=None` (on `execution="process"` / `explore_processes()`
-check `result.exhausted is True`; on thread, async, and marker modes verify
-`result.exhausted is not False`).
+pass `preemption_bound=None` and check `result.exhausted is True` (reported
+consistently as a `bool` across thread, async, marker, and process modes).
 
 | Selector | Values | Use when |
 |----------|--------|----------|
@@ -73,10 +72,11 @@ return set(self._partitions[topic].keys())  # READ 2 (may see a swapped dict)
 
 Frontrun's tracer **skips** files in `site-packages` and `lib/python` by
 default.  To explore an installed third-party package, either opt it in with
-`trace_packages` (fnmatch patterns on module names):
+`trace_packages` (plain dotted package names match both `__init__.py` and all
+submodules; fnmatch wildcards like `"django_*"` also work):
 
 ```python
-result = frontrun.explore(..., trace_packages=["cachetools", "cachetools.*"])
+result = frontrun.explore(..., trace_packages=["cachetools"])
 ```
 
 or import it from a local source checkout instead of the installed package:
@@ -268,6 +268,56 @@ connection); workers are serialised with dill, so closures work.  Requires
 the `process` extra (`pip install frontrun[process]`) and
 `strategy="dpor"` with sync workers.
 
+**Django, SQLAlchemy, and Redis recipes** — for real database tests, use the
+`frontrun.contrib` helpers so each worker gets an isolated connection and
+PostgreSQL row-lock waits fail fast instead of hanging (`lock_timeout` is in
+milliseconds; set `warn_nondeterministic_sql=False` when testing `INSERT`s
+without `RETURNING` whose auto-increment IDs don't affect the invariant). Run
+database/C-driver tests under `frontrun pytest ...` for `LD_PRELOAD` I/O
+interception:
+
+```python
+# Django ORM (accepts workers= + optional count=, or threads= / tasks=; auto-detects async)
+from frontrun.contrib.django import django_dpor
+
+result = django_dpor(
+    setup=State,
+    workers=[worker_a, worker_b],
+    invariant=lambda s: Account.objects.get(pk=s.pk).balance == 200,
+    lock_timeout=500,                  # SET lock_timeout = '500ms' on each connection
+    warn_nondeterministic_sql=False,   # if workers run INSERTs without RETURNING
+)
+result.assert_holds()
+
+# SQLAlchemy (use get_connection() in sync workers, get_async_connection() in async workers)
+from frontrun.contrib.sqlalchemy import get_connection, sqlalchemy_dpor
+
+def transfer(state):
+    conn = get_connection()
+    ...
+
+result = sqlalchemy_dpor(
+    engine=engine,
+    setup=State,
+    workers=transfer,
+    count=2,
+    invariant=lambda s: read_balance() == 200,
+    lock_timeout=500,
+    warn_nondeterministic_sql=False,
+)
+result.assert_holds()
+
+# Redis key-level detection (detect_io=True is the default on explore() for sync & async)
+result = frontrun.explore(
+    setup=reset_redis_key,
+    workers=increment_redis_counter,
+    count=2,
+    invariant=lambda s: read_redis_counter() == 2,
+    detect_io=True,
+)
+result.assert_holds()
+```
+
 **DPOR can't see the state** — shared state mutated entirely inside a C
 extension (no Python-visible attribute/subscript access, no I/O) is invisible
 to DPOR's conflict detection.  `strategy="random"` samples random opcode-level
@@ -354,10 +404,11 @@ markers.
 
 Plain `pytest` and `python` work out of the box for pure-Python threading via
 scoped stdlib method patching and opcode-level interception of raw C locks, and
-emit a `UserWarning` when initial patching is off.  If your test exercises
-untraced third-party locks (created at import time inside untraced libraries) or
-C-extension I/O (libpq, sqlite3/C sockets), run with
-`pytest --frontrun-patch-locks` or `frontrun pytest ...`.
+emit a once-per-process `FrontrunEnvironmentWarning` (a `UserWarning` subclass,
+filterable via `ignore::frontrun.FrontrunEnvironmentWarning`) when initial
+patching is off.  If your test exercises untraced third-party locks (created at
+import time inside untraced libraries) or C-extension I/O (libpq, sqlite3/C
+sockets), run with `pytest --frontrun-patch-locks` or `frontrun pytest ...`.
 
 ### Pitfall 2 — Tracing installed packages
 
@@ -365,8 +416,8 @@ C-extension I/O (libpq, sqlite3/C sockets), run with
 # WRONG — frontrun skips site-packages by default
 from cachetools import Cache
 
-# RIGHT — opt the package in
-frontrun.explore(..., trace_packages=["cachetools", "cachetools.*"])
+# RIGHT — opt the package in (plain package names automatically include submodules)
+frontrun.explore(..., trace_packages=["cachetools"])
 
 # ALSO RIGHT — import from a local source checkout
 sys.path.insert(0, "/path/to/cachetools/src")
@@ -494,7 +545,7 @@ def test_method_is_atomic():
         setup=State,
         workers=[State.worker1, State.worker2],
         invariant=_invariant,
-        trace_packages=["mylib", "mylib.*"],
+        trace_packages=["mylib"],
     )
     result.assert_holds()
 
@@ -509,7 +560,7 @@ def test_method_is_atomic_random_fallback():
         strategy="random",
         max_attempts=500,
         seed=42,
-        trace_packages=["mylib", "mylib.*"],
+        trace_packages=["mylib"],
     )
     result.assert_holds()
 ```

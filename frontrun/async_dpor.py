@@ -144,6 +144,7 @@ from frontrun._virtual_clock import (
     WakeEvent,
     clock_context,
     patch_time,
+    real_monotonic,
     unpatch_time,
     warn_if_captured_time_reference,
 )
@@ -1472,8 +1473,11 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
     )
 
     # Verdict-less accumulator: the pass verdict is only stamped by
-    # certify_pass() at the end, from evidence gathered below.
+    # certify_pass() at the end, from evidence gathered below.  ``result.exhausted``
+    # stays False (fail-closed) until the search loop finishes cleanly without
+    # bounds, early stops, truncation, deadlocks/crashes, or schedule divergence.
     result = InterleavingResult(property_holds=None)
+    exhausted = preemption_bound is None
     workers_entered = [False] * num_tasks
     decisive_executions = 0
     inconclusive_timeouts = 0
@@ -1644,9 +1648,11 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
                     result.unique_interleavings = result.num_explored
 
                     if scheduler._row_lock_redirected:
+                        exhausted = False
                         result.exhausted = False
 
                     if scheduler._truncated:
+                        exhausted = False
                         result.exhausted = False
                         trunc_msg = (
                             f"Async DPOR execution {result.num_explored} was truncated at max_branches={max_branches} "
@@ -1669,12 +1675,14 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
                         deadlock_explanation = f"Deadlock detected: {deadlock_error.cycle_description}"
 
                     if timed_out and not is_deadlock:
+                        exhausted = False
                         result.exhausted = False
                         inconclusive_timeouts += 1
                         continue
                     decisive_executions += 1
 
                     if is_deadlock:
+                        exhausted = False
                         schedule_list = record_dpor_failure(
                             result, list(execution.schedule_trace), deadlock_explanation
                         )
@@ -1682,6 +1690,7 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
                         if stop_on_first:
                             return result
                     elif task_error is not None:
+                        exhausted = False
                         exc_type = type(task_error).__name__
                         schedule_list = record_dpor_failure(
                             result,
@@ -1736,6 +1745,11 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
                             await _record_reproduction(schedule_list, invariant)
                             if stop_on_first:
                                 return result
+            else:
+                if max_executions is not None and result.num_explored >= max_executions:
+                    exhausted = False
+                elif total_deadline is not None and real_monotonic() > total_deadline:
+                    exhausted = False
     finally:
         set_lock_timeout(prev_lock_timeout)
         if _untag_timers is not None:
@@ -1743,6 +1757,7 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
         if _restore_loop_time is not None:
             _restore_loop_time()
 
+    result.exhausted = exhausted
     if result.property_holds is False:
         # Failures recorded with stop_on_first=False fall through to here.
         return result
@@ -1771,6 +1786,7 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
             executions=decisive_executions,
             workers_executed=workers_entered,
             degradation_events=degradation,
+            exhausted_claim=exhausted,
             vacuous_reason=vacuous_reason,
         ),
     )

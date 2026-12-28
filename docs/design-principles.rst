@@ -163,11 +163,12 @@ link, so any event that degrades coverage demotes it:
 
 A demoted result still reports what was explored --- "no failure found
 within bounds" is useful and honest.  Claiming exhaustion after a
-truncated search is a false proof.  (Currently, ``execution="process"`` and
-``explore_processes()`` populate ``exhausted=True`` when unbounded and
-untruncated, whereas thread, async, and marker modes leave ``exhausted=None``
-on normal completion and set ``exhausted=False`` whenever coverage is
-degraded.)
+truncated search is a false proof.  Every exploration mode reports
+``exhausted`` as a ``bool``: ``True`` only when an exhaustive strategy
+(unbounded DPOR with ``preemption_bound=None``, marker schedule exploration,
+or cross-process exhaustive/unbounded DPOR) completed without hitting any
+bound, early stop, timeout, truncation, or schedule divergence; ``False``
+otherwise.
 
 
 Oracles over review

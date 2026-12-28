@@ -12,11 +12,9 @@ DPOR (Systematic Exploration)
 DPOR (Dynamic Partial Order Reduction) *systematically* explores meaningfully
 different thread interleavings without re-running redundant orderings. By
 default it bounds exploration to ``preemption_bound=2``; for completeness over
-the entire modeled space, pass ``preemption_bound=None`` (checking
-``result.exhausted is True`` in ``execution="process"`` mode, or
-``result.exhausted is not False`` in thread/async mode, which currently leaves
-``exhausted=None`` on normal completion and sets ``False`` on truncation or
-divergence).
+the entire modeled space, pass ``preemption_bound=None`` and verify
+``result.exhausted is True`` (reported uniformly as a ``bool`` across thread,
+async, marker, and process modes).
 
 Like the bytecode explorer, DPOR instruments at the opcode level and needs no
 manual markers. It automatically detects attribute reads/writes, subscript

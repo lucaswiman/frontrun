@@ -98,6 +98,23 @@ def _filename_to_module(filename: str) -> str | None:
     return rel.replace(os.sep, ".")
 
 
+_GLOB_META_CHARS = frozenset("*?[")
+
+
+def _expand_trace_pattern(pattern: str) -> list[str]:
+    """Translate a ``trace_packages`` entry into regex pattern(s).
+
+    Plain dotted module/package names with no glob metacharacters (``*``,
+    ``?``, ``[``) match both the module itself (e.g. ``mylib`` for
+    ``mylib/__init__.py``) and all submodules (``mylib.*``), without matching
+    unrelated sibling prefixes like ``mylib_other``.  Patterns containing glob
+    metacharacters keep exact :func:`fnmatch.fnmatch` semantics.
+    """
+    if not any(ch in _GLOB_META_CHARS for ch in pattern):
+        return [fnmatch.translate(pattern), fnmatch.translate(f"{pattern}.*")]
+    return [fnmatch.translate(pattern)]
+
+
 class TraceFilter:
     """Configurable filter deciding which files should be traced.
 
@@ -105,24 +122,26 @@ class TraceFilter:
     files outside stdlib, site-packages, and frontrun internals.
 
     When ``trace_packages`` is provided, files in site-packages whose
-    module names match any of the given patterns are **also** traced.
-    Patterns use :func:`fnmatch.fnmatch` syntax (e.g. ``"django_*"``,
-    ``"mylib.*"``).  Note that ``*`` in fnmatch matches any characters
-    including dots, so ``"django_*"`` matches both ``django_filters``
-    and ``django_filters.views``.
+    module names match any of the given entries are **also** traced.
+    Plain package or module names without glob metacharacters (e.g.
+    ``"mylib"``, ``"django.contrib.sites"``) automatically match both the
+    package itself (``__init__.py``) and all submodules (``mylib.*``).
+    Patterns containing :func:`fnmatch.fnmatch` metacharacters (``*``, ``?``,
+    ``[``) use exact fnmatch syntax (e.g. ``"django_*"``, ``"mylib.*"``).
 
     Example::
 
-        # Trace user code + any django_* package + myapp.utils
-        filt = TraceFilter(trace_packages=["django_*", "myapp.*"])
-        filt.should_trace_file("/path/to/site-packages/django_filters/views.py")
+        # Trace user code + mylib (including submodules) + any django_* package
+        filt = TraceFilter(trace_packages=["mylib", "django_*"])
+        filt.should_trace_file("/path/to/site-packages/mylib/views.py")
         # -> True
     """
 
     def __init__(self, trace_packages: Sequence[str] | None = None) -> None:
         if trace_packages is not None and len(trace_packages) > 0:
-            # Compile fnmatch patterns to regexes for speed
-            combined = "|".join(fnmatch.translate(p) for p in trace_packages)
+            # Compile patterns to a single regex for fast lookup
+            regexes = [regex for p in trace_packages for regex in _expand_trace_pattern(p)]
+            combined = "|".join(regexes)
             self._pattern: re.Pattern[str] | None = re.compile(combined)
         else:
             self._pattern = None

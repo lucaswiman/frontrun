@@ -260,7 +260,7 @@ Interpreting results
        reproduction_successes: int = 0                   # how many replays reproduced the failure
        sql_anomaly: SqlAnomaly | None = None             # classified SQL isolation anomaly (if any)
        races_detected: bool = False                      # whether DPOR observed any unsynchronized race
-       exhausted: bool | None = None                     # whether the search space was fully covered
+       exhausted: bool = False                           # whether the search space was fully covered
        failure_kind: str | None = None                   # structured failure category (process mode)
        inconclusive_reason: str | None = None            # cause + remedy when property_holds is None
 
@@ -287,7 +287,9 @@ and reproduction statistics. This is the same output for both ``frontrun.explore
 and ``frontrun.explore_random``.
 
 If ``num_explored`` is 1, your threads probably don't share any
-state --- the engine saw no conflicts and skipped everything. This is a sign
+state --- or, if the code under test lives in an installed package under
+``site-packages``, you may need ``trace_packages=["your_pkg"]`` so frontrun
+traces it --- the engine saw no conflicts and skipped everything. This is a sign
 that either the test is trivially correct or the shared state is not being
 accessed in a way the tracer can see (e.g. through a C extension).
 
@@ -428,7 +430,7 @@ wrappers that handle this automatically.
 
    result = django_dpor(
        setup=_State,
-       threads=[thread_a, thread_b],
+       workers=[thread_a, thread_b],  # or workers=fn, count=2 (threads= also accepted)
        invariant=lambda s: s.login_count == 2,
        lock_timeout=500,  # optional, milliseconds
    )
@@ -460,7 +462,7 @@ All extra keyword arguments are forwarded to the DPOR engine (not
    result = sqlalchemy_dpor(
        engine=engine,
        setup=_State,
-       threads=[thread_a, thread_b],
+       workers=[thread_a, thread_b],  # or workers=fn, count=2 (threads= also accepted)
        invariant=lambda s: _read_count() == 2,
        lock_timeout=500,  # optional, milliseconds
    )
@@ -493,8 +495,9 @@ Async usage
 ~~~~~~~~~~~
 
 The same ``django_dpor`` and ``sqlalchemy_dpor`` functions also support
-async code.  Pass ``tasks=`` instead of ``threads=`` and ``await`` the
-result:
+async code.  Pass async callables to ``workers=`` (auto-detected just like
+:func:`frontrun.explore`, with optional ``count=``) or pass explicit
+``tasks=``, and ``await`` the result:
 
 .. code-block:: python
 
@@ -502,7 +505,7 @@ result:
 
    result = await django_dpor(
        setup=_State,
-       tasks=[task_a, task_b],
+       workers=[task_a, task_b],  # or tasks=[task_a, task_b]
        invariant=lambda s: s.login_count == 2,
        lock_timeout=500,
    )
@@ -515,7 +518,7 @@ result:
    result = await sqlalchemy_dpor(
        engine=async_engine,
        setup=_State,
-       tasks=[task_a, task_b],
+       workers=[task_a, task_b],  # or tasks=[task_a, task_b]
        invariant=lambda s: _read_count() == 2,
        lock_timeout=500,
    )

@@ -257,11 +257,12 @@ def test_to_interleaving_result_ok_maps_exhausted() -> None:
 
 
 def test_interleaving_result_defaults_leave_new_fields_unset() -> None:
-    # Thread-mode constructors don't pass the new fields; defaults must apply.
+    # Default construction fails closed on coverage (exhausted=False) and leaves
+    # process-only failure_kind unset.
     from frontrun.common import InterleavingResult
 
     ir = InterleavingResult(property_holds=True)
-    assert ir.exhausted is None
+    assert ir.exhausted is False
     assert ir.failure_kind is None
 
 

@@ -359,6 +359,7 @@ def test_explore_static_overloads_for_sync_and_async(tmp_path):
     snippet = tmp_path / "check_explore_types.py"
     snippet.write_text(
         """\
+import asyncio
 from collections.abc import Coroutine
 from typing import Any, assert_type
 
@@ -373,6 +374,9 @@ class Counter:
     def increment(self) -> None:
         self.value += 1
 
+    def get_val(self) -> int:
+        return self.value
+
 
 class AsyncCounter:
     def __init__(self) -> None:
@@ -380,6 +384,10 @@ class AsyncCounter:
 
     async def increment(self) -> None:
         self.value += 1
+
+
+def any_returning(c: Counter) -> Any:
+    return c.value
 
 
 def check_sync() -> None:
@@ -398,6 +406,30 @@ def check_sync() -> None:
     )
     assert_type(r2, InterleavingResult)
 
+    r3 = frontrun.explore(
+        setup=Counter,
+        workers=[lambda c: c.get_val()],
+        invariant=lambda c: c.value == 0,
+    )
+    assert_type(r3, InterleavingResult)
+
+    r4 = frontrun.explore(
+        setup=Counter,
+        workers=any_returning,
+        count=2,
+        invariant=lambda c: c.value == 2,
+    )
+    assert_type(r4, InterleavingResult)
+
+    r5 = frontrun.explore(
+        setup=Counter,
+        workers=Counter.increment,
+        count=2,
+        invariant=lambda c: c.value == 2,
+        execution="process",
+    )
+    assert_type(r5, InterleavingResult)
+
 
 async def check_async() -> None:
     c1 = frontrun.explore(
@@ -406,17 +438,15 @@ async def check_async() -> None:
         count=2,
         invariant=lambda c: c.value == 2,
     )
-    assert_type(c1, Coroutine[Any, Any, InterleavingResult])
-    r1 = await c1
+    r1 = await assert_type(c1, Coroutine[Any, Any, InterleavingResult])
     assert_type(r1, InterleavingResult)
 
     c2 = frontrun.explore(
         setup=AsyncCounter,
-        workers=[AsyncCounter.increment, AsyncCounter.increment],
+        workers=[AsyncCounter.increment, lambda c: asyncio.sleep(0)],
         invariant=lambda c: c.value == 2,
     )
-    assert_type(c2, Coroutine[Any, Any, InterleavingResult])
-    r2 = await c2
+    r2 = await assert_type(c2, Coroutine[Any, Any, InterleavingResult])
     assert_type(r2, InterleavingResult)
 """,
         encoding="utf-8",

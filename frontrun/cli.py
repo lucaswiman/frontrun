@@ -31,6 +31,8 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+from frontrun.common import FrontrunEnvironmentWarning
+
 # Environment variable that signals frontrun is active
 FRONTRUN_ACTIVE_ENV = "FRONTRUN_ACTIVE"
 
@@ -285,16 +287,26 @@ def require_active(caller: str) -> None:
         raise RuntimeError(msg)
 
 
+# Emit the unpatched-environment advisory at most once per process so
+# test suites running dozens of explorations are not spammed on every call.
+_unpatched_env_warned: bool = False
+
+
 def warn_if_unpatched_env(caller: str) -> None:
-    """Warn if running without initial lock patching or the ``frontrun`` CLI.
+    """Warn once per process if running without initial lock patching or the ``frontrun`` CLI.
 
     Pure-Python threading exploration works without the CLI via scoped
     in-place stdlib method patching and opcode-level interception of raw C
     locks, so we proceed rather than skipping or raising.  Emits a
-    ``UserWarning`` recommending ``pytest --frontrun-patch-locks`` or
-    ``frontrun pytest`` for best compatibility with pre-imported libraries
-    and C-level I/O interception.
+    :class:`FrontrunEnvironmentWarning` (a :class:`UserWarning` subclass)
+    recommending ``pytest --frontrun-patch-locks`` or ``frontrun pytest``
+    for best compatibility with pre-imported libraries and C-level I/O
+    interception.
     """
+    global _unpatched_env_warned
+    if _unpatched_env_warned:
+        return
+
     if is_active():
         return
 
@@ -302,6 +314,8 @@ def warn_if_unpatched_env(caller: str) -> None:
 
     if is_patched():
         return
+
+    _unpatched_env_warned = True
 
     # Point the warning at the first caller frame outside the frontrun package.
     stacklevel = 2
@@ -315,8 +329,8 @@ def warn_if_unpatched_env(caller: str) -> None:
         f"{caller}() is running without initial lock patching or C-level I/O interception. "
         "Pure-Python concurrency tests work automatically, but for best compatibility with "
         "pre-imported libraries and C-level I/O run with `pytest --frontrun-patch-locks` "
-        "or `frontrun pytest ...`.",
-        UserWarning,
+        "or `frontrun pytest ...` (emitted once per process; filter FrontrunEnvironmentWarning to silence).",
+        FrontrunEnvironmentWarning,
         stacklevel=stacklevel,
     )
 

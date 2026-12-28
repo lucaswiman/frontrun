@@ -82,9 +82,11 @@ running under the ``frontrun`` CLI**:
 
 Pure-Python ``frontrun.explore()`` and ``frontrun.explore_random()`` tests run
 directly under plain ``pytest`` via scoped in-place stdlib method patching and
-opcode-level interception of raw C locks, emitting a ``UserWarning``
-recommending ``pytest --frontrun-patch-locks`` or ``frontrun pytest ...`` for
-pre-imported third-party libraries and C-level I/O interception.
+opcode-level interception of raw C locks, emitting a once-per-process
+:class:`~frontrun.FrontrunEnvironmentWarning` (a ``UserWarning`` subclass,
+filterable with ``ignore::frontrun.FrontrunEnvironmentWarning``) recommending
+``pytest --frontrun-patch-locks`` or ``frontrun pytest ...`` for pre-imported
+third-party libraries and C-level I/O interception.
 
 AI Coding Agent Skill
 ---------------------

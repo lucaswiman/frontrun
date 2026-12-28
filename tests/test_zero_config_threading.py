@@ -167,7 +167,7 @@ class TestPlainPythonAndPytestZeroConfig:
                         preemption_bound=None,
                     )
                     result.assert_holds()
-                    assert result.exhausted is not False
+                    assert result.exhausted is True
                     assert result.num_explored == 2
 
                 def test_after_explore_threading_still_unpatched():
@@ -295,7 +295,7 @@ class TestOpcodeInterceptionOfRawCLocks:
             detect_io=False,
         )
         result.assert_holds()
-        assert result.exhausted is not False
+        assert result.exhausted is True
         assert result.num_explored >= 1
 
     def test_raw_lock_order_reversal_explored_and_replayed(self) -> None:
@@ -385,7 +385,7 @@ class TestOpcodeInterceptionOfRawCLocks:
             detect_io=False,
         )
         result.assert_holds()
-        assert result.exhausted is not False
+        assert result.exhausted is True
         assert result.num_explored >= 1
 
     def test_raw_rlock_reentrant_and_contended(self) -> None:
@@ -408,7 +408,7 @@ class TestOpcodeInterceptionOfRawCLocks:
             detect_io=False,
         )
         result.assert_holds()
-        assert result.exhausted is not False
+        assert result.exhausted is True
         assert result.num_explored >= 1
 
     def test_raw_lock_with_random_strategy(self) -> None:
@@ -460,7 +460,7 @@ class TestOpcodeInterceptionOfRawCLocks:
             detect_io=False,
         )
         result.assert_holds()
-        assert result.exhausted is not False
+        assert result.exhausted is True
         assert result.num_explored == 2
 
     def test_raw_lock_trylock_explored(self) -> None:
@@ -564,7 +564,7 @@ class TestOpcodeInterceptionOfRawCLocks:
             deadlock_timeout=3.0,
         )
         result.assert_holds()
-        assert result.exhausted is not False
+        assert result.exhausted is True
 
 
 class TestInPlaceStdlibPrimitivePatching:
@@ -594,7 +594,7 @@ class TestInPlaceStdlibPrimitivePatching:
             deadlock_timeout=3.0,
         )
         result.assert_holds()
-        assert result.exhausted is not False
+        assert result.exhausted is True
         assert result.num_explored >= 1
 
     def test_preexisting_real_semaphore_and_bounded_semaphore(self) -> None:
@@ -618,7 +618,7 @@ class TestInPlaceStdlibPrimitivePatching:
             deadlock_timeout=3.0,
         )
         result.assert_holds()
-        assert result.exhausted is not False
+        assert result.exhausted is True
         assert result.num_explored >= 1
 
         # Over-release still raises ValueError on BoundedSemaphore
@@ -655,7 +655,7 @@ class TestInPlaceStdlibPrimitivePatching:
             deadlock_timeout=3.0,
         )
         result.assert_holds()
-        assert result.exhausted is not False
+        assert result.exhausted is True
         assert result.num_explored >= 1
 
     def test_preexisting_real_queue_and_lifo_subclass(self) -> None:
@@ -688,7 +688,7 @@ class TestInPlaceStdlibPrimitivePatching:
             deadlock_timeout=3.0,
         )
         result.assert_holds()
-        assert result.exhausted is not False
+        assert result.exhausted is True
         assert result.num_explored >= 1
 
     def test_cooperative_queue_exposes_underlying_queue_attribute(self) -> None:

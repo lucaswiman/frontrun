@@ -6,7 +6,7 @@ Deterministic concurrency testing for Python.
 pip install frontrun
 ```
 
-Frontrun runs your concurrent code under a scheduler it controls, explores the ways threads (or asyncio tasks, or OS processes) can interleave, and — when an interleaving breaks your invariant — hands you a deterministic, replayable counterexample plus a causal explanation of exactly which operations conflicted. Races either reproduce every time or are absent within the explored granularity and bounds (default `preemption_bound=2`; pass `preemption_bound=None` for unbounded coverage over modeled accesses, checking `result.exhausted is not False` in thread/async mode or `result.exhausted is True` in `execution="process"` mode): no `sleep()` tuning, no stress loops, no flaky retries. In the spirit of Rust's [loom](https://github.com/tokio-rs/loom), for Python.
+Frontrun runs your concurrent code under a scheduler it controls, explores the ways threads (or asyncio tasks, or OS processes) can interleave, and — when an interleaving breaks your invariant — hands you a deterministic, replayable counterexample plus a causal explanation of exactly which operations conflicted. Races either reproduce every time or do not exist within the explored bounds — no `sleep()` tuning, no stress loops, no flaky retries. In the spirit of Rust's [loom](https://github.com/tokio-rs/loom), for Python.
 
 ## Sixty seconds: find a race and prove it
 
@@ -60,7 +60,9 @@ Race condition found after 2 interleavings.
 
 Behind that output: frontrun detected the shared-memory accesses at the bytecode level, used DPOR (dynamic partial order reduction, powered by a Rust engine with vector clocks), stopped on the first failing interleaving (execution 2 of 6 total; with `stop_on_first=False` and `preemption_bound=None`, DPOR explores 4 distinct traces out of 6, or 6 under the default `preemption_bound=2`), and replayed the counterexample schedule 10 more times to confirm it reproduces deterministically. For a detailed walkthrough of how this works, see the [DPOR algorithm documentation](docs/dpor.rst).
 
-> **Tip:** Plain `pytest` and `python` work out of the box for pure-Python concurrency tests (frontrun emits a compatibility warning reminding you of the stronger modes). For pre-imported third-party libraries that hold locks inside untraced code, pass `pytest --frontrun-patch-locks`; for C-level I/O interception (Postgres/libpq, SQLite, Redis C clients), run `frontrun pytest test_counter.py`.
+> **Coverage & bounds:** By default, DPOR explores up to `preemption_bound=2` preemptions per execution — enough to catch almost all real bugs quickly. Pass `preemption_bound=None` for unbounded coverage over all modeled accesses and check `result.exhausted is True` (reported consistently as a `bool` across thread, async, marker, and cross-process modes).
+>
+> **Tip:** Plain `pytest` and `python` work out of the box for pure-Python concurrency tests (frontrun emits a once-per-process `FrontrunEnvironmentWarning`, a `UserWarning` subclass, reminding you of the stronger modes). For pre-imported third-party libraries that hold locks inside untraced code, pass `pytest --frontrun-patch-locks`; for C-level I/O interception (Postgres/libpq, SQLite, Redis C clients), run `frontrun pytest test_counter.py`.
 
 ## Use with AI Coding Agents (Skill)
 
@@ -264,6 +266,37 @@ Both the bytecode explorer and DPOR automatically detect socket and file I/O ope
 
 Resource identity is derived from the socket's peer address (`host:port`) or the file's resolved path — two threads hitting the same endpoint or file conflict; different endpoints are independent.
 
+### ORM & Database Helpers (`frontrun.contrib`)
+
+For Django and SQLAlchemy tests, `frontrun.contrib` handles per-worker database connection setup/teardown, stale connection cleanup between executions, and PostgreSQL `SET lock_timeout` injection automatically (accepting `workers=` + optional `count=`, or explicit `threads=` / `tasks=`):
+
+```python
+from frontrun.contrib.django import django_dpor
+from frontrun.contrib.sqlalchemy import get_connection, sqlalchemy_dpor
+
+# Django (sync or async — auto-detected from workers)
+result = django_dpor(
+    setup=State,
+    workers=[worker_a, worker_b],
+    invariant=lambda s: s.balance == 200,
+    lock_timeout=500,  # milliseconds; prevents C-level row-lock hangs
+)
+result.assert_holds()
+
+# SQLAlchemy (sync or async; use get_connection() / get_async_connection() inside workers)
+result = sqlalchemy_dpor(
+    engine=engine,
+    setup=State,
+    workers=worker_fn,
+    count=2,
+    invariant=lambda s: read_count() == 2,
+    lock_timeout=500,
+)
+result.assert_holds()
+```
+
+See the [ORM helpers section of the DPOR guide](docs/dpor_guide.rst) for full sync and async examples.
+
 ### Redis Key-Level Conflict Detection
 
 DPOR goes beyond coarse socket-level detection for Redis: it intercepts `execute_command()` on redis-py clients, classifies each command as a read or write on specific keys, and reports per-key resource IDs to the engine. Two threads operating on different Redis keys are independent; only operations on the same key (with at least one write) trigger interleaving exploration.
@@ -461,11 +494,11 @@ result = frontrun.explore(
     setup=make_state,
     workers=[thread_a, thread_b],
     invariant=check_invariant,
-    trace_packages=["mylib", "mylib.*", "django_filters", "django_filters.*"],
+    trace_packages=["mylib", "django_filters"],
 )
 ```
 
-Patterns use [`fnmatch`](https://docs.python.org/3/library/fnmatch.html) syntax and are matched against dotted module names (e.g. `django_filters.views`; include both `"mylib"` and `"mylib.*"` to cover `__init__.py`). Thread and async exploration entry points (`explore`, `explore_random`, and their async variants) accept this parameter; `execution="process"` rejects `trace_packages=`. See [trace filtering docs](docs/trace_filtering.rst) for details.
+Plain dotted package names (no glob characters) match both the package itself (`__init__.py`) and all submodules (`mylib.*`) without matching sibling prefixes like `mylib_other`. Patterns containing [`fnmatch`](https://docs.python.org/3/library/fnmatch.html) wildcards (`*`, `?`, `[`) use exact fnmatch matching (e.g. `"django_*"`, `"mylib.*"`). Thread and async exploration entry points (`explore`, `explore_random`, and their async variants) accept this parameter; `execution="process"` rejects `trace_packages=`. See [trace filtering docs](docs/trace_filtering.rst) for details.
 
 ## Async Support
 
@@ -591,7 +624,9 @@ pytest --no-frontrun-patch-locks   # explicitly disable lock patching even under
 
 Pure-Python `frontrun.explore()` and `frontrun.explore_random()` tests run
 directly under plain `pytest` via scoped in-place stdlib method patching and
-opcode-level interception of raw C locks, emitting a `UserWarning` recommending
+opcode-level interception of raw C locks, emitting a once-per-process
+`FrontrunEnvironmentWarning` (a `UserWarning` subclass, filterable with
+`ignore::frontrun.FrontrunEnvironmentWarning`) recommending
 `pytest --frontrun-patch-locks` or `frontrun pytest ...` when initial patching
 is not enabled.
 
