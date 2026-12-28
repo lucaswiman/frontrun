@@ -5,12 +5,12 @@
     <meta name="color-scheme" content="light dark"><link rel="index" title="Index" href="../../genindex.html"><link rel="search" title="Search" href="../../search.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/_modules/frontrun/_tracing.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>frontrun._tracing - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>frontrun._tracing - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=55531714" />
     
     
 
@@ -162,7 +162,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="../../index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="../../index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -183,7 +183,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="../../index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="../../search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -201,7 +201,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -246,7 +246,7 @@
           <h1>Source code for frontrun._tracing</h1><div class="highlight"><pre>
 <span></span><span class="sd">"""Shared file-filtering logic for bytecode tracing.</span>
 
-<span class="sd">Both ``bytecode.py`` (random exploration) and ``dpor.py`` (systematic DPOR)</span>
+<span class="sd">Both ``bytecode.py`` (random exploration) and ``_dpor_runtime`` (systematic DPOR)</span>
 <span class="sd">need to distinguish user code from library/stdlib code.  This module</span>
 <span class="sd">provides a single implementation so the filtering rules stay in sync.</span>
 
@@ -267,8 +267,32 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Generator</span><span class="p">,</span> <span class="n">Sequence</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">contextlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">contextmanager</span>
 
-<span class="c1"># Directories to never trace into (stdlib, site-packages)</span>
-<span class="n">_SKIP_DIRS</span><span class="p">:</span> <span class="nb">frozenset</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">(</span><span class="n">p</span> <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">path</span> <span class="k">if</span> <span class="s2">"lib/python"</span> <span class="ow">in</span> <span class="n">p</span> <span class="ow">or</span> <span class="s2">"site-packages"</span> <span class="ow">in</span> <span class="n">p</span><span class="p">)</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._real_threading</span><span class="w"> </span><span class="kn">import</span> <span class="n">lock</span> <span class="k">as</span> <span class="n">real_lock</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_skip_sys_path</span><span class="p">(</span><span class="n">entry</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">entry</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="n">norm</span> <span class="o">=</span> <span class="n">entry</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s2">"</span><span class="se">\\</span><span class="s2">"</span><span class="p">,</span> <span class="s2">"/"</span><span class="p">)</span>
+    <span class="k">return</span> <span class="p">(</span>
+        <span class="s2">"lib/python"</span> <span class="ow">in</span> <span class="n">norm</span>
+        <span class="ow">or</span> <span class="s2">"lib64/python"</span> <span class="ow">in</span> <span class="n">norm</span>
+        <span class="ow">or</span> <span class="s2">"site-packages"</span> <span class="ow">in</span> <span class="n">norm</span>
+        <span class="ow">or</span> <span class="s2">"/Lib"</span> <span class="ow">in</span> <span class="n">norm</span>
+        <span class="ow">or</span> <span class="n">norm</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s2">"/Lib"</span><span class="p">)</span>
+    <span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_normalize_dir_prefix</span><span class="p">(</span><span class="n">entry</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+    <span class="k">return</span> <span class="n">entry</span> <span class="k">if</span> <span class="n">entry</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">sep</span><span class="p">)</span> <span class="k">else</span> <span class="n">entry</span> <span class="o">+</span> <span class="n">os</span><span class="o">.</span><span class="n">sep</span>
+
+
+<span class="c1"># Directories to never trace into (stdlib, site-packages), pre-sorted longest-first</span>
+<span class="c1"># with trailing os.sep so prefix checks cannot match sibling directories</span>
+<span class="c1"># (e.g. ".../site-packages_extra").</span>
+<span class="n">_SKIP_DIRS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span>
+    <span class="nb">sorted</span><span class="p">({</span><span class="n">_normalize_dir_prefix</span><span class="p">(</span><span class="n">p</span><span class="p">)</span> <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">path</span> <span class="k">if</span> <span class="n">_is_skip_sys_path</span><span class="p">(</span><span class="n">p</span><span class="p">)},</span> <span class="n">key</span><span class="o">=</span><span class="nb">len</span><span class="p">,</span> <span class="n">reverse</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="p">)</span>
 
 <span class="n">_THREADING_FILE</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="vm">__file__</span>
 
@@ -280,6 +304,13 @@
 <span class="n">_CPYTHON_ABI_RE</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span><span class="sa">r</span><span class="s2">"\.cpython-\d+[^.]*"</span><span class="p">)</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_dir_prefix_matches</span><span class="p">(</span><span class="n">filename</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">skip_dir</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return True if *filename* is *skip_dir* or a path inside *skip_dir*."""</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">filename</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="n">skip_dir</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="k">return</span> <span class="n">skip_dir</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">sep</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">len</span><span class="p">(</span><span class="n">filename</span><span class="p">)</span> <span class="o">==</span> <span class="nb">len</span><span class="p">(</span><span class="n">skip_dir</span><span class="p">)</span> <span class="ow">or</span> <span class="n">filename</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="n">skip_dir</span><span class="p">)]</span> <span class="o">==</span> <span class="n">os</span><span class="o">.</span><span class="n">sep</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">_filename_to_module</span><span class="p">(</span><span class="n">filename</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Convert a filename to a dotted module name, or None if not determinable.</span>
 
@@ -287,29 +318,30 @@
 <span class="sd">    path separators to dots.  Returns ``None`` for non-``.py`` files or</span>
 <span class="sd">    files outside site-packages.</span>
 <span class="sd">    """</span>
-    <span class="c1"># Longest prefix wins: on stock layouts a stdlib dir and its site-packages</span>
-    <span class="c1"># child are both in _SKIP_DIRS, so a file can match two prefixes.  Sorting</span>
-    <span class="c1"># by length (descending) makes the mapping deterministic and picks the most</span>
-    <span class="c1"># specific package name — iterating the frozenset directly would depend on</span>
-    <span class="c1"># PYTHONHASHSEED and silently break trace_packages filtering run-to-run.</span>
-    <span class="k">for</span> <span class="n">skip_dir</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">_SKIP_DIRS</span><span class="p">,</span> <span class="n">key</span><span class="o">=</span><span class="nb">len</span><span class="p">,</span> <span class="n">reverse</span><span class="o">=</span><span class="kc">True</span><span class="p">):</span>
-        <span class="k">if</span> <span class="n">filename</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="n">skip_dir</span><span class="p">):</span>
-            <span class="n">rel</span> <span class="o">=</span> <span class="n">filename</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="n">skip_dir</span><span class="p">)</span> <span class="p">:]</span>
-            <span class="k">if</span> <span class="n">rel</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">sep</span><span class="p">):</span>
-                <span class="n">rel</span> <span class="o">=</span> <span class="n">rel</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span>
-            <span class="k">if</span> <span class="n">rel</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">sep</span> <span class="o">+</span> <span class="s2">"__init__.py"</span><span class="p">):</span>
-                <span class="n">rel</span> <span class="o">=</span> <span class="n">rel</span><span class="p">[:</span> <span class="o">-</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">sep</span><span class="p">)</span> <span class="o">+</span> <span class="nb">len</span><span class="p">(</span><span class="s2">"__init__.py"</span><span class="p">))]</span>
-            <span class="k">elif</span> <span class="n">rel</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s2">".py"</span><span class="p">):</span>
-                <span class="n">rel</span> <span class="o">=</span> <span class="n">rel</span><span class="p">[:</span><span class="o">-</span><span class="mi">3</span><span class="p">]</span>
-            <span class="k">else</span><span class="p">:</span>
-                <span class="c1"># C extension: strip ABI tag + final extension</span>
-                <span class="c1"># e.g. "_sqlite3.cpython-314-x86_64-linux-gnu.so" -&gt; "_sqlite3"</span>
-                <span class="n">rel</span> <span class="o">=</span> <span class="n">_CPYTHON_ABI_RE</span><span class="o">.</span><span class="n">sub</span><span class="p">(</span><span class="s2">""</span><span class="p">,</span> <span class="n">rel</span><span class="p">)</span>
-                <span class="n">dot</span> <span class="o">=</span> <span class="n">rel</span><span class="o">.</span><span class="n">rfind</span><span class="p">(</span><span class="s2">"."</span><span class="p">)</span>
-                <span class="k">if</span> <span class="n">dot</span> <span class="o">!=</span> <span class="o">-</span><span class="mi">1</span><span class="p">:</span>
-                    <span class="n">rel</span> <span class="o">=</span> <span class="n">rel</span><span class="p">[:</span><span class="n">dot</span><span class="p">]</span>
-            <span class="k">return</span> <span class="n">rel</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">sep</span><span class="p">,</span> <span class="s2">"."</span><span class="p">)</span>
-    <span class="k">return</span> <span class="kc">None</span>
+    <span class="c1"># Always select the longest matching skip_dir (even if _SKIP_DIRS is</span>
+    <span class="c1"># monkeypatched in unsorted order) so a site-packages child beats its</span>
+    <span class="c1"># parent stdlib directory deterministically.</span>
+    <span class="n">best_dir</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="k">for</span> <span class="n">skip_dir</span> <span class="ow">in</span> <span class="n">_SKIP_DIRS</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">_dir_prefix_matches</span><span class="p">(</span><span class="n">filename</span><span class="p">,</span> <span class="n">skip_dir</span><span class="p">)</span> <span class="ow">and</span> <span class="p">(</span><span class="n">best_dir</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="nb">len</span><span class="p">(</span><span class="n">skip_dir</span><span class="p">)</span> <span class="o">&gt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">best_dir</span><span class="p">)):</span>
+            <span class="n">best_dir</span> <span class="o">=</span> <span class="n">skip_dir</span>
+    <span class="k">if</span> <span class="n">best_dir</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="n">rel</span> <span class="o">=</span> <span class="n">filename</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="n">best_dir</span><span class="p">)</span> <span class="p">:]</span>
+    <span class="k">if</span> <span class="n">rel</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">sep</span><span class="p">):</span>
+        <span class="n">rel</span> <span class="o">=</span> <span class="n">rel</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span>
+    <span class="k">if</span> <span class="n">rel</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">sep</span> <span class="o">+</span> <span class="s2">"__init__.py"</span><span class="p">):</span>
+        <span class="n">rel</span> <span class="o">=</span> <span class="n">rel</span><span class="p">[:</span> <span class="o">-</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">sep</span><span class="p">)</span> <span class="o">+</span> <span class="nb">len</span><span class="p">(</span><span class="s2">"__init__.py"</span><span class="p">))]</span>
+    <span class="k">elif</span> <span class="n">rel</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s2">".py"</span><span class="p">):</span>
+        <span class="n">rel</span> <span class="o">=</span> <span class="n">rel</span><span class="p">[:</span><span class="o">-</span><span class="mi">3</span><span class="p">]</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="c1"># C extension: strip ABI tag + final extension</span>
+        <span class="c1"># e.g. "_sqlite3.cpython-314-x86_64-linux-gnu.so" -&gt; "_sqlite3"</span>
+        <span class="n">rel</span> <span class="o">=</span> <span class="n">_CPYTHON_ABI_RE</span><span class="o">.</span><span class="n">sub</span><span class="p">(</span><span class="s2">""</span><span class="p">,</span> <span class="n">rel</span><span class="p">)</span>
+        <span class="n">dot</span> <span class="o">=</span> <span class="n">rel</span><span class="o">.</span><span class="n">rfind</span><span class="p">(</span><span class="s2">"."</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">dot</span> <span class="o">!=</span> <span class="o">-</span><span class="mi">1</span><span class="p">:</span>
+            <span class="n">rel</span> <span class="o">=</span> <span class="n">rel</span><span class="p">[:</span><span class="n">dot</span><span class="p">]</span>
+    <span class="k">return</span> <span class="n">rel</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">sep</span><span class="p">,</span> <span class="s2">"."</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="TraceFilter">
@@ -342,11 +374,21 @@
             <span class="bp">self</span><span class="o">.</span><span class="n">_pattern</span><span class="p">:</span> <span class="n">re</span><span class="o">.</span><span class="n">Pattern</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span><span class="n">combined</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_pattern</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_cache</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">bool</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
 
 <div class="viewcode-block" id="TraceFilter.should_trace_file">
 <a class="viewcode-back" href="../../trace_filtering.html#frontrun._tracing.TraceFilter.should_trace_file">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">should_trace_file</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">filename</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Check whether *filename* should be traced."""</span>
+        <span class="n">cached</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cache</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">filename</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">cached</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">cached</span>
+        <span class="n">result</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_should_trace_file_uncached</span><span class="p">(</span><span class="n">filename</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_cache</span><span class="p">[</span><span class="n">filename</span><span class="p">]</span> <span class="o">=</span> <span class="n">result</span>
+        <span class="k">return</span> <span class="n">result</span></div>
+
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_should_trace_file_uncached</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">filename</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
         <span class="k">if</span> <span class="n">filename</span> <span class="o">==</span> <span class="n">_THREADING_FILE</span><span class="p">:</span>
             <span class="k">return</span> <span class="kc">False</span>
         <span class="k">if</span> <span class="n">filename</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"&lt;frozen"</span><span class="p">):</span>
@@ -355,11 +397,7 @@
             <span class="k">return</span> <span class="kc">False</span>
 
         <span class="c1"># Check against skip dirs (stdlib / site-packages)</span>
-        <span class="n">in_skip_dir</span> <span class="o">=</span> <span class="kc">False</span>
-        <span class="k">for</span> <span class="n">skip_dir</span> <span class="ow">in</span> <span class="n">_SKIP_DIRS</span><span class="p">:</span>
-            <span class="k">if</span> <span class="n">filename</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="n">skip_dir</span><span class="p">):</span>
-                <span class="n">in_skip_dir</span> <span class="o">=</span> <span class="kc">True</span>
-                <span class="k">break</span>
+        <span class="n">in_skip_dir</span> <span class="o">=</span> <span class="nb">any</span><span class="p">(</span><span class="n">_dir_prefix_matches</span><span class="p">(</span><span class="n">filename</span><span class="p">,</span> <span class="n">skip_dir</span><span class="p">)</span> <span class="k">for</span> <span class="n">skip_dir</span> <span class="ow">in</span> <span class="n">_SKIP_DIRS</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="ow">not</span> <span class="n">in_skip_dir</span><span class="p">:</span>
             <span class="k">return</span> <span class="kc">True</span>  <span class="c1"># user code — always trace</span>
@@ -371,7 +409,6 @@
                 <span class="k">return</span> <span class="kc">True</span>
 
         <span class="k">return</span> <span class="kc">False</span></div>
-</div>
 
 
 
@@ -386,8 +423,9 @@
 <span class="c1"># always sets and clears the filter outside the worker-thread window, so</span>
 <span class="c1"># there is no concurrent mutation.</span>
 
-<span class="n">_active_filter_lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
+<span class="n">_active_filter_lock</span> <span class="o">=</span> <span class="n">real_lock</span><span class="p">()</span>
 <span class="n">_active_filter</span><span class="p">:</span> <span class="n">TraceFilter</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+<span class="n">_active_filter_stack</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">object</span><span class="p">,</span> <span class="n">TraceFilter</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[]</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">set_active_trace_filter</span><span class="p">(</span><span class="n">filt</span><span class="p">:</span> <span class="n">TraceFilter</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
@@ -402,19 +440,29 @@
 
 <span class="k">def</span><span class="w"> </span><span class="nf">get_active_trace_filter</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="n">TraceFilter</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Return the currently active trace filter."""</span>
+    <span class="k">if</span> <span class="n">_active_filter_stack</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">_active_filter_stack</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">][</span><span class="mi">1</span><span class="p">]</span>
     <span class="k">return</span> <span class="n">_active_filter</span> <span class="ow">or</span> <span class="n">_DEFAULT_FILTER</span>
 
 
 <span class="nd">@contextmanager</span>
 <span class="k">def</span><span class="w"> </span><span class="nf">trace_filter_scope</span><span class="p">(</span><span class="n">trace_packages</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Generator</span><span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">]:</span>
-<span class="w">    </span><span class="sd">"""Temporarily override the process-wide filter, preserving its caller's filter."""</span>
-    <span class="n">previous</span> <span class="o">=</span> <span class="n">get_active_trace_filter</span><span class="p">()</span>
-    <span class="k">if</span> <span class="n">trace_packages</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">set_active_trace_filter</span><span class="p">(</span><span class="n">TraceFilter</span><span class="p">(</span><span class="n">trace_packages</span><span class="p">))</span>
+<span class="w">    </span><span class="sd">"""Temporarily override the process-wide filter without leaking on overlapping exit."""</span>
+    <span class="k">if</span> <span class="n">trace_packages</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">yield</span>
+        <span class="k">return</span>
+    <span class="n">token</span> <span class="o">=</span> <span class="nb">object</span><span class="p">()</span>
+    <span class="n">filt</span> <span class="o">=</span> <span class="n">TraceFilter</span><span class="p">(</span><span class="n">trace_packages</span><span class="p">)</span>
+    <span class="k">with</span> <span class="n">_active_filter_lock</span><span class="p">:</span>
+        <span class="n">_active_filter_stack</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">token</span><span class="p">,</span> <span class="n">filt</span><span class="p">))</span>
     <span class="k">try</span><span class="p">:</span>
         <span class="k">yield</span>
     <span class="k">finally</span><span class="p">:</span>
-        <span class="n">set_active_trace_filter</span><span class="p">(</span><span class="n">previous</span><span class="p">)</span>
+        <span class="k">with</span> <span class="n">_active_filter_lock</span><span class="p">:</span>
+            <span class="k">for</span> <span class="n">idx</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">_active_filter_stack</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">):</span>
+                <span class="k">if</span> <span class="n">_active_filter_stack</span><span class="p">[</span><span class="n">idx</span><span class="p">][</span><span class="mi">0</span><span class="p">]</span> <span class="ow">is</span> <span class="n">token</span><span class="p">:</span>
+                    <span class="n">_active_filter_stack</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">idx</span><span class="p">)</span>
+                    <span class="k">break</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">should_trace_file</span><span class="p">(</span><span class="n">filename</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>

@@ -13,12 +13,12 @@
 <link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="Virtual clock: timeout, retry, and TTL races" href="virtual_clock.html"><link rel="prev" title="Redis Conflict Detection – Technical Details" href="redis.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/cross_process.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>Cross-Process Exploration - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>Cross-Process Exploration - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=55531714" />
     
     
 
@@ -170,7 +170,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -191,7 +191,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -209,7 +209,7 @@
 <li class="toctree-l1"><a class="reference internal" href="dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -390,7 +390,7 @@ before workers start. Put the test in a <code class="docutils literal notranslat
         <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">state</span><span class="p">:</span> <span class="n">read</span><span class="p">(</span><span class="n">state</span><span class="p">)</span> <span class="o">==</span> <span class="mi">2</span><span class="p">,</span>
         <span class="n">execution</span><span class="o">=</span><span class="s2">"process"</span><span class="p">,</span>
     <span class="p">)</span>
-    <span class="k">assert</span> <span class="ow">not</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span>        <span class="c1"># lost-update race found across processes</span>
+    <span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span> <span class="ow">is</span> <span class="kc">False</span>        <span class="c1"># lost-update race found across processes</span>
     <span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">counterexample</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
 </pre></div>
 </div>
@@ -409,7 +409,9 @@ nothing extra; a Redis worker needs the <code class="docutils literal notranslat
 </section>
 <section id="explore-processes-the-lower-level-entry">
 <h2><code class="docutils literal notranslate"><span class="pre">explore_processes()</span></code> — the lower-level entry<a class="headerlink" href="#explore-processes-the-lower-level-entry" title="Link to this heading">¶</a></h2>
-<p><a class="reference internal" href="api_reference.html#frontrun.explore_processes" title="frontrun.explore_processes"><code class="xref py py-func docutils literal notranslate"><span class="pre">frontrun.explore_processes()</span></code></a> is the underlying API. Instead of pickled
+<p><a class="reference internal" href="api_reference.html#frontrun.explore_processes" title="frontrun.explore_processes"><code class="xref py py-func docutils literal notranslate"><span class="pre">frontrun.explore_processes()</span></code></a> is the underlying API. It requires
+<code class="docutils literal notranslate"><span class="pre">sqlglot</span></code> (<code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">&quot;frontrun[sql]&quot;</span></code>) even for Redis-only targets,
+because worker bootstrap installs SQL interception. Instead of pickled
 callables, it spawns each worker as a real OS process running a
 <code class="docutils literal notranslate"><span class="pre">&quot;module:callable&quot;</span></code> target under a fresh interpreter, described by a
 <a class="reference internal" href="api_reference.html#frontrun.Subprocess" title="frontrun.Subprocess"><code class="xref py py-class docutils literal notranslate"><span class="pre">frontrun.Subprocess</span></code></a> spec:</p>
@@ -474,15 +476,12 @@ worker startup).  Treat <code class="docutils literal notranslate"><span class="
 <td><p>Human-readable description of the first violation, or <code class="docutils literal notranslate"><span class="pre">None</span></code>.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">failure_kind</span></code></p></td>
-<td><p>One of <code class="docutils literal notranslate"><span class="pre">&quot;invariant&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;worker_error&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;deadlock&quot;</span></code>,
-<code class="docutils literal notranslate"><span class="pre">&quot;timeout&quot;</span></code> (the scheduler’s <code class="docutils literal notranslate"><span class="pre">deadlock_timeout</span></code> expired — a worker
-blocked outside frontrun’s model or a statement outran the budget, so
-the schedule was never driven to completion), <code class="docutils literal notranslate"><span class="pre">&quot;nondeterministic&quot;</span></code>,
-<code class="docutils literal notranslate"><span class="pre">&quot;step_limit&quot;</span></code> (a run exceeded the exhaustive coordinator’s
-per-run scheduling-point bound), <code class="docutils literal notranslate"><span class="pre">&quot;branch_limit&quot;</span></code> (an execution
-exceeded the DPOR strategy’s <code class="docutils literal notranslate"><span class="pre">max_branches</span></code> scheduling points and was
-truncated — the reported schedule is the truncated prefix, not a
-verified counterexample), or <code class="docutils literal notranslate"><span class="pre">None</span></code>.</p></td>
+<td><p>One of <code class="docutils literal notranslate"><span class="pre">&quot;invariant&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;worker_error&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;deadlock&quot;</span></code>, or
+<code class="docutils literal notranslate"><span class="pre">None</span></code>. Incomplete executions (scheduler <code class="docutils literal notranslate"><span class="pre">deadlock_timeout</span></code> expiry,
+<code class="docutils literal notranslate"><span class="pre">max_branches</span></code> truncation, and redirected row-lock turns) fail closed
+with <code class="docutils literal notranslate"><span class="pre">ok=None</span></code>, <code class="docutils literal notranslate"><span class="pre">failure_kind=None</span></code>, and <code class="docutils literal notranslate"><span class="pre">failing_schedule=None</span></code>,
+recording the reason in <code class="docutils literal notranslate"><span class="pre">truncation</span></code> instead of returning an
+unverified counterexample.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">failing_schedule</span></code></p></td>
 <td><p>The interleaving (a list of worker ids) that triggered the failure. For
@@ -608,16 +607,16 @@ table-reset helper):</p>
     <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">_state</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>   <span class="c1"># we are looking for the deadlock, not a data race</span>
     <span class="n">stop_on_first</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
 <span class="p">)</span>
-<span class="k">assert</span> <span class="ow">not</span> <span class="n">result</span><span class="o">.</span><span class="n">ok</span>
-<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">failure_kind</span> <span class="o">==</span> <span class="s2">"deadlock"</span>
-<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">failing_schedule</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+<span class="c1"># If physical row-lock contention redirects a turn before the cycle is</span>
+<span class="c1"># reached, the coordinator fails closed immediately with ok=None,</span>
+<span class="c1"># failure_kind=None, failing_schedule=None, and records the observed cycle</span>
+<span class="c1"># in result.truncation because no exact replay schedule exists.</span>
+<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">ok</span> <span class="ow">is</span> <span class="kc">None</span>
+<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">failure_kind</span> <span class="ow">is</span> <span class="kc">None</span>
+<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">failing_schedule</span> <span class="ow">is</span> <span class="kc">None</span>
+<span class="k">assert</span> <span class="s2">"exact replay schedule"</span> <span class="ow">in</span> <span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">truncation</span> <span class="ow">or</span> <span class="s2">""</span><span class="p">)</span>
 </pre></div>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">stop_on_first=False</span></code> matters here: physical row-lock contention can
-redirect an early interleaving before the lock cycle is reached, and with
-<code class="docutils literal notranslate"><span class="pre">stop_on_first=True</span></code> exploration stops at that first (fail-closed,
-<code class="docutils literal notranslate"><span class="pre">failure_kind=&quot;nondeterministic&quot;</span></code>) result. Letting exploration continue
-allows the concrete deadlock cycle to supersede it.</p>
 </section>
 <section id="redis-workers">
 <h2>Redis workers<a class="headerlink" href="#redis-workers" title="Link to this heading">¶</a></h2>
@@ -637,9 +636,10 @@ performs a racy GET/SET, while the coordinator resets and checks the counter:</p
     <span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">failure_kind</span> <span class="o">==</span> <span class="s2">"invariant"</span>
 </pre></div>
 </div>
-<p>Redis exploration requires the <code class="docutils literal notranslate"><span class="pre">redis</span></code> package and a running server (the demo
-workers read <code class="docutils literal notranslate"><span class="pre">FRONTRUN_XPROC_REDIS_URL</span></code>, defaulting to a local instance). The
-atomic variant — Redis <code class="docutils literal notranslate"><span class="pre">INCR</span></code> — has no race, so <code class="docutils literal notranslate"><span class="pre">result.ok</span></code> is <code class="docutils literal notranslate"><span class="pre">True</span></code>.</p>
+<p>Redis exploration requires <code class="docutils literal notranslate"><span class="pre">sqlglot</span></code> (<code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">&quot;frontrun[sql]&quot;</span></code>) plus
+the <code class="docutils literal notranslate"><span class="pre">redis</span></code> package and a running server (the demo workers read
+<code class="docutils literal notranslate"><span class="pre">FRONTRUN_XPROC_REDIS_URL</span></code>, defaulting to a local instance). The atomic
+variant — Redis <code class="docutils literal notranslate"><span class="pre">INCR</span></code> — has no race, so <code class="docutils literal notranslate"><span class="pre">result.ok</span></code> is <code class="docutils literal notranslate"><span class="pre">True</span></code>.</p>
 <p>The ergonomic <code class="docutils literal notranslate"><span class="pre">execution=&quot;process&quot;</span></code> door works against Redis too — the
 <code class="docutils literal notranslate"><span class="pre">setup()</span></code> return value is the picklable handle (here the Redis URL) passed to
 each <code class="docutils literal notranslate"><span class="pre">worker(state)</span></code>:</p>
@@ -664,15 +664,16 @@ each <code class="docutils literal notranslate"><span class="pre">worker(state)<
     <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">url</span><span class="p">:</span> <span class="nb">int</span><span class="p">(</span><span class="n">redis</span><span class="o">.</span><span class="n">Redis</span><span class="o">.</span><span class="n">from_url</span><span class="p">(</span><span class="n">url</span><span class="p">)</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"counter"</span><span class="p">))</span> <span class="o">==</span> <span class="mi">2</span><span class="p">,</span>
     <span class="n">execution</span><span class="o">=</span><span class="s2">"process"</span><span class="p">,</span>
 <span class="p">)</span>
-<span class="k">assert</span> <span class="ow">not</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span>   <span class="c1"># lost update found across processes</span>
+<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span> <span class="ow">is</span> <span class="kc">False</span>   <span class="c1"># lost update found across processes</span>
 </pre></div>
 </div>
 </section>
 <section id="running-the-tests">
 <h2>Running the tests<a class="headerlink" href="#running-the-tests" title="Link to this heading">¶</a></h2>
 <p>Cross-process tests spawn real processes and are marked with the pytest <code class="docutils literal notranslate"><span class="pre">e2e</span></code>
-marker. They run as part of the default suite (<code class="docutils literal notranslate"><span class="pre">make</span> <span class="pre">test-3.14</span></code> applies no
-marker filter); the marker exists so they can also be selected on their own:</p>
+marker. The default fast suite (<code class="docutils literal notranslate"><span class="pre">make</span> <span class="pre">test-3.14</span></code>) excludes them via
+<code class="docutils literal notranslate"><span class="pre">-m</span> <span class="pre">&quot;not</span> <span class="pre">integration</span> <span class="pre">and</span> <span class="pre">not</span> <span class="pre">e2e&quot;</span></code>; run them via the dedicated <code class="docutils literal notranslate"><span class="pre">e2e</span></code> target
+or select the marker directly:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>make<span class="w"> </span>test-e2e-3.14<span class="w">                 </span><span class="c1"># only the cross-process e2e tests, 3.14 venv</span>
 pytest<span class="w"> </span>-m<span class="w"> </span>e2e<span class="w">                      </span><span class="c1"># or select the marker directly</span>
 </pre></div>

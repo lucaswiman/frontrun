@@ -5,12 +5,12 @@
     <meta name="color-scheme" content="light dark"><link rel="index" title="Index" href="../../genindex.html"><link rel="search" title="Search" href="../../search.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/_modules/frontrun/bytecode.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>frontrun.bytecode - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>frontrun.bytecode - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=55531714" />
     
     
 
@@ -162,7 +162,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="../../index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="../../index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -183,7 +183,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="../../index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="../../search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -201,7 +201,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -430,6 +430,8 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">_finished</span> <span class="o">=</span> <span class="kc">False</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_error</span><span class="p">:</span> <span class="ne">Exception</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_threads_done</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_turn_owner</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_turn_owner_os_tid</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">trace_recorder</span> <span class="o">=</span> <span class="n">trace_recorder</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_extend_schedule</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
@@ -461,9 +463,20 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">_blocks_clock_progress</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">thread_id</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_clock_port</span><span class="o">.</span><span class="n">blocks_clock_progress</span><span class="p">(</span><span class="n">thread_id</span><span class="p">)</span>
 
+    <span class="k">def</span><span class="w"> </span><span class="nf">_release_turn_unlocked</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">thread_id</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Advance schedule index once *thread_id* finishes its granted opcode."""</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_turn_owner</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="p">(</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_turn_owner</span> <span class="o">==</span> <span class="n">thread_id</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_turn_owner_os_tid</span> <span class="o">==</span> <span class="n">threading</span><span class="o">.</span><span class="n">get_ident</span><span class="p">()</span>
+        <span class="p">):</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_turn_owner</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_turn_owner_os_tid</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_index</span> <span class="o">+=</span> <span class="mi">1</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
+
     <span class="k">def</span><span class="w"> </span><span class="nf">wait_for_turn</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">thread_id</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Block until it's this thread's turn. Returns False when done."""</span>
         <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_release_turn_unlocked</span><span class="p">(</span><span class="n">thread_id</span><span class="p">)</span>
             <span class="k">while</span> <span class="kc">True</span><span class="p">:</span>
                 <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_finished</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_error</span><span class="p">:</span>
                     <span class="k">return</span> <span class="kc">False</span>
@@ -476,12 +489,16 @@
 
                 <span class="n">scheduled_tid</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="p">[</span><span class="bp">self</span><span class="o">.</span><span class="n">_index</span><span class="p">]</span>
 
-                <span class="k">if</span> <span class="n">scheduled_tid</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_threads_done</span><span class="p">:</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_turn_owner</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">scheduled_tid</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_threads_done</span><span class="p">:</span>
                     <span class="bp">self</span><span class="o">.</span><span class="n">_index</span> <span class="o">+=</span> <span class="mi">1</span>
                     <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
                     <span class="k">continue</span>
 
-                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">virtual_clock</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_deadlines</span><span class="o">.</span><span class="n">is_sleeping</span><span class="p">(</span><span class="n">scheduled_tid</span><span class="p">):</span>
+                <span class="k">if</span> <span class="p">(</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_turn_owner</span> <span class="ow">is</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">virtual_clock</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_deadlines</span><span class="o">.</span><span class="n">is_sleeping</span><span class="p">(</span><span class="n">scheduled_tid</span><span class="p">)</span>
+                <span class="p">):</span>
                     <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">clock_mode</span> <span class="o">==</span> <span class="s2">"explored"</span><span class="p">:</span>
                         <span class="c1"># "Maybe advance": the random schedule picked a</span>
                         <span class="c1"># sleeping thread, so let time pass toward its</span>
@@ -535,9 +552,9 @@
                     <span class="k">if</span> <span class="n">deadline</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                         <span class="bp">self</span><span class="o">.</span><span class="n">_advance_clock_to</span><span class="p">(</span><span class="n">deadline</span><span class="p">)</span>
 
-                <span class="k">if</span> <span class="n">scheduled_tid</span> <span class="o">==</span> <span class="n">thread_id</span><span class="p">:</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">_index</span> <span class="o">+=</span> <span class="mi">1</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_turn_owner</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">scheduled_tid</span> <span class="o">==</span> <span class="n">thread_id</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_turn_owner</span> <span class="o">=</span> <span class="n">thread_id</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_turn_owner_os_tid</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">get_ident</span><span class="p">()</span>
                     <span class="k">return</span> <span class="kc">True</span>
 
                 <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="o">.</span><span class="n">wait</span><span class="p">(</span><span class="n">timeout</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">deadlock_timeout</span><span class="p">):</span>
@@ -560,6 +577,7 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">mark_done</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">thread_id</span><span class="p">:</span> <span class="nb">int</span><span class="p">):</span>
 <span class="w">        </span><span class="sd">"""Mark a thread as finished."""</span>
         <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_release_turn_unlocked</span><span class="p">(</span><span class="n">thread_id</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_threads_done</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">thread_id</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_deadlines</span><span class="o">.</span><span class="n">cancel</span><span class="p">(</span><span class="n">thread_id</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_spin_waiters</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">thread_id</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
@@ -598,6 +616,7 @@
 <span class="sd">        autojumping to the earliest pending deadline directly.</span>
 <span class="sd">        """</span>
         <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_release_turn_unlocked</span><span class="p">(</span><span class="n">thread_id</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">deadline</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="k">if</span> <span class="n">duration</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">virtual_clock</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                     <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="s2">"sleep_until needs either deadline= or duration= (with a virtual clock)"</span><span class="p">)</span>
@@ -817,9 +836,9 @@
         <span class="k">def</span><span class="w"> </span><span class="nf">_on_opcode</span><span class="p">(</span><span class="n">code</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">offset</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">frame</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">tid</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
             <span class="k">if</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">_clock_diagnostics</span><span class="p">:</span>
                 <span class="n">warn_if_captured_time_reference</span><span class="p">(</span><span class="n">frame</span><span class="p">)</span>
+            <span class="n">scheduler</span><span class="o">.</span><span class="n">wait_for_turn</span><span class="p">(</span><span class="n">tid</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">recorder</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="n">recorder</span><span class="o">.</span><span class="n">record_from_opcode</span><span class="p">(</span><span class="n">tid</span><span class="p">,</span> <span class="n">frame</span><span class="p">)</span>
-            <span class="n">scheduler</span><span class="o">.</span><span class="n">wait_for_turn</span><span class="p">(</span><span class="n">tid</span><span class="p">)</span>
             <span class="c1"># Signal "yielded" so make_settrace_callback applies the CPython</span>
             <span class="c1"># 3.11 LocalsToFast workaround (re-reads frame.f_locals to</span>
             <span class="c1"># refresh the snapshot).  wait_for_turn can block this thread while</span>
@@ -1094,7 +1113,7 @@
             <span class="k">raise</span>
         <span class="k">finally</span><span class="p">:</span>
             <span class="k">if</span> <span class="n">_recorded_schedule</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                <span class="n">_recorded_schedule</span><span class="p">[:]</span> <span class="o">=</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">schedule</span>
+                <span class="n">_recorded_schedule</span><span class="p">[:]</span> <span class="o">=</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">schedule</span><span class="p">[:</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">_index</span><span class="p">]</span>
         <span class="c1"># Re-raise DeadlockError so callers (e.g. reproduction logic) can</span>
         <span class="c1"># detect that a deadlock occurred during replay.</span>
         <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">scheduler</span><span class="o">.</span><span class="n">_error</span><span class="p">,</span> <span class="n">DeadlockError</span><span class="p">):</span>
@@ -1322,7 +1341,10 @@
             <span class="p">):</span>
                 <span class="k">return</span> <span class="n">result</span>
 
-            <span class="k">with</span> <span class="n">clock_scope</span><span class="p">(</span><span class="n">attempt_clock</span><span class="p">):</span>
+            <span class="k">with</span> <span class="p">(</span>
+                <span class="n">clock_scope</span><span class="p">(</span><span class="n">attempt_clock</span><span class="p">),</span>
+                <span class="n">instrumentation_scope</span><span class="p">([(</span><span class="n">_patch_sleep</span><span class="p">,</span> <span class="n">unpatch_sleep</span><span class="p">,</span> <span class="n">patch_sleep</span><span class="p">)]),</span>
+            <span class="p">):</span>
                 <span class="n">invariant_failed</span><span class="p">,</span> <span class="n">assertion_msg</span> <span class="o">=</span> <span class="n">check_invariant</span><span class="p">(</span><span class="n">invariant</span><span class="p">,</span> <span class="n">state</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">invariant_failed</span><span class="p">:</span>
                 <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span> <span class="o">=</span> <span class="kc">False</span>
@@ -1332,7 +1354,9 @@
                 <span class="c1"># Replay the counterexample to measure reproducibility</span>
                 <span class="k">if</span> <span class="n">reproduce_on_failure</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
                     <span class="n">successes</span> <span class="o">=</span> <span class="mi">0</span>
+                    <span class="n">attempts_run</span> <span class="o">=</span> <span class="mi">0</span>
                     <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">reproduce_on_failure</span><span class="p">):</span>
+                        <span class="n">attempts_run</span> <span class="o">+=</span> <span class="mi">1</span>
                         <span class="k">try</span><span class="p">:</span>
                             <span class="n">replay_clock</span> <span class="o">=</span> <span class="n">clock_config</span><span class="o">.</span><span class="n">new_clock</span><span class="p">()</span>
                             <span class="n">replay_state</span> <span class="o">=</span> <span class="n">run_with_schedule</span><span class="p">(</span>
@@ -1351,17 +1375,20 @@
                                 <span class="c1"># swallowing frontrun-internal replay-engine bugs.</span>
                                 <span class="n">_worker_errors_as_findings</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
                             <span class="p">)</span>
-                            <span class="k">with</span> <span class="n">clock_scope</span><span class="p">(</span><span class="n">replay_clock</span><span class="p">):</span>
+                            <span class="k">with</span> <span class="p">(</span>
+                                <span class="n">clock_scope</span><span class="p">(</span><span class="n">replay_clock</span><span class="p">),</span>
+                                <span class="n">instrumentation_scope</span><span class="p">([(</span><span class="n">_patch_sleep</span><span class="p">,</span> <span class="n">unpatch_sleep</span><span class="p">,</span> <span class="n">patch_sleep</span><span class="p">)]),</span>
+                            <span class="p">):</span>
                                 <span class="n">replay_failed</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">check_invariant</span><span class="p">(</span><span class="n">invariant</span><span class="p">,</span> <span class="n">replay_state</span><span class="p">)</span>
                             <span class="k">if</span> <span class="n">replay_failed</span><span class="p">:</span>
                                 <span class="n">successes</span> <span class="o">+=</span> <span class="mi">1</span>
-                        <span class="k">except</span> <span class="p">(</span><span class="n">_WorkerExecutionError</span><span class="p">,</span> <span class="n">DeadlockError</span><span class="p">,</span> <span class="ne">TimeoutError</span><span class="p">):</span>
-                            <span class="c1"># user worker crash / deadlock / timeout during replay</span>
-                            <span class="c1"># — not a reproduction.  ``_MaxOpsExhaustedError`` is a</span>
-                            <span class="c1"># ``TimeoutError`` subclass, so it is covered here too.</span>
-                            <span class="c1"># Frontrun-internal errors are intentionally NOT caught.</span>
+                        <span class="k">except</span> <span class="p">(</span><span class="n">_WorkerExecutionError</span><span class="p">,</span> <span class="n">DeadlockError</span><span class="p">,</span> <span class="n">_MaxOpsExhaustedError</span><span class="p">):</span>
                             <span class="k">pass</span>
-                    <span class="n">result</span><span class="o">.</span><span class="n">reproduction_attempts</span> <span class="o">=</span> <span class="n">reproduce_on_failure</span>
+                        <span class="k">except</span> <span class="ne">TimeoutError</span><span class="p">:</span>
+                            <span class="c1"># Python threads cannot be killed safely; stop launching</span>
+                            <span class="c1"># further replays once a replay times out.</span>
+                            <span class="k">break</span>
+                    <span class="n">result</span><span class="o">.</span><span class="n">reproduction_attempts</span> <span class="o">=</span> <span class="n">attempts_run</span>
                     <span class="n">result</span><span class="o">.</span><span class="n">reproduction_successes</span> <span class="o">=</span> <span class="n">successes</span>
 
                 <span class="n">trace_explanation</span> <span class="o">=</span> <span class="n">format_trace</span><span class="p">(</span>

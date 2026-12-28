@@ -5,12 +5,12 @@
     <meta name="color-scheme" content="light dark"><link rel="index" title="Index" href="../../genindex.html"><link rel="search" title="Search" href="../../search.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/_modules/frontrun/_marker_coordination.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>frontrun._marker_coordination - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>frontrun._marker_coordination - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=55531714" />
     
     
 
@@ -162,7 +162,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="../../index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="../../index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -183,7 +183,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="../../index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="../../search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -201,7 +201,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -259,11 +259,13 @@
 <span class="kn">import</span><span class="w"> </span><span class="nn">linecache</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">threading</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">tokenize</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._cooperative</span><span class="w"> </span><span class="kn">import</span> <span class="n">real_condition</span><span class="p">,</span> <span class="n">real_lock</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._real_threading</span><span class="w"> </span><span class="kn">import</span> <span class="n">condition</span> <span class="k">as</span> <span class="n">real_condition</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._real_threading</span><span class="w"> </span><span class="kn">import</span> <span class="n">lock</span> <span class="k">as</span> <span class="n">real_lock</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._threaded_runner</span><span class="w"> </span><span class="kn">import</span> <span class="n">join_threads_with_deadline</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun.common</span><span class="w"> </span><span class="kn">import</span> <span class="n">Schedule</span>
 
@@ -292,6 +294,7 @@
     <span class="n">task_errors</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="ne">BaseException</span><span class="p">],</span>
     <span class="n">coordinator</span><span class="p">:</span> <span class="n">ThreadCoordinator</span><span class="p">,</span>
     <span class="n">timeout_message</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[[</span><span class="nb">list</span><span class="p">[</span><span class="n">threading</span><span class="o">.</span><span class="n">Thread</span><span class="p">]],</span> <span class="nb">str</span><span class="p">],</span>
+    <span class="n">marker_registry</span><span class="p">:</span> <span class="n">MarkerRegistry</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Join worker threads and validate post-conditions for a marker-based run.</span>
 
@@ -305,9 +308,23 @@
 <span class="sd">            schedule was partially consumed but not completed.</span>
 <span class="sd">        BaseException: The first failure found in ``task_errors``.</span>
 <span class="sd">    """</span>
-    <span class="n">alive</span> <span class="o">=</span> <span class="n">join_threads_with_deadline</span><span class="p">(</span><span class="n">threads</span><span class="p">,</span> <span class="n">timeout</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">timeout</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="c1"># Poll briefly while waiting without a caller timeout so a latched</span>
+        <span class="c1"># coordinator error (e.g. execution-lock stall while a peer blocks in</span>
+        <span class="c1"># user code) surfaces promptly instead of hanging forever.</span>
+        <span class="k">while</span> <span class="kc">True</span><span class="p">:</span>
+            <span class="n">alive</span> <span class="o">=</span> <span class="n">join_threads_with_deadline</span><span class="p">(</span><span class="n">threads</span><span class="p">,</span> <span class="mf">0.05</span><span class="p">)</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">alive</span><span class="p">:</span>
+                <span class="k">break</span>
+            <span class="k">if</span> <span class="n">coordinator</span><span class="o">.</span><span class="n">error</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="n">coordinator</span><span class="o">.</span><span class="n">error</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">alive</span> <span class="o">=</span> <span class="n">join_threads_with_deadline</span><span class="p">(</span><span class="n">threads</span><span class="p">,</span> <span class="n">timeout</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">alive</span><span class="p">:</span>
-        <span class="k">raise</span> <span class="ne">TimeoutError</span><span class="p">(</span><span class="n">timeout_message</span><span class="p">(</span><span class="n">alive</span><span class="p">))</span>
+        <span class="n">msg</span> <span class="o">=</span> <span class="n">timeout_message</span><span class="p">(</span><span class="n">alive</span><span class="p">)</span>
+        <span class="n">coordinator</span><span class="o">.</span><span class="n">report_error</span><span class="p">(</span><span class="ne">TimeoutError</span><span class="p">(</span><span class="n">msg</span><span class="p">))</span>
+        <span class="n">join_threads_with_deadline</span><span class="p">(</span><span class="n">alive</span><span class="p">,</span> <span class="mf">0.05</span><span class="p">)</span>
+        <span class="k">raise</span> <span class="ne">TimeoutError</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
 
     <span class="k">if</span> <span class="n">task_errors</span><span class="p">:</span>
         <span class="k">raise</span> <span class="nb">next</span><span class="p">(</span><span class="nb">iter</span><span class="p">(</span><span class="n">task_errors</span><span class="o">.</span><span class="n">values</span><span class="p">()))</span>
@@ -320,13 +337,16 @@
     <span class="k">if</span> <span class="n">coordinator</span><span class="o">.</span><span class="n">error</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">raise</span> <span class="n">coordinator</span><span class="o">.</span><span class="n">error</span>
 
-    <span class="c1"># If at least one step was processed (so the schedule was in use) but the</span>
-    <span class="c1"># full schedule wasn't completed, the remaining steps are an error.  The</span>
-    <span class="c1"># low-level executor keeps its historical zero-step behavior for dynamic</span>
-    <span class="c1"># ``exec`` source that linecache cannot inspect; the exhaustive exploration</span>
-    <span class="c1"># API validates step zero separately.</span>
+    <span class="c1"># If the schedule wasn't completed, remaining steps are an error. Keep the</span>
+    <span class="c1"># historical zero-step allowance only when uninspectable dynamic source</span>
+    <span class="c1"># (e.g. ``exec`` code unavailable to linecache) was scanned.</span>
+    <span class="n">all_inspectable</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">marker_registry</span><span class="o">.</span><span class="n">_had_inspectable_source</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">marker_registry</span><span class="o">.</span><span class="n">_had_uninspectable_source</span>
+        <span class="k">if</span> <span class="n">marker_registry</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="k">else</span> <span class="kc">False</span>
+    <span class="p">)</span>
     <span class="k">if</span> <span class="p">(</span>
-        <span class="n">coordinator</span><span class="o">.</span><span class="n">current_step</span> <span class="o">&gt;</span> <span class="mi">0</span>
+        <span class="p">(</span><span class="n">coordinator</span><span class="o">.</span><span class="n">current_step</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">or</span> <span class="n">all_inspectable</span><span class="p">)</span>
         <span class="ow">and</span> <span class="n">coordinator</span><span class="o">.</span><span class="n">current_step</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">coordinator</span><span class="o">.</span><span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">)</span>
         <span class="ow">and</span> <span class="ow">not</span> <span class="n">coordinator</span><span class="o">.</span><span class="n">completed</span>
     <span class="p">):</span>
@@ -347,6 +367,8 @@
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_markers</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">],</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>  <span class="c1"># (filename, lineno) -&gt; marker_name</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_scanned_files</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_had_inspectable_source</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_had_uninspectable_source</span> <span class="o">=</span> <span class="kc">False</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_lock</span> <span class="o">=</span> <span class="n">real_lock</span><span class="p">()</span>
 
 <div class="viewcode-block" id="MarkerRegistry.scan_frame">
@@ -386,6 +408,10 @@
                     <span class="n">lines</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">line</span><span class="p">)</span>
                     <span class="n">line_num</span> <span class="o">+=</span> <span class="mi">1</span>
 
+                <span class="k">if</span> <span class="n">lines</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_had_inspectable_source</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="k">else</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_had_uninspectable_source</span> <span class="o">=</span> <span class="kc">True</span>
                 <span class="n">readline</span> <span class="o">=</span> <span class="n">io</span><span class="o">.</span><span class="n">StringIO</span><span class="p">(</span><span class="s2">""</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">lines</span><span class="p">))</span><span class="o">.</span><span class="n">readline</span>
                 <span class="k">try</span><span class="p">:</span>
                     <span class="k">for</span> <span class="n">tok</span> <span class="ow">in</span> <span class="n">tokenize</span><span class="o">.</span><span class="n">generate_tokens</span><span class="p">(</span><span class="n">readline</span><span class="p">):</span>
@@ -416,6 +442,61 @@
 
 
 
+<span class="k">class</span><span class="w"> </span><span class="nc">_ConditionLock</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Owner-tracked execution mutex sharing a coordinator's condition lock.</span>
+
+<span class="sd">    Using a single underlying mutex for both schedule coordination and</span>
+<span class="sd">    between-marker execution serialization eliminates lock-ordering inversions</span>
+<span class="sd">    between ``condition`` and ``_execution_lock`` (so stall timeouts and</span>
+<span class="sd">    ``report_error`` can never deadlock), while still letting</span>
+<span class="sd">    ``wait_for_turn`` atomically claim execution ownership when advancing</span>
+<span class="sd">    ``current_step``.</span>
+<span class="sd">    """</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">condition</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">coordinator</span><span class="p">:</span> <span class="n">ThreadCoordinator</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span> <span class="o">=</span> <span class="n">condition</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span> <span class="o">=</span> <span class="n">coordinator</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_owner</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">acquire</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="n">tid</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">get_ident</span><span class="p">()</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="p">:</span>
+            <span class="n">deadline</span> <span class="o">=</span> <span class="n">time</span><span class="o">.</span><span class="n">monotonic</span><span class="p">()</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span><span class="o">.</span><span class="n">deadlock_timeout</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+            <span class="k">while</span> <span class="bp">self</span><span class="o">.</span><span class="n">_owner</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_owner</span> <span class="o">!=</span> <span class="n">tid</span><span class="p">:</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span><span class="o">.</span><span class="n">error</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="k">raise</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span><span class="o">.</span><span class="n">error</span>
+                <span class="k">if</span> <span class="n">deadline</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">remaining</span> <span class="o">=</span> <span class="n">deadline</span> <span class="o">-</span> <span class="n">time</span><span class="o">.</span><span class="n">monotonic</span><span class="p">()</span>
+                    <span class="k">if</span> <span class="n">remaining</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
+                        <span class="k">assert</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span><span class="o">.</span><span class="n">error</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                            <span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span><span class="o">.</span><span class="n">error</span> <span class="o">=</span> <span class="ne">TimeoutError</span><span class="p">(</span>
+                                <span class="sa">f</span><span class="s2">"Schedule stall: execution lock held for &gt;</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span><span class="o">.</span><span class="n">deadlock_timeout</span><span class="si">}</span><span class="s2">s at step "</span>
+                                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span><span class="o">.</span><span class="n">current_step</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span><span class="o">.</span><span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
+                            <span class="p">)</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
+                        <span class="k">raise</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span><span class="o">.</span><span class="n">error</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="o">.</span><span class="n">wait</span><span class="p">(</span><span class="n">timeout</span><span class="o">=</span><span class="n">remaining</span><span class="p">)</span>
+                <span class="k">else</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="o">.</span><span class="n">wait</span><span class="p">()</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span><span class="o">.</span><span class="n">error</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="bp">self</span><span class="o">.</span><span class="n">_coordinator</span><span class="o">.</span><span class="n">error</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_owner</span> <span class="o">=</span> <span class="n">tid</span>
+            <span class="k">return</span> <span class="kc">True</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">release</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">tid</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">get_ident</span><span class="p">()</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_owner</span> <span class="o">!=</span> <span class="n">tid</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span><span class="s2">"cannot release un-acquired lock"</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_owner</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">locked</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_owner</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+
+
 <div class="viewcode-block" id="ThreadCoordinator">
 <a class="viewcode-back" href="../../api_reference.html#frontrun.trace_markers.ThreadCoordinator">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ThreadCoordinator</span><span class="p">:</span>
@@ -436,8 +517,35 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">error</span><span class="p">:</span> <span class="ne">Exception</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="c1"># Execution serialization lock: ensures only one thread runs between</span>
         <span class="c1"># markers, replicating GIL-like serialization needed on free-threaded</span>
-        <span class="c1"># Python where threads truly run in parallel.</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_execution_lock</span> <span class="o">=</span> <span class="n">real_lock</span><span class="p">()</span>
+        <span class="c1"># Python where threads truly run in parallel. Shares ``self.condition``</span>
+        <span class="c1"># to eliminate lock-order inversions with ``wait_for_turn`` / ``report_error``.</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_execution_lock</span> <span class="o">=</span> <span class="n">_ConditionLock</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">condition</span><span class="p">,</span> <span class="n">coordinator</span><span class="o">=</span><span class="bp">self</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_acquire_execution_lock_locked</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">tid</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Wait for ``_execution_lock`` while holding ``self.condition``.</span>
+
+<span class="sd">        Releases ``self.condition`` while waiting so ``report_error`` and</span>
+<span class="sd">        sibling threads are never blocked. Returns True if acquired, False if</span>
+<span class="sd">        an error was latched (or timed out).</span>
+<span class="sd">        """</span>
+        <span class="n">deadline</span> <span class="o">=</span> <span class="n">time</span><span class="o">.</span><span class="n">monotonic</span><span class="p">()</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">deadlock_timeout</span>
+        <span class="k">while</span> <span class="bp">self</span><span class="o">.</span><span class="n">_execution_lock</span><span class="o">.</span><span class="n">_owner</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_execution_lock</span><span class="o">.</span><span class="n">_owner</span> <span class="o">!=</span> <span class="n">tid</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">return</span> <span class="kc">False</span>
+            <span class="n">remaining</span> <span class="o">=</span> <span class="n">deadline</span> <span class="o">-</span> <span class="n">time</span><span class="o">.</span><span class="n">monotonic</span><span class="p">()</span>
+            <span class="k">if</span> <span class="n">remaining</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="o">=</span> <span class="ne">TimeoutError</span><span class="p">(</span>
+                        <span class="sa">f</span><span class="s2">"Schedule stall: execution lock held for &gt;</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">deadlock_timeout</span><span class="si">}</span><span class="s2">s at step "</span>
+                        <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">current_step</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
+                    <span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
+                <span class="k">return</span> <span class="kc">False</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">condition</span><span class="o">.</span><span class="n">wait</span><span class="p">(</span><span class="n">timeout</span><span class="o">=</span><span class="n">remaining</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_execution_lock</span><span class="o">.</span><span class="n">_owner</span> <span class="o">=</span> <span class="n">tid</span>
+        <span class="k">return</span> <span class="kc">True</span>
 
 <div class="viewcode-block" id="ThreadCoordinator.wait_for_turn">
 <a class="viewcode-back" href="../../api_reference.html#frontrun.trace_markers.ThreadCoordinator.wait_for_turn">[docs]</a>
@@ -445,9 +553,11 @@
 <span class="w">        </span><span class="sd">"""Block until it's this execution unit's turn to execute this marker.</span>
 
 <span class="sd">        When *_reacquire_execution_lock* is ``True`` (used by the trace</span>
-<span class="sd">        executors), ``_execution_lock`` is acquired while the condition lock</span>
-<span class="sd">        is still held, before returning.  This prevents other threads from</span>
-<span class="sd">        racing ahead between being notified and the caller resuming execution.</span>
+<span class="sd">        executors), ``_execution_lock`` is claimed atomically under the</span>
+<span class="sd">        condition monitor before notifying peers so other threads cannot race</span>
+<span class="sd">        ahead before the caller resumes execution. Waiting for the execution</span>
+<span class="sd">        lock releases the condition via ``condition.wait()``, preventing</span>
+<span class="sd">        AB-BA deadlocks with ``report_error()`` and stall timeouts.</span>
 <span class="sd">        The caller must have already released ``_execution_lock`` before</span>
 <span class="sd">        calling this method.</span>
 
@@ -455,20 +565,23 @@
 <span class="sd">            execution_name: The name of the calling execution unit</span>
 <span class="sd">            marker_name: The marker that was hit</span>
 <span class="sd">        """</span>
+        <span class="n">tid</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">get_ident</span><span class="p">()</span>
         <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">condition</span><span class="p">:</span>
             <span class="k">while</span> <span class="kc">True</span><span class="p">:</span>
                 <span class="c1"># Check if we're done or had an error</span>
-                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">completed</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">error</span><span class="p">:</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="k">return</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">completed</span><span class="p">:</span>
                     <span class="k">if</span> <span class="n">_reacquire_execution_lock</span><span class="p">:</span>
-                        <span class="bp">self</span><span class="o">.</span><span class="n">_execution_lock</span><span class="o">.</span><span class="n">acquire</span><span class="p">()</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_acquire_execution_lock_locked</span><span class="p">(</span><span class="n">tid</span><span class="p">)</span>
                     <span class="k">return</span>
 
                 <span class="c1"># Check if we've exceeded the schedule</span>
                 <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">current_step</span> <span class="o">&gt;=</span> <span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">):</span>
                     <span class="bp">self</span><span class="o">.</span><span class="n">completed</span> <span class="o">=</span> <span class="kc">True</span>
-                    <span class="k">if</span> <span class="n">_reacquire_execution_lock</span><span class="p">:</span>
-                        <span class="bp">self</span><span class="o">.</span><span class="n">_execution_lock</span><span class="o">.</span><span class="n">acquire</span><span class="p">()</span>
                     <span class="bp">self</span><span class="o">.</span><span class="n">condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
+                    <span class="k">if</span> <span class="n">_reacquire_execution_lock</span><span class="p">:</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_acquire_execution_lock_locked</span><span class="p">(</span><span class="n">tid</span><span class="p">)</span>
                     <span class="k">return</span>
 
                 <span class="c1"># Get the current expected step</span>
@@ -476,10 +589,21 @@
 
                 <span class="c1"># Is it our turn?</span>
                 <span class="k">if</span> <span class="n">expected_step</span><span class="o">.</span><span class="n">execution_name</span> <span class="o">==</span> <span class="n">execution_name</span> <span class="ow">and</span> <span class="n">expected_step</span><span class="o">.</span><span class="n">marker_name</span> <span class="o">==</span> <span class="n">marker_name</span><span class="p">:</span>
-                    <span class="c1"># It's our turn! Advance, optionally acquire execution lock, notify.</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">current_step</span> <span class="o">+=</span> <span class="mi">1</span>
                     <span class="k">if</span> <span class="n">_reacquire_execution_lock</span><span class="p">:</span>
-                        <span class="bp">self</span><span class="o">.</span><span class="n">_execution_lock</span><span class="o">.</span><span class="n">acquire</span><span class="p">()</span>
+                        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_acquire_execution_lock_locked</span><span class="p">(</span><span class="n">tid</span><span class="p">):</span>
+                            <span class="k">return</span>
+                        <span class="c1"># Re-check in case another thread completed/errored while</span>
+                        <span class="c1"># we waited for _execution_lock to become free.</span>
+                        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                            <span class="bp">self</span><span class="o">.</span><span class="n">_execution_lock</span><span class="o">.</span><span class="n">_owner</span> <span class="o">=</span> <span class="kc">None</span>
+                            <span class="bp">self</span><span class="o">.</span><span class="n">condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
+                            <span class="k">return</span>
+                        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">completed</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">current_step</span> <span class="o">&gt;=</span> <span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">):</span>
+                            <span class="bp">self</span><span class="o">.</span><span class="n">completed</span> <span class="o">=</span> <span class="kc">True</span>
+                            <span class="bp">self</span><span class="o">.</span><span class="n">condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
+                            <span class="k">return</span>
+                    <span class="c1"># It's our turn! Advance and notify peers.</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">current_step</span> <span class="o">+=</span> <span class="mi">1</span>
                     <span class="bp">self</span><span class="o">.</span><span class="n">condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
                     <span class="k">return</span>
 
@@ -495,13 +619,12 @@
                     <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">completed</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">current_step</span> <span class="o">&gt;=</span> <span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">):</span>
                         <span class="k">continue</span>
                     <span class="n">expected</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">[</span><span class="bp">self</span><span class="o">.</span><span class="n">current_step</span><span class="p">]</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="o">=</span> <span class="ne">TimeoutError</span><span class="p">(</span>
-                        <span class="sa">f</span><span class="s2">"Schedule stall: waiting for Step(</span><span class="si">{</span><span class="n">expected</span><span class="o">.</span><span class="n">execution_name</span><span class="si">!r}</span><span class="s2">, "</span>
-                        <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">expected</span><span class="o">.</span><span class="n">marker_name</span><span class="si">!r}</span><span class="s2">) at step </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">current_step</span><span class="si">}</span><span class="s2">/"</span>
-                        <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">)</span><span class="si">}</span><span class="s2">, but no thread has reached it"</span>
-                    <span class="p">)</span>
-                    <span class="k">if</span> <span class="n">_reacquire_execution_lock</span><span class="p">:</span>
-                        <span class="bp">self</span><span class="o">.</span><span class="n">_execution_lock</span><span class="o">.</span><span class="n">acquire</span><span class="p">()</span>
+                    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="o">=</span> <span class="ne">TimeoutError</span><span class="p">(</span>
+                            <span class="sa">f</span><span class="s2">"Schedule stall: waiting for Step(</span><span class="si">{</span><span class="n">expected</span><span class="o">.</span><span class="n">execution_name</span><span class="si">!r}</span><span class="s2">, "</span>
+                            <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">expected</span><span class="o">.</span><span class="n">marker_name</span><span class="si">!r}</span><span class="s2">) at step </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">current_step</span><span class="si">}</span><span class="s2">/"</span>
+                            <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">)</span><span class="si">}</span><span class="s2">, but no thread has reached it"</span>
+                        <span class="p">)</span>
                     <span class="bp">self</span><span class="o">.</span><span class="n">condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
                     <span class="k">return</span></div>
 
@@ -509,13 +632,14 @@
 <div class="viewcode-block" id="ThreadCoordinator.report_error">
 <a class="viewcode-back" href="../../api_reference.html#frontrun.trace_markers.ThreadCoordinator.report_error">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">report_error</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">error</span><span class="p">:</span> <span class="ne">Exception</span><span class="p">):</span>
-<span class="w">        </span><span class="sd">"""Report an error and wake up all waiting threads.</span>
+<span class="w">        </span><span class="sd">"""Report an error and wake up all waiting threads (first-wins).</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            error: The exception that occurred</span>
 <span class="sd">        """</span>
         <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">condition</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="o">=</span> <span class="n">error</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="o">=</span> <span class="n">error</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span></div>
 </div>
 

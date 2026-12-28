@@ -178,10 +178,12 @@ checks an invariant on every run.  The oracles frontrun maintains:
   the DPOR engine must find exactly the set of outcomes that brute-force
   enumeration finds, and the number of explored interleavings must match
   the Mazurkiewicz trace count.
-* **Virtual vs. real clock differential** --- a program certified as
-  pass under the virtual clock must not fail under the real clock.
-  (The reverse is fine: the virtual clock legitimately reaches states,
-  like TTL expiry, that real time rarely hits.)
+* **Explored vs. real clock differential** --- a program certified as
+  pass under ``clock="explored"`` must not fail under ``clock="real"``.
+  (The reverse is fine: the explored clock legitimately reaches states,
+  like TTL expiry, that real time rarely hits. Note that ``clock="virtual"``
+  alone autojumps as late as possible and can therefore miss sleep-gated
+  races that both ``clock="explored"`` and real time detect.)
 * **Mutation and fault-injection tests on the certification gate** ---
   each historically observed soundness bug (vacuous pass, over-claimed
   exhaustion, silently unexecuted worker) is resurrected as a mutation

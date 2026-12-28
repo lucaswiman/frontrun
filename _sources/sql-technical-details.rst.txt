@@ -27,19 +27,22 @@ Thread B executes:
 Without SQL-level detection, both statements produce ``send()``/``recv()``
 on the same socket (``localhost:5432``).  DPOR sees a write-write conflict
 on a single ``ObjectId`` and explores O(n!) interleavings -- none of which
-can actually race, because the two statements touch different rows on
-different tables.
+can actually race, because the two statements touch different rows of the
+``accounts`` table.
 
 With SQL detection enabled, the data flows through six stages:
 
 **Stage 1 -- SQL parsing** (``_sql_parsing.py``).
 ``parse_sql_access(sql)`` returns a ``SqlAccessResult`` whose main fields
 are ``read_tables``, ``write_tables``, ``lock_intent``, and ``tx_op``
-(plus ``temporal_clauses``, ``delete_tables``, and the parsed ``ast``).
+(plus ``temporal_clauses``, ``delete_tables``, ``opaque``, and the parsed
+``ast``).
 All statements go through sqlglot for full AST analysis; string-based
 handling exists only for constructs sqlglot cannot parse (``LOCK TABLE``,
 ``SAVEPOINT``, ``PREPARE``, and similar).  Statements that fail to parse
-entirely return empty sets, falling back to endpoint-level detection.
+entirely or are opaque are reported as a conservative database-wide write
+(``sql:__database__``) so they conflict with every other statement on that
+database.
 Transaction control statements (BEGIN, COMMIT, ROLLBACK, SAVEPOINT) are
 detected and returned as ``tx_op`` with no table sets.
 
@@ -106,11 +109,12 @@ and same-table operations use Adya Read/Write classification.
 Row-level (when both operations have complete PK predicates) treats
 same-table, different-PK operations as independent.
 
-When parsing fails, the system falls back to the next coarser layer.
-Parse failure returns empty table sets, so endpoint-level suppression
-never fires and socket-level detection remains in effect.  When
-parameter resolution fails, row-level falls back to table-level.
-Fallback is always in the conservative direction.
+When parsing fails, the system falls back to a coarser layer: opaque or
+unparseable SQL is reported as a conservative database-wide write
+(``sql:__database__``), which conflicts with every other statement on that
+database (which reports a read on ``sql:__database__``).  When parameter
+resolution fails, row-level falls back to table-level.  Fallback is always
+in the conservative direction.
 
 
 Transaction Grouping
@@ -272,27 +276,29 @@ same-table write); suppression correctness; conflict symmetry; and
 parameter resolution safety (unresolved params fall back conservatively,
 resolved params enable row-level precision).
 
-Spec 2: DporSqlScheduling (2,048 states, 7 invariants)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Spec 2: DporSqlScheduling
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Models a database as a map from ``(table, pk) -> value``, applies every
-pair of operations in both orders (A;B vs B;A), and checks that when
-the detector says "no conflict", both orders produce the same database
-state.  Seven invariants verify soundness at both table and row level,
-the refinement chain, and parameter resolution safety.
+pair of operations in both orders (A;B vs B;A) while capturing both the
+final database state and each read's observed value, and checks that when
+the detector says "no conflict", both orders produce identical final states
+and identical read results.  Seven invariants verify soundness at both table
+and row level, the refinement chain, and parameter resolution safety.
 
 The ``NoMissedBugs`` invariants are the strongest: for any two
-operations where execution order matters (different DB states), the
-detector reports a conflict, guaranteeing DPOR explores the
-interleaving.
+operations where execution order matters (different DB states or different
+read values), the detector reports a conflict, guaranteeing DPOR explores
+the interleaving.
 
-Spec 3: SuppressionSafety (32,768 states, 3 invariants)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Spec 3: SuppressionSafety
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Non-deterministically generates arbitrary parser outputs (including
-incorrect ones) and verifies that: a correct parser detects ground-truth
-conflicts; parse failure prevents suppression so endpoint-level always
-conflicts; and empty parses (BEGIN/COMMIT) do not suppress.
+Non-deterministically generates ground-truth operations and arbitrary parser
+outputs (including incorrect or opaque ones) and verifies that: accurate
+parses catch every ground-truth conflict under endpoint suppression, and
+parse failure or opaque SQL (modeled via the conservative ``__database__``
+write fallback) conflicts with every other SQL operation.
 
 Running the specs
 ~~~~~~~~~~~~~~~~~

@@ -30,13 +30,55 @@ body {
 </head>
 <body>
 
-<script type="application/json" id="dpor-data">{"version":1,"num_threads":2,"thread_names":["Thread 0","Thread 1"],"executions":[{"index":0,"schedule_trace":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"switch_points":[],"invariant_held":true,"was_deadlock":false,"race_info":[{"prev_step":14,"current_step":29,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":10,"current_step":31,"thread_id":1,"object":"TracedCursor.__cmethods__"},{"prev_step":14,"current_step":35,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":8,"current_step":35,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":14,"current_step":35,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":14,"current_step":35,"thread_id":1,"object":"object 5498687660724536139"}],"step_events":{"10":{"thread_id":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"CALL","source_line":"value = cur.fetchone()[0]","access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"},"31":{"thread_id":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"CALL","source_line":"value = cur.fetchone()[0]","access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"}},"lock_events":[]},{"index":1,"schedule_trace":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0],"switch_points":[{"schedule_index":14,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":65,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":22,"current_step":28,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":28,"current_step":28,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":8,"current_step":28,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":28,"current_step":28,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":28,"current_step":35,"thread_id":0,"object":"object 5498687660724536139"}],"step_events":{},"lock_events":[]},{"index":2,"schedule_trace":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,1,1,1,1,1,1,1],"switch_points":[{"schedule_index":14,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":65,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"},{"schedule_index":28,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":65,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":22,"current_step":28,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":28,"current_step":35,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":8,"current_step":35,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":28,"current_step":35,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":28,"current_step":35,"thread_id":1,"object":"object 5498687660724536139"}],"step_events":{},"lock_events":[]},{"index":3,"schedule_trace":[0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0],"switch_points":[{"schedule_index":10,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"LOAD_ATTR","source_line":"value = cur.fetchone()[0]","shadow_stack_top5":["<built-in method fetchone of TracedCursor object at 0x7bbf65efa180>","None"],"access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":8,"current_step":24,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":24,"current_step":35,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":18,"current_step":35,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":24,"current_step":35,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":24,"current_step":35,"thread_id":0,"object":"object 5498687660724536139"}],"step_events":{},"lock_events":[]},{"index":4,"schedule_trace":[0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1],"switch_points":[{"schedule_index":10,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"LOAD_ATTR","source_line":"value = cur.fetchone()[0]","shadow_stack_top5":["<built-in method fetchone of TracedCursor object at 0x7bbf65efa3c0>","None"],"access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"},{"schedule_index":24,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":65,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":8,"current_step":28,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":28,"current_step":28,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":18,"current_step":28,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":28,"current_step":28,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":28,"current_step":35,"thread_id":1,"object":"object 5498687660724536139"}],"step_events":{},"lock_events":[]},{"index":5,"schedule_trace":[0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0],"switch_points":[{"schedule_index":8,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":62,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"SELECT value FROM counter\")","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":true,"was_deadlock":false,"race_info":[{"prev_step":16,"current_step":22,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":16,"current_step":35,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 5498687660724536139"}],"step_events":{},"lock_events":[]},{"index":6,"schedule_trace":[0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1],"switch_points":[{"schedule_index":8,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":62,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"SELECT value FROM counter\")","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"},{"schedule_index":22,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":65,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":16,"current_step":28,"thread_id":1,"object":"object 18083785850408445079"},{"prev_step":28,"current_step":28,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":16,"current_step":28,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":28,"current_step":28,"thread_id":0,"object":"object 18083785850408445079"},{"prev_step":28,"current_step":35,"thread_id":1,"object":"object 5498687660724536139"}],"step_events":{},"lock_events":[]}],"source_files":{"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py":["\"\"\"SQLite counter: application-level lost update with a real database.","","Two threads each read a counter from SQLite, increment it in Python, then","write it back.  Because neither thread uses an atomic ``UPDATE counter = counter + 1``","the second writer silently overwrites the first \u2014 a classic lost update.","","DPOR intercepts the SQL operations via its built-in SQL cursor patching,","detects the read/write conflict on the ``counter`` table, and explores all","meaningful interleavings.","","The fixed variant uses a single atomic SQL statement instead of a","read-modify-write round-trip; DPOR finds no violations.","","Usage::","","    python examples/dpor_sqlite_counter.py [report.html]          # racy","    python examples/dpor_sqlite_counter.py [report.html] fixed    # corrected","\"\"\"","","from __future__ import annotations","","import os","import sqlite3","import sys","import tempfile","","","def _make_db(path: str) -> None:","    \"\"\"Create (or reset) the counter table at *path*.\"\"\"","    conn = sqlite3.connect(path)","    # WAL lets one worker read while the other writes; in the default","    # rollback-journal mode an open read statement blocks the peer's UPDATE","    # at the C level for the busy timeout, stalling exactly the racy","    # interleaving DPOR needs to reach.","    conn.execute(\"PRAGMA journal_mode=WAL\")","    conn.execute(\"DROP TABLE IF EXISTS counter\")","    conn.execute(\"CREATE TABLE counter (value INTEGER NOT NULL)\")","    conn.execute(\"INSERT INTO counter VALUES (0)\")","    conn.commit()","    conn.close()","","","# ---------------------------------------------------------------------------","# Racy version: read-modify-write in Python","# ---------------------------------------------------------------------------","","class State:","    \"\"\"Per-execution shared state: a fresh SQLite file reset for every run.\"\"\"","","    def __init__(self, db_path: str) -> None:","        self.db_path = db_path","        _make_db(db_path)","","","def racy_increment(state: State) -> None:","    \"\"\"Read the counter, increment in Python, write back \u2014 not atomic.\"\"\"","    # autocommit mode: a deferred transaction would hold SQLite's C-level","    # database lock across the whole read-modify-write, blocking the other","    # worker at the driver level and timing the exploration out.","    conn = sqlite3.connect(state.db_path, check_same_thread=False, isolation_level=None)","    cur = conn.cursor()","    cur.execute(\"SELECT value FROM counter\")","    value = cur.fetchone()[0]","    value += 1","    cur.execute(\"UPDATE counter SET value = ?\", (value,))","    conn.commit()","    conn.close()","","","def atomic_increment(state: State) -> None:","    \"\"\"Increment the counter with a single atomic SQL statement.\"\"\"","    conn = sqlite3.connect(state.db_path, check_same_thread=False)","    conn.execute(\"UPDATE counter SET value = value + 1\")","    conn.commit()","    conn.close()","","","def _read_counter(db_path: str) -> int:","    conn = sqlite3.connect(db_path, check_same_thread=False)","    value = conn.execute(\"SELECT value FROM counter\").fetchone()[0]","    conn.close()","    return value","","","# ---------------------------------------------------------------------------","# Exploration entry points","# ---------------------------------------------------------------------------","","def run_exploration(report_path: str | None = None) -> None:","    \"\"\"Racy read-modify-write: DPOR should find an invariant violation.\"\"\"","    import frontrun","    import frontrun._report","","    with tempfile.NamedTemporaryFile(suffix=\".db\", delete=False) as f:","        db_path = f.name","","    try:","        frontrun._report._global_report_path = report_path","        try:","            result = frontrun.explore(","                setup=lambda: State(db_path),","                workers=[racy_increment, racy_increment],","                invariant=lambda s: _read_counter(db_path) == 2,","                detect_io=True,","                preemption_bound=2,","                stop_on_first=False,","                deadlock_timeout=5.0,","            )","            print(result.explanation)","        finally:","            frontrun._report._global_report_path = None","    finally:","        os.unlink(db_path)","","","def run_exploration_fixed(report_path: str | None = None) -> None:","    \"\"\"Atomic SQL update: DPOR should find no violations.\"\"\"","    import frontrun","    import frontrun._report","","    with tempfile.NamedTemporaryFile(suffix=\".db\", delete=False) as f:","        db_path = f.name","","    try:","        frontrun._report._global_report_path = report_path","        try:","            result = frontrun.explore(","                setup=lambda: State(db_path),","                workers=[atomic_increment, atomic_increment],","                invariant=lambda s: _read_counter(db_path) == 2,","                detect_io=True,","                preemption_bound=2,","                stop_on_first=False,","                deadlock_timeout=5.0,","            )","            print(result.explanation)","        finally:","            frontrun._report._global_report_path = None","    finally:","        os.unlink(db_path)","","","if __name__ == \"__main__\":","    report_path = sys.argv[1] if len(sys.argv) > 1 else None","    mode = sys.argv[2] if len(sys.argv) > 2 else \"racy\"","    if mode == \"fixed\":","        run_exploration_fixed(report_path)","    else:","        run_exploration(report_path)"]}}</script>
+<script type="application/json" id="dpor-data">{"version":1,"num_threads":2,"thread_names":["Thread 0","Thread 1"],"executions":[{"index":0,"schedule_trace":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"switch_points":[],"invariant_held":true,"was_deadlock":false,"race_info":[{"prev_step":14,"current_step":29,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":10,"current_step":31,"thread_id":1,"object":"TracedCursor.__cmethods__"},{"prev_step":14,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":8,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":14,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":14,"current_step":35,"thread_id":1,"object":"object 2161749842715427659"}],"step_events":{"10":{"thread_id":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":64,"function_name":"racy_increment","opcode":"CALL","source_line":"value = cur.fetchone()[0]","access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"},"31":{"thread_id":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":64,"function_name":"racy_increment","opcode":"CALL","source_line":"value = cur.fetchone()[0]","access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"}},"lock_events":[]},{"index":1,"schedule_trace":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0],"switch_points":[{"schedule_index":14,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":66,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":22,"current_step":22,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":28,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":8,"current_step":28,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":28,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":35,"thread_id":0,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":2,"schedule_trace":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,1,1,1,1,1,1,1],"switch_points":[{"schedule_index":14,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":66,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"},{"schedule_index":28,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":66,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":22,"current_step":22,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":8,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":35,"thread_id":1,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":3,"schedule_trace":[0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0],"switch_points":[{"schedule_index":10,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":64,"function_name":"racy_increment","opcode":"LOAD_ATTR","source_line":"value = cur.fetchone()[0]","shadow_stack_top5":["None","\u003cbuiltin_function_or_method object at 0x7fd0d8551c60>"],"access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":8,"current_step":24,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":24,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":18,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":24,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":24,"current_step":35,"thread_id":0,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":4,"schedule_trace":[0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1],"switch_points":[{"schedule_index":10,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":64,"function_name":"racy_increment","opcode":"LOAD_ATTR","source_line":"value = cur.fetchone()[0]","shadow_stack_top5":["None","\u003cbuiltin_function_or_method object at 0x7fd0d85527a0>"],"access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"},{"schedule_index":24,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":66,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":8,"current_step":28,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":28,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":18,"current_step":28,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":28,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":35,"thread_id":1,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":5,"schedule_trace":[0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1],"switch_points":[{"schedule_index":10,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":64,"function_name":"racy_increment","opcode":"LOAD_ATTR","source_line":"value = cur.fetchone()[0]","shadow_stack_top5":["None","\u003cbuiltin_function_or_method object at 0x7fd0d8717060>"],"access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"},{"schedule_index":18,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"SELECT value FROM counter\")","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":true,"was_deadlock":false,"race_info":[{"prev_step":22,"current_step":22,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":8,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":1,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":6,"schedule_trace":[0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0],"switch_points":[{"schedule_index":8,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"SELECT value FROM counter\")","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":true,"was_deadlock":false,"race_info":[{"prev_step":16,"current_step":22,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":16,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":7,"schedule_trace":[0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1],"switch_points":[{"schedule_index":8,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"SELECT value FROM counter\")","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"},{"schedule_index":22,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":66,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":16,"current_step":28,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":28,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":16,"current_step":28,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":28,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":35,"thread_id":1,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":8,"schedule_trace":[0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1],"switch_points":[{"schedule_index":8,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"SELECT value FROM counter\")","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"},{"schedule_index":16,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"SELECT value FROM counter\")","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":true,"was_deadlock":false,"race_info":[{"prev_step":16,"current_step":22,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":16,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":1,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":9,"schedule_trace":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"switch_points":[],"invariant_held":true,"was_deadlock":false,"race_info":[{"prev_step":14,"current_step":29,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":10,"current_step":31,"thread_id":0,"object":"TracedCursor.__cmethods__"},{"prev_step":14,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":8,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":14,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":14,"current_step":35,"thread_id":0,"object":"object 2161749842715427659"}],"step_events":{"10":{"thread_id":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":64,"function_name":"racy_increment","opcode":"CALL","source_line":"value = cur.fetchone()[0]","access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"},"31":{"thread_id":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":64,"function_name":"racy_increment","opcode":"CALL","source_line":"value = cur.fetchone()[0]","access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"}},"lock_events":[]},{"index":10,"schedule_trace":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1],"switch_points":[{"schedule_index":14,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":66,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":22,"current_step":22,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":28,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":8,"current_step":28,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":28,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":35,"thread_id":1,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":11,"schedule_trace":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,0,0,0,0,0,0,0],"switch_points":[{"schedule_index":14,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":66,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"},{"schedule_index":28,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":66,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":22,"current_step":22,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":8,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":35,"thread_id":0,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":12,"schedule_trace":[1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1],"switch_points":[{"schedule_index":10,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":64,"function_name":"racy_increment","opcode":"LOAD_ATTR","source_line":"value = cur.fetchone()[0]","shadow_stack_top5":["None","\u003cbuiltin_function_or_method object at 0x7fd0d85504f0>"],"access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":8,"current_step":24,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":24,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":18,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":24,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":24,"current_step":35,"thread_id":1,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":13,"schedule_trace":[1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0],"switch_points":[{"schedule_index":10,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":64,"function_name":"racy_increment","opcode":"LOAD_ATTR","source_line":"value = cur.fetchone()[0]","shadow_stack_top5":["None","\u003cbuiltin_function_or_method object at 0x7fd0d856a430>"],"access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"},{"schedule_index":24,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":66,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":8,"current_step":28,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":28,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":18,"current_step":28,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":28,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":35,"thread_id":0,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":14,"schedule_trace":[1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0],"switch_points":[{"schedule_index":10,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":64,"function_name":"racy_increment","opcode":"LOAD_ATTR","source_line":"value = cur.fetchone()[0]","shadow_stack_top5":["None","\u003cbuiltin_function_or_method object at 0x7fd0d8568040>"],"access_type":"read","attr_name":"fetchone","obj_type_name":"TracedCursor"},{"schedule_index":18,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"SELECT value FROM counter\")","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":true,"was_deadlock":false,"race_info":[{"prev_step":22,"current_step":22,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":8,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":15,"schedule_trace":[1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1],"switch_points":[{"schedule_index":8,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"SELECT value FROM counter\")","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":true,"was_deadlock":false,"race_info":[{"prev_step":16,"current_step":22,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":16,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":1,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":16,"schedule_trace":[1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0],"switch_points":[{"schedule_index":8,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"SELECT value FROM counter\")","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"},{"schedule_index":22,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":66,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"UPDATE counter SET value = ?\", (value,))","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":false,"was_deadlock":false,"race_info":[{"prev_step":16,"current_step":28,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":28,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":16,"current_step":28,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":28,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":28,"current_step":35,"thread_id":0,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]},{"index":17,"schedule_trace":[1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0],"switch_points":[{"schedule_index":8,"from_thread":1,"to_thread":0,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"SELECT value FROM counter\")","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"},{"schedule_index":16,"from_thread":0,"to_thread":1,"filename":"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py","lineno":63,"function_name":"racy_increment","opcode":"CALL","source_line":"cur.execute(\"SELECT value FROM counter\")","shadow_stack_top5":["None"],"access_type":"read","attr_name":"execute","obj_type_name":"TracedCursor"}],"invariant_held":true,"was_deadlock":false,"race_info":[{"prev_step":16,"current_step":22,"thread_id":1,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":16,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 17464515633856076907"},{"prev_step":22,"current_step":35,"thread_id":0,"object":"object 2161749842715427659"}],"step_events":{},"lock_events":[]}],"source_files":{"/home/runner/work/frontrun/frontrun/examples/dpor_sqlite_counter.py":["\"\"\"SQLite counter: application-level lost update with a real database.","","Two threads each read a counter from SQLite, increment it in Python, then","write it back.  Because neither thread uses an atomic ``UPDATE counter = counter + 1``","the second writer silently overwrites the first \u2014 a classic lost update.","","DPOR intercepts the SQL operations via its built-in SQL cursor patching,","detects the read/write conflict on the ``counter`` table, and explores all","meaningful interleavings.","","The fixed variant uses a single atomic SQL statement instead of a","read-modify-write round-trip; DPOR finds no violations.","","Usage::","","    frontrun python examples/dpor_sqlite_counter.py [report.html]          # racy","    frontrun python examples/dpor_sqlite_counter.py [report.html] fixed    # corrected","\"\"\"","","from __future__ import annotations","","import os","import sqlite3","import sys","import tempfile","","","def _make_db(path: str) -> None:","    \"\"\"Create (or reset) the counter table at *path*.\"\"\"","    conn = sqlite3.connect(path)","    # WAL lets one worker read while the other writes; in the default","    # rollback-journal mode an open read statement blocks the peer's UPDATE","    # at the C level for the busy timeout, stalling exactly the racy","    # interleaving DPOR needs to reach.","    conn.execute(\"PRAGMA journal_mode=WAL\")","    conn.execute(\"DROP TABLE IF EXISTS counter\")","    conn.execute(\"CREATE TABLE counter (value INTEGER NOT NULL)\")","    conn.execute(\"INSERT INTO counter VALUES (0)\")","    conn.commit()","    conn.close()","","","# ---------------------------------------------------------------------------","# Racy version: read-modify-write in Python","# ---------------------------------------------------------------------------","","","class State:","    \"\"\"Per-execution shared state: a fresh SQLite file reset for every run.\"\"\"","","    def __init__(self, db_path: str) -> None:","        self.db_path = db_path","        _make_db(db_path)","","","def racy_increment(state: State) -> None:","    \"\"\"Read the counter, increment in Python, write back \u2014 not atomic.\"\"\"","    # autocommit mode: a deferred transaction would hold SQLite's C-level","    # database lock across the whole read-modify-write, blocking the other","    # worker at the driver level and timing the exploration out.","    conn = sqlite3.connect(state.db_path, check_same_thread=False, isolation_level=None)","    cur = conn.cursor()","    cur.execute(\"SELECT value FROM counter\")","    value = cur.fetchone()[0]","    value += 1","    cur.execute(\"UPDATE counter SET value = ?\", (value,))","    conn.commit()","    conn.close()","","","def atomic_increment(state: State) -> None:","    \"\"\"Increment the counter with a single atomic SQL statement.\"\"\"","    conn = sqlite3.connect(state.db_path, check_same_thread=False)","    conn.execute(\"UPDATE counter SET value = value + 1\")","    conn.commit()","    conn.close()","","","def _read_counter(db_path: str) -> int:","    conn = sqlite3.connect(db_path, check_same_thread=False)","    value = conn.execute(\"SELECT value FROM counter\").fetchone()[0]","    conn.close()","    return value","","","def _cleanup_sqlite_files(db_path: str) -> None:","    for suffix in (\"\", \"-wal\", \"-shm\"):","        try:","            os.unlink(db_path + suffix)","        except FileNotFoundError:","            pass","","","# ---------------------------------------------------------------------------","# Exploration entry points","# ---------------------------------------------------------------------------","","","def run_exploration(report_path: str | None = None) -> None:","    \"\"\"Racy read-modify-write: DPOR should find an invariant violation.\"\"\"","    import frontrun","    import frontrun._report","","    with tempfile.NamedTemporaryFile(suffix=\".db\", delete=False) as f:","        db_path = f.name","","    try:","        frontrun._report._global_report_path = report_path","        try:","            result = frontrun.explore(","                setup=lambda: State(db_path),","                workers=[racy_increment, racy_increment],","                invariant=lambda s: _read_counter(db_path) == 2,","                detect_io=True,","                preemption_bound=2,","                stop_on_first=False,","                deadlock_timeout=5.0,","            )","            print(result.explanation)","        finally:","            frontrun._report._global_report_path = None","    finally:","        _cleanup_sqlite_files(db_path)","","","def run_exploration_fixed(report_path: str | None = None) -> None:","    \"\"\"Atomic SQL update: DPOR should find no violations.\"\"\"","    import frontrun","    import frontrun._report","","    with tempfile.NamedTemporaryFile(suffix=\".db\", delete=False) as f:","        db_path = f.name","","    try:","        frontrun._report._global_report_path = report_path","        try:","            result = frontrun.explore(","                setup=lambda: State(db_path),","                workers=[atomic_increment, atomic_increment],","                invariant=lambda s: _read_counter(db_path) == 2,","                detect_io=True,","                preemption_bound=2,","                stop_on_first=False,","                deadlock_timeout=5.0,","            )","            print(result.explanation)","        finally:","            frontrun._report._global_report_path = None","    finally:","        _cleanup_sqlite_files(db_path)","","","if __name__ == \"__main__\":","    report_path = sys.argv[1] if len(sys.argv) > 1 else None","    mode = sys.argv[2] if len(sys.argv) > 2 else \"racy\"","    if mode == \"fixed\":","        run_exploration_fixed(report_path)","    else:","        run_exploration(report_path)"]}}</script>
 
 <dpor-report></dpor-report>
 
 <script>
 // Parse embedded data
 const DATA = JSON.parse(document.getElementById('dpor-data').textContent);
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Parse a lock reference from a deadlock cycle description.
+// Handles "lock <decimal>", "row_lock <decimal>", "row_lock <name>", and legacy "0x<hex>" forms.
+function parseLockRef(lockStr) {
+  if (lockStr.startsWith('row_lock 0x')) {
+    const n = parseInt(lockStr.slice(11), 16);
+    return Number.isNaN(n) ? lockStr : n;
+  }
+  if (lockStr.startsWith('row_lock ')) {
+    const rest = lockStr.slice(9);
+    return /^\d+$/.test(rest) ? parseInt(rest, 10) : lockStr;
+  }
+  if (lockStr.startsWith('lock 0x')) {
+    const n = parseInt(lockStr.slice(7), 16);
+    return Number.isNaN(n) ? lockStr : n;
+  }
+  if (lockStr.startsWith('lock ')) {
+    const rest = lockStr.slice(5);
+    return /^\d+$/.test(rest) ? parseInt(rest, 10) : lockStr;
+  }
+  return NaN;
+}
+
+// Global lock-id -> short label map (L0, L1, ...) computed once across all executions.
+const LOCK_ID_TO_LABEL = (() => {
+  const map = new Map();
+  for (const ex of DATA.executions) {
+    for (const le of (ex.lock_events || [])) {
+      if (!map.has(le.lock_id)) map.set(le.lock_id, 'L' + map.size);
+    }
+  }
+  return map;
+})();
 
 // ---- <dpor-nav> ----
 class DporNav extends HTMLElement {
@@ -50,7 +92,7 @@ class DporNav extends HTMLElement {
   static get observedAttributes() { return ['current']; }
   attributeChangedCallback() { if (this.shadowRoot) this._syncPageToCurrent(); }
 
-  _isFail(ex) { return !ex.invariant_held || ex.was_deadlock; }
+  _isFail(ex) { return ex.invariant_held === false || ex.was_deadlock; }
 
   _syncPageToCurrent() {
     const execs = DATA.executions;
@@ -152,7 +194,7 @@ class DporNav extends HTMLElement {
         </div>
         <button class="ctrl-btn" id="next-page" ${page >= totalPages - 1 ? 'disabled' : ''}>&gt;</button>
         <span class="page-info">${page + 1}/${totalPages}</span>
-        <span class="stats">${filtered.length}${this._showFailed ? '' : '/' + execs.length} explored</span>
+        <span class="stats">${filtered.length}${this._showFailed ? '' : '/' + execs.length} explored${DATA.truncated ? ' (truncated)' : ''}</span>
       </div>
     `;
 
@@ -168,7 +210,7 @@ class DporNav extends HTMLElement {
       // If current execution isn't in filtered list, select first filtered one
       const current = parseInt(this.getAttribute('current') || '0');
       const execs = DATA.executions;
-      if (this._showFailed && !this._isFail(execs[current])) {
+      if (this._showFailed && (!execs[current] || !this._isFail(execs[current]))) {
         const firstFailed = execs.findIndex(ex => this._isFail(ex));
         if (firstFailed >= 0) {
           this.dispatchEvent(new CustomEvent('select-execution', {
@@ -214,7 +256,8 @@ class DporTimeline extends HTMLElement {
     const deadlockAt = exec.deadlock_at ?? null;
     const trace = deadlockAt !== null ? exec.schedule_trace.slice(0, deadlockAt) : exec.schedule_trace;
     const switches = exec.switch_points.filter(sp => sp.schedule_index < trace.length);
-    const numThreads = DATA.num_threads;
+    const maxTidInTrace = trace.reduce((m, t) => (t > m ? t : m), -1);
+    const numThreads = Math.max(DATA.num_threads, maxTidInTrace + 1);
 
     // Layout constants
     const colWidth = 200;
@@ -233,9 +276,7 @@ class DporTimeline extends HTMLElement {
       let end = i + 1;
       while (end < trace.length && trace[end] === tid) end++;
       const len = end - i;
-      // Find any switch points in this segment
-      const segSwitches = switches.filter(sp => sp.schedule_index >= i && sp.schedule_index < end);
-      segments.push({ startIdx: i, endIdx: end, threadId: tid, length: len, switches: segSwitches });
+      segments.push({ startIdx: i, endIdx: end, threadId: tid, length: len });
       i = end;
     }
 
@@ -303,7 +344,10 @@ class DporTimeline extends HTMLElement {
     const deadlockedThreads = new Set();
     if (exec.was_deadlock && exec.deadlock_cycle_description) {
       for (const part of exec.deadlock_cycle_description.split(' -> ')) {
-        if (part.startsWith('thread ')) deadlockedThreads.add(parseInt(part.slice(7)));
+        if (part.startsWith('thread ')) {
+          const tid = parseInt(part.slice(7), 10);
+          if (!Number.isNaN(tid)) deadlockedThreads.add(tid);
+        }
       }
     }
 
@@ -316,8 +360,8 @@ class DporTimeline extends HTMLElement {
     let collapseMarks = '';
 
     const switchSet = new Map();
-    for (const sp of switches) {
-      switchSet.set(sp.schedule_index, sp);
+    for (let si = 0; si < switches.length; si++) {
+      switchSet.set(switches[si].schedule_index, [switches[si], si]);
     }
 
     // Track current segment start for building path segments
@@ -353,7 +397,7 @@ class DporTimeline extends HTMLElement {
         // Perpendicular
         const px = -uy, py = ux;
 
-        const failColor = (!exec.invariant_held || exec.was_deadlock);
+        const failColor = (exec.invariant_held === false || exec.was_deadlock);
         const transColor = failColor ? '#f38ba8' : '#f9e2af';
 
         transitionLines += `<line x1="${fromX}" y1="${fromY}" x2="${toX}" y2="${toY}" stroke="${transColor}" stroke-width="2" stroke-dasharray="4,3"/>`;
@@ -371,15 +415,15 @@ class DporTimeline extends HTMLElement {
       }
 
       // Switch point circles (preemptions) — at the departure point
-      const sp = switchSet.get(row.realIdx);
-      if (sp) {
-        const color = (!exec.invariant_held || exec.was_deadlock) ? 'var(--red)' : 'var(--blue)';
+      const spEntry = switchSet.get(row.realIdx);
+      if (spEntry) {
+        const [sp, spIdx] = spEntry;
+        const color = (exec.invariant_held === false || exec.was_deadlock) ? 'var(--red)' : (exec.invariant_held === null ? 'var(--yellow)' : 'var(--blue)');
         // Place circle at the departure end of the transition (top of gap)
         const spY = row.isTransitionEnd
           ? headerHeight + row.transitionStartY * stepHeight
           : y;
         const spX = row.isTransitionEnd ? threadX(expandedRows[r-1].threadId) : x;
-        const spIdx = switches.indexOf(sp);
         switchCircles += `<circle cx="${spX}" cy="${spY}" r="5" fill="${color}" class="switch-point" data-sp-index="${spIdx}" style="cursor:pointer"/>`;
         switchCircles += `<text x="${spX + 8}" y="${spY - 6}" fill="var(--text-dim)" font-size="9" text-anchor="start" style="pointer-events:none">${sp.schedule_index}</text>`;
       }
@@ -413,22 +457,7 @@ class DporTimeline extends HTMLElement {
     // Build main path SVG from segments
     const mainPathD = mainPathSegments.map(s => `M ${s.startX} ${s.startY} L ${s.endX} ${s.endY}`).join(' ');
 
-    // Build a global lock-id → short label map (L0, L1, …) across all executions
-    const lockIdToLabel = (() => {
-      const map = new Map();
-      for (const ex of DATA.executions)
-        for (const le of (ex.lock_events || []))
-          if (!map.has(le.lock_id)) map.set(le.lock_id, 'L' + map.size);
-      return map;
-    })();
-
-    // Parse a lock reference from the cycle description.
-    // Handles both new format "lock <decimal>" and legacy "lock 0x<hex>".
-    function parseLockRef(lockStr) {
-      if (lockStr.startsWith('lock 0x')) return parseInt(lockStr.slice(7), 16);
-      if (lockStr.startsWith('lock '))   return parseInt(lockStr.slice(5));
-      return NaN;
-    }
+    const lockIdToLabel = LOCK_ID_TO_LABEL;
 
     // Synthesize the missing lock_wait event for the deadlock-triggering thread.
     // That thread's wait fires SchedulerAbort before _sync_reporter records it,
@@ -443,10 +472,10 @@ class DporTimeline extends HTMLElement {
       for (let ci = 0; ci < cycleNodes.length - 1; ci += 2) {
         const waiterStr = cycleNodes[ci];
         const lockStr = cycleNodes[ci + 1];
-        if (!waiterStr.startsWith('thread ') || !lockStr.startsWith('lock ')) continue;
-        const waiterId = parseInt(waiterStr.slice(7));
+        if (!waiterStr.startsWith('thread ') || !(lockStr.startsWith('lock ') || lockStr.startsWith('row_lock '))) continue;
+        const waiterId = parseInt(waiterStr.slice(7), 10);
         const lockId = parseLockRef(lockStr);
-        if (isNaN(lockId)) continue;
+        if (Number.isNaN(waiterId) || Number.isNaN(lockId)) continue;
         if (!recordedWaits.has(`${waiterId}:${lockId}`)) {
           // Find the last schedule step in trace where this thread ran
           let lastIdx = trace.length - 1;
@@ -476,22 +505,8 @@ class DporTimeline extends HTMLElement {
       return best;
     }
 
-    // Compute cumulative lock state at each event (for the tooltip modal)
+    // Lock state is reconstructed on demand in the modal (avoids O(N^2) snapshot cloning).
     const lockStateAtEvent = [];
-    const _heldBy = new Map();   // lock_id → thread_id
-    const _waiting = new Map();  // lock_id → Set<thread_id>
-    for (const le of (exec.lock_events || [])) {
-      lockStateAtEvent.push({ heldBy: new Map(_heldBy), waiting: new Map([..._waiting].map(([k, v]) => [k, new Set(v)])) });
-      if (le.event_type === 'acquire') {
-        _heldBy.set(le.lock_id, le.thread_id);
-        if (_waiting.has(le.lock_id)) _waiting.get(le.lock_id).delete(le.thread_id);
-      } else if (le.event_type === 'release') {
-        _heldBy.delete(le.lock_id);
-      } else if (le.event_type === 'wait') {
-        if (!_waiting.has(le.lock_id)) _waiting.set(le.lock_id, new Set());
-        _waiting.get(le.lock_id).add(le.thread_id);
-      }
-    }
 
     // Render lock acquire/release/wait tick marks
     let lockMarks = '';
@@ -516,11 +531,11 @@ class DporTimeline extends HTMLElement {
       const tooltip = isAcquire ? `Lock ${lockLabel}` : isWait ? `Wait on lock ${lockLabel}` : `Release lock ${lockLabel}`;
       const tickX1 = tx - 30;
       const tickX2 = tx + 5;
-      lockMarks += `<g class="lock-event" data-le-index="${leIdx}" data-tooltip="${tooltip}" style="cursor:pointer">`;
+      lockMarks += `<g class="lock-event" data-le-index="${leIdx}" data-tooltip="${escapeHtml(tooltip)}" style="cursor:pointer">`;
       lockMarks += `<rect x="${tickX1 - 48}" y="${ty - 7}" width="83" height="14" fill="transparent"/>`;
       lockMarks += `<line x1="${tickX1}" y1="${ty}" x2="${tickX2}" y2="${ty}" stroke="${color}" stroke-width="1"/>`;
       lockMarks += `<circle cx="${tickX1}" cy="${ty}" r="2.5" fill="${color}"/>`;
-      lockMarks += `<text x="${tickX1 - 3}" y="${ty + 3}" fill="${color}" font-size="9" text-anchor="end" style="pointer-events:none">${label}</text>`;
+      lockMarks += `<text x="${tickX1 - 3}" y="${ty + 3}" fill="${color}" font-size="9" text-anchor="end" style="pointer-events:none">${escapeHtml(label)}</text>`;
       lockMarks += `</g>`;
     }
 
@@ -541,11 +556,11 @@ class DporTimeline extends HTMLElement {
         const tooltip = `Wait on lock ${lockLabel} (deadlock)`;
         const tickX1 = tx - 30;
         const tickX2 = tx + 5;
-        lockMarks += `<g class="deadlock-marker" data-tooltip="${tooltip}" style="cursor:pointer">`;
+        lockMarks += `<g class="deadlock-marker" data-tooltip="${escapeHtml(tooltip)}" style="cursor:pointer">`;
         lockMarks += `<rect x="${tickX1 - 48}" y="${ty - 7}" width="83" height="14" fill="transparent"/>`;
         lockMarks += `<line x1="${tickX1}" y1="${ty}" x2="${tickX2}" y2="${ty}" stroke="${color}" stroke-width="1"/>`;
         lockMarks += `<circle cx="${tickX1}" cy="${ty}" r="2.5" fill="${color}"/>`;
-        lockMarks += `<text x="${tickX1 - 3}" y="${ty + 3}" fill="${color}" font-size="9" text-anchor="end" style="pointer-events:none">${label}</text>`;
+        lockMarks += `<text x="${tickX1 - 3}" y="${ty + 3}" fill="${color}" font-size="9" text-anchor="end" style="pointer-events:none">${escapeHtml(label)}</text>`;
         lockMarks += `</g>`;
       }
     }
@@ -566,24 +581,25 @@ class DporTimeline extends HTMLElement {
     let headers = '';
     for (let t = 0; t < numThreads; t++) {
       const x = threadX(t);
-      headers += `<text x="${x}" y="16" text-anchor="middle" fill="var(--text)" font-size="12" font-weight="bold">${DATA.thread_names[t]}</text>`;
+      const tName = DATA.thread_names[t]
+        ? escapeHtml(DATA.thread_names[t])
+        : escapeHtml(t >= DATA.num_threads ? `Actor ${t}` : `Thread ${t}`);
+      headers += `<text x="${x}" y="16" text-anchor="middle" fill="var(--text)" font-size="12" font-weight="bold">${tName}</text>`;
       // Column line
       headers += `<line x1="${x}" y1="${headerHeight}" x2="${x}" y2="${svgHeight - 10}" stroke="var(--border)" stroke-width="1" stroke-dasharray="4,4"/>`;
     }
 
     // Execution info
-    const statusColor = (!exec.invariant_held || exec.was_deadlock) ? 'var(--red)' : 'var(--green)';
-    const statusText = exec.was_deadlock ? 'DEADLOCK' : (!exec.invariant_held ? 'INVARIANT VIOLATED' : 'PASSED');
+    const isTruncated = Boolean(exec.truncated || exec.invariant_held === null);
+    const statusColor = (exec.invariant_held === false || exec.was_deadlock) ? 'var(--red)' : (isTruncated ? 'var(--yellow)' : 'var(--green)');
+    const statusText = exec.was_deadlock ? 'DEADLOCK' : (exec.invariant_held === false ? 'INVARIANT VIOLATED' : (isTruncated ? 'TRUNCATED' : 'PASSED'));
 
     let racesListHtml = '';
     if (exec.race_info && exec.race_info.length > 0) {
       racesListHtml = `
         <div class="races-list">
           <span class="races-title">Races found during this execution (click to inspect):</span>
-          ${exec.race_info.map((r, ri) => {
-            const esc = (s) => { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; };
-            return `<div class="race-item" data-race-index="${ri}">Thread ${r.thread_id}: step ${r.current_step} vs ${r.prev_step}${r.object ? ' on ' + esc(r.object) : ''}</div>`;
-          }).join('')}
+          ${exec.race_info.map((r, ri) => `<div class="race-item" data-race-index="${ri}">Thread ${escapeHtml(r.thread_id)}: step ${escapeHtml(r.current_step)} vs ${escapeHtml(r.prev_step)}${r.object ? ' on ' + escapeHtml(r.object) : ''}</div>`).join('')}
         </div>
       `;
     }
@@ -726,7 +742,7 @@ customElements.define('dpor-timeline', DporTimeline);
 // ---- <dpor-modal> ----
 class DporModal extends HTMLElement {
   connectedCallback() {
-    this.attachShadow({ mode: 'open' });
+    if (!this.shadowRoot) this.attachShadow({ mode: 'open' });
     this._visible = false;
     this._mode = 'switch'; // 'switch', 'race', or 'lock'
     this._execIdx = 0;
@@ -734,7 +750,20 @@ class DporModal extends HTMLElement {
     this._raceIdx = 0;
     this._leIdx = 0;
     this._lockStateAtEvent = [];
+    this._keydownHandler = (e) => {
+      if (this._visible && e.key === 'Escape') {
+        this.hide();
+      }
+    };
+    document.addEventListener('keydown', this._keydownHandler);
     this.render();
+  }
+
+  disconnectedCallback() {
+    if (this._keydownHandler) {
+      document.removeEventListener('keydown', this._keydownHandler);
+      this._keydownHandler = null;
+    }
   }
 
   show(execIdx, spIdx) {
@@ -886,11 +915,11 @@ class DporModal extends HTMLElement {
     return `
       <div class="info-grid" style="margin-bottom:8px">
         <span class="info-label">Step:</span><span>${stepIdx}</span>
-        <span class="info-label">Thread:</span><span style="color:var(--blue)">${DATA.thread_names[step.thread_id] || 'Thread ' + step.thread_id}</span>
-        <span class="info-label">Opcode:</span><span>${step.opcode}</span>
-        ${accessStr ? `<span class="info-label">Access:</span><span>${accessStr}</span>` : ''}
+        <span class="info-label">Thread:</span><span style="color:var(--blue)">${this._escapeHtml(DATA.thread_names[step.thread_id] || 'Thread ' + step.thread_id)}</span>
+        <span class="info-label">Opcode:</span><span>${this._escapeHtml(step.opcode)}</span>
+        ${accessStr ? `<span class="info-label">Access:</span><span>${this._escapeHtml(accessStr)}</span>` : ''}
         ${step.value_repr ? `<span class="info-label">Value:</span><span style="color:var(--green)">${this._escapeHtml(step.value_repr)}</span>` : ''}
-        <span class="info-label">Location:</span><span>${this._shortFilename(step.filename)}:${step.lineno} in ${step.function_name}</span>
+        <span class="info-label">Location:</span><span>${this._escapeHtml(this._shortFilename(step.filename))}:${step.lineno} in ${this._escapeHtml(step.function_name)}</span>
       </div>
       ${this._renderSourceContext(step.filename, step.lineno)}
     `;
@@ -912,13 +941,11 @@ class DporModal extends HTMLElement {
       this._renderSwitch();
     }
 
-    // Common event handlers
-    this.shadowRoot.getElementById('overlay').addEventListener('click', () => this.hide());
-    this.shadowRoot.getElementById('close-btn').addEventListener('click', () => this.hide());
-    const handler = (e) => {
-      if (e.key === 'Escape') { this.hide(); document.removeEventListener('keydown', handler); }
-    };
-    document.addEventListener('keydown', handler);
+    // Common event handlers (keydown is managed once in connectedCallback/disconnectedCallback)
+    const overlay = this.shadowRoot.getElementById('overlay');
+    if (overlay) overlay.addEventListener('click', () => this.hide());
+    const closeBtn = this.shadowRoot.getElementById('close-btn');
+    if (closeBtn) closeBtn.addEventListener('click', () => this.hide());
   }
 
   _renderSwitch() {
@@ -944,7 +971,7 @@ class DporModal extends HTMLElement {
           <div class="section-title">Races found during this execution <span class="dim">(click to inspect)</span></div>
           ${exec.race_info.map((r, ri) => `
             <div class="race-item" data-race-index="${ri}">
-              Thread ${r.thread_id}: step ${r.current_step} conflicts with step ${r.prev_step}
+              Thread ${escapeHtml(r.thread_id)}: step ${escapeHtml(r.current_step)} conflicts with step ${escapeHtml(r.prev_step)}
               ${r.object ? ` on <strong>${this._escapeHtml(r.object)}</strong>` : ''}
             </div>
           `).join('')}
@@ -971,11 +998,11 @@ class DporModal extends HTMLElement {
           <div class="section-title">Switch Details</div>
           <div class="info-grid">
             <span class="info-label">Schedule index:</span><span>${sp.schedule_index}</span>
-            <span class="info-label">From:</span><span style="color:var(--blue)">${DATA.thread_names[sp.from_thread] || 'start'}</span>
-            <span class="info-label">To:</span><span style="color:var(--blue)">${DATA.thread_names[sp.to_thread]}</span>
-            <span class="info-label">Opcode:</span><span>${sp.opcode}</span>
-            ${sp.access_type ? `<span class="info-label">Access:</span><span>${sp.access_type}${sp.obj_type_name ? ' ' + sp.obj_type_name : ''}${sp.attr_name ? '.' + sp.attr_name : ''}</span>` : ''}
-            <span class="info-label">Location:</span><span>${this._shortFilename(sp.filename)}:${sp.lineno} in ${sp.function_name}</span>
+            <span class="info-label">From:</span><span style="color:var(--blue)">${this._escapeHtml(DATA.thread_names[sp.from_thread] || 'start')}</span>
+            <span class="info-label">To:</span><span style="color:var(--blue)">${this._escapeHtml(DATA.thread_names[sp.to_thread])}</span>
+            <span class="info-label">Opcode:</span><span>${this._escapeHtml(sp.opcode)}</span>
+            ${sp.access_type ? `<span class="info-label">Access:</span><span>${this._escapeHtml(`${sp.access_type}${sp.obj_type_name ? ' ' + sp.obj_type_name : ''}${sp.attr_name ? '.' + sp.attr_name : ''}`)}</span>` : ''}
+            <span class="info-label">Location:</span><span>${this._escapeHtml(this._shortFilename(sp.filename))}:${sp.lineno} in ${this._escapeHtml(sp.function_name)}</span>
           </div>
         </div>
 
@@ -1018,13 +1045,7 @@ class DporModal extends HTMLElement {
   _renderDeadlock() {
     const exec = DATA.executions[this._execIdx];
 
-    const lockIdToLabel = (() => {
-      const map = new Map();
-      for (const ex of DATA.executions)
-        for (const le of (ex.lock_events || []))
-          if (!map.has(le.lock_id)) map.set(le.lock_id, 'L' + map.size);
-      return map;
-    })();
+    const lockIdToLabel = LOCK_ID_TO_LABEL;
 
     // Reconstruct final lock state from lock_events (already truncated at deadlock point)
     const heldBy = new Map();    // lock_id → thread_id
@@ -1055,11 +1076,12 @@ class DporModal extends HTMLElement {
       const waiterStr = cycleNodes[i];       // "thread X"
       const lockStr   = cycleNodes[i + 1];   // "lock ID"
       const holderStr = cycleNodes[(i + 2) % cycleNodes.length]; // next thread (wraps)
-      if (!waiterStr.startsWith('thread ') || !lockStr.startsWith('lock ')) continue;
-      const waiterId = parseInt(waiterStr.slice(7));
+      if (!waiterStr.startsWith('thread ') || !(lockStr.startsWith('lock ') || lockStr.startsWith('row_lock '))) continue;
+      if (!holderStr || !holderStr.startsWith('thread ')) continue;
+      const waiterId = parseInt(waiterStr.slice(7), 10);
       const lockId   = parseLockRef(lockStr);
-      if (isNaN(lockId)) continue;
-      const holderId = parseInt(holderStr.slice(7));
+      const holderId = parseInt(holderStr.slice(7), 10);
+      if (Number.isNaN(waiterId) || Number.isNaN(lockId) || Number.isNaN(holderId)) continue;
       if (!waiting.has(lockId)) waiting.set(lockId, new Set());
       waiting.get(lockId).add(waiterId);
       if (!heldBy.has(lockId)) heldBy.set(lockId, holderId);
@@ -1069,7 +1091,7 @@ class DporModal extends HTMLElement {
     const allLockIds = new Set([...heldBy.keys(), ...waiting.keys()]);
     let tableRows = '';
     for (const lockId of allLockIds) {
-      const lbl = lockIdToLabel.get(lockId) || '?';
+      const lbl = lockIdToLabel.get(lockId) || (typeof lockId === 'string' ? lockId : '?');
       const holder = heldBy.get(lockId);
       const ws = waiting.get(lockId) || new Set();
       const holderStr = holder !== undefined ? (DATA.thread_names[holder] || `Thread ${holder}`) : '—';
@@ -1084,15 +1106,15 @@ class DporModal extends HTMLElement {
     }
     if (!tableRows) tableRows = `<tr><td colspan="3" style="padding:6px 12px;color:var(--text-dim)">No lock state recorded.</td></tr>`;
 
-    // Cycle description — append the starting node to visually close the cycle
+    // Cycle description — append the starting node only if the cycle isn't already closed
     let cycleHtml = '';
     if (cycleNodes.length > 0) {
-      const esc = (s) => { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; };
-      const displayNodes = [...cycleNodes, cycleNodes[0]]; // close the loop
+      const alreadyClosed = cycleNodes.length > 1 && cycleNodes[cycleNodes.length - 1] === cycleNodes[0];
+      const displayNodes = alreadyClosed ? cycleNodes : [...cycleNodes, cycleNodes[0]];
       const parts = displayNodes.map(p =>
         p.startsWith('thread ')
-          ? `<span style="color:var(--blue)">${esc(p)}</span>`
-          : `<span style="color:var(--yellow)">${esc(p)}</span>`
+          ? `<span style="color:var(--blue)">${escapeHtml(p)}</span>`
+          : `<span style="color:var(--yellow)">${escapeHtml(p)}</span>`
       );
       cycleHtml = `<div class="section">
         <div class="section-title">Wait-for cycle</div>
@@ -1133,13 +1155,7 @@ class DporModal extends HTMLElement {
     const le = events[this._leIdx];
     if (!le) { this.hide(); return; }
 
-    const lockIdToLabel = (() => {
-      const map = new Map();
-      for (const ex of DATA.executions)
-        for (const lev of (ex.lock_events || []))
-          if (!map.has(lev.lock_id)) map.set(lev.lock_id, 'L' + map.size);
-      return map;
-    })();
+    const lockIdToLabel = LOCK_ID_TO_LABEL;
 
     // State BEFORE this event (captured during timeline render; fallback: recompute)
     let stateSnap = this._lockStateAtEvent[this._leIdx];
@@ -1294,9 +1310,7 @@ class DporModal extends HTMLElement {
   }
 
   _escapeHtml(s) {
-    const div = document.createElement('div');
-    div.textContent = s;
-    return div.innerHTML;
+    return escapeHtml(s);
   }
 
   _shortFilename(path) {
@@ -1308,7 +1322,7 @@ customElements.define('dpor-modal', DporModal);
 
 // ---- <dpor-report> (root) ----
 class DporReport extends HTMLElement {
-  _isFail(ex) { return !ex.invariant_held || ex.was_deadlock; }
+  _isFail(ex) { return ex.invariant_held === false || ex.was_deadlock; }
 
   _filteredIndices() {
     if (!this._showFailed) return DATA.executions.map((_, i) => i);
@@ -1368,13 +1382,14 @@ class DporReport extends HTMLElement {
     });
 
     // Re-render nav on resize so page size adapts (e.g. device rotation)
-    window.addEventListener('resize', () => {
+    this._resizeHandler = () => {
       const nav = this.shadowRoot.querySelector('dpor-nav');
       if (nav) nav.render();
-    });
+    };
+    window.addEventListener('resize', this._resizeHandler);
 
     // Keyboard navigation: arrows switch traces or navigate modal
-    document.addEventListener('keydown', (e) => {
+    this._keydownHandler = (e) => {
       const modal = this.shadowRoot.querySelector('dpor-modal');
       const modalVisible = modal && modal._visible;
 
@@ -1389,14 +1404,17 @@ class DporReport extends HTMLElement {
         }
         e.preventDefault();
       }
-    });
+    };
+    document.addEventListener('keydown', this._keydownHandler);
 
     // Touch swipe navigation
     let touchStartX = 0;
-    document.addEventListener('touchstart', (e) => {
+    this._touchStartHandler = (e) => {
+      if (!e.touches || e.touches.length === 0) return;
       touchStartX = e.touches[0].clientX;
-    }, { passive: true });
-    document.addEventListener('touchend', (e) => {
+    };
+    this._touchEndHandler = (e) => {
+      if (!e.changedTouches || e.changedTouches.length === 0) return;
       const dx = e.changedTouches[0].clientX - touchStartX;
       if (Math.abs(dx) < 50) return; // too short
       const dir = dx < 0 ? 1 : -1; // swipe left = next, right = prev
@@ -1408,18 +1426,46 @@ class DporReport extends HTMLElement {
         // Navigate respecting the active filter
         this._navigateFiltered(dir);
       }
-    }, { passive: true });
+    };
+    document.addEventListener('touchstart', this._touchStartHandler, { passive: true });
+    document.addEventListener('touchend', this._touchEndHandler, { passive: true });
+  }
+
+  disconnectedCallback() {
+    if (this._resizeHandler) {
+      window.removeEventListener('resize', this._resizeHandler);
+      this._resizeHandler = null;
+    }
+    if (this._keydownHandler) {
+      document.removeEventListener('keydown', this._keydownHandler);
+      this._keydownHandler = null;
+    }
+    if (this._touchStartHandler) {
+      document.removeEventListener('touchstart', this._touchStartHandler);
+      this._touchStartHandler = null;
+    }
+    if (this._touchEndHandler) {
+      document.removeEventListener('touchend', this._touchEndHandler);
+      this._touchEndHandler = null;
+    }
   }
 
   render() {
-    this.shadowRoot.innerHTML = `
-      <style>
-        :host { display: block; min-height: 100vh; }
-      </style>
-      <dpor-nav current="${this._currentExec}"></dpor-nav>
-      <dpor-timeline execution="${this._currentExec}"></dpor-timeline>
-      <dpor-modal></dpor-modal>
-    `;
+    let nav = this.shadowRoot.querySelector('dpor-nav');
+    let timeline = this.shadowRoot.querySelector('dpor-timeline');
+    if (!nav || !timeline) {
+      this.shadowRoot.innerHTML = `
+        <style>
+          :host { display: block; min-height: 100vh; }
+        </style>
+        <dpor-nav current="${this._currentExec}"></dpor-nav>
+        <dpor-timeline execution="${this._currentExec}"></dpor-timeline>
+        <dpor-modal></dpor-modal>
+      `;
+      return;
+    }
+    nav.setAttribute('current', String(this._currentExec));
+    timeline.setAttribute('execution', String(this._currentExec));
   }
 }
 customElements.define('dpor-report', DporReport);

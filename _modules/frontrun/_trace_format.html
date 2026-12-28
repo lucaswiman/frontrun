@@ -5,12 +5,12 @@
     <meta name="color-scheme" content="light dark"><link rel="index" title="Index" href="../../genindex.html"><link rel="search" title="Search" href="../../search.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/_modules/frontrun/_trace_format.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>frontrun._trace_format - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>frontrun._trace_format - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=55531714" />
     
     
 
@@ -162,7 +162,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="../../index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="../../index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -183,7 +183,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="../../index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="../../search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -201,7 +201,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -262,10 +262,12 @@
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">dis</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">linecache</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span><span class="p">,</span> <span class="n">replace</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">weakref</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span><span class="p">,</span> <span class="n">field</span><span class="p">,</span> <span class="n">replace</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._cooperative</span><span class="w"> </span><span class="kn">import</span> <span class="n">real_lock</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._real_threading</span><span class="w"> </span><span class="kn">import</span> <span class="n">lock</span> <span class="k">as</span> <span class="n">real_lock</span>
 
 <span class="c1"># ---------------------------------------------------------------------------</span>
 <span class="c1"># Data structures</span>
@@ -307,7 +309,8 @@
     <span class="n">attr_name</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="n">obj_type_name</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="n">call_chain</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
-    <span class="n">detail</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
+    <span class="n">detail</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">opcodes</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]]</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">default_factory</span><span class="o">=</span><span class="nb">list</span><span class="p">,</span> <span class="nb">repr</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">compare</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span></div>
 
 
 
@@ -459,7 +462,6 @@
         <span class="n">op</span> <span class="o">=</span> <span class="n">instr</span><span class="o">.</span><span class="n">opname</span>
         <span class="n">access_type</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="n">attr_name</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="n">obj</span><span class="p">:</span> <span class="n">Any</span> <span class="o">=</span> <span class="kc">None</span>
 
         <span class="k">if</span> <span class="n">op</span> <span class="o">==</span> <span class="s2">"LOAD_ATTR"</span><span class="p">:</span>
             <span class="n">access_type</span> <span class="o">=</span> <span class="s2">"read"</span>
@@ -486,7 +488,6 @@
             <span class="n">opcode</span><span class="o">=</span><span class="n">op</span><span class="p">,</span>
             <span class="n">access_type</span><span class="o">=</span><span class="n">access_type</span><span class="p">,</span>
             <span class="n">attr_name</span><span class="o">=</span><span class="n">attr_name</span><span class="p">,</span>
-            <span class="n">obj</span><span class="o">=</span><span class="n">obj</span><span class="p">,</span>
         <span class="p">)</span></div>
 </div>
 
@@ -494,11 +495,10 @@
 
 <span class="c1"># Lightweight instruction cache (separate from DPOR's to avoid cross-module coupling).</span>
 <span class="c1">#</span>
-<span class="c1"># Keyed by the code object itself (not ``id(code)``).  Using the code object as</span>
-<span class="c1"># the dict key keeps a strong reference, which prevents the object from being</span>
-<span class="c1"># garbage-collected while cached.  This eliminates the stale-cache bug where a</span>
-<span class="c1"># GC'd code object's id was reused by a new one.</span>
-<span class="n">_instr_cache</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="n">Any</span><span class="p">,</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">dis</span><span class="o">.</span><span class="n">Instruction</span><span class="p">]]</span> <span class="o">=</span> <span class="p">{}</span>
+<span class="c1"># Keyed weakly by the code object itself so GC'd dynamic code objects are evicted</span>
+<span class="c1"># automatically instead of leaking memory, while live code objects cannot collide</span>
+<span class="c1"># on reused id() values.</span>
+<span class="n">_instr_cache</span><span class="p">:</span> <span class="n">weakref</span><span class="o">.</span><span class="n">WeakKeyDictionary</span><span class="p">[</span><span class="n">Any</span><span class="p">,</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">dis</span><span class="o">.</span><span class="n">Instruction</span><span class="p">]]</span> <span class="o">=</span> <span class="n">weakref</span><span class="o">.</span><span class="n">WeakKeyDictionary</span><span class="p">()</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_get_instruction</span><span class="p">(</span><span class="n">code</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">offset</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">dis</span><span class="o">.</span><span class="n">Instruction</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
@@ -555,21 +555,29 @@
         <span class="n">ev_key</span> <span class="o">=</span> <span class="p">(</span><span class="n">ev</span><span class="o">.</span><span class="n">obj_type_name</span><span class="p">,</span> <span class="n">ev</span><span class="o">.</span><span class="n">attr_name</span><span class="p">)</span>
         <span class="n">same_key</span> <span class="o">=</span> <span class="n">ev_key</span> <span class="o">==</span> <span class="n">prev_key</span>
 
+        <span class="n">ev_opcode</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">ev</span><span class="p">,</span> <span class="s2">"opcode"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="n">ev_opcodes</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]]</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="p">[(</span><span class="n">ev_opcode</span><span class="p">,</span> <span class="n">ev</span><span class="o">.</span><span class="n">attr_name</span><span class="p">)]</span> <span class="k">if</span> <span class="n">ev_opcode</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="nb">list</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">ev</span><span class="p">,</span> <span class="s2">"opcodes"</span><span class="p">,</span> <span class="p">()))</span>
+        <span class="p">)</span>
+
         <span class="k">if</span> <span class="n">same_line</span> <span class="ow">and</span> <span class="n">same_key</span> <span class="ow">and</span> <span class="n">result</span><span class="p">:</span>
             <span class="n">last</span> <span class="o">=</span> <span class="n">result</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
             <span class="c1"># Merge access types</span>
             <span class="k">if</span> <span class="n">last</span><span class="o">.</span><span class="n">access_type</span> <span class="o">!=</span> <span class="n">ev</span><span class="o">.</span><span class="n">access_type</span> <span class="ow">and</span> <span class="n">ev</span><span class="o">.</span><span class="n">access_type</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="k">if</span> <span class="n">last</span><span class="o">.</span><span class="n">access_type</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                     <span class="n">last</span><span class="o">.</span><span class="n">access_type</span> <span class="o">=</span> <span class="n">ev</span><span class="o">.</span><span class="n">access_type</span>
-                <span class="k">elif</span> <span class="n">last</span><span class="o">.</span><span class="n">access_type</span> <span class="o">==</span> <span class="s2">"read"</span> <span class="ow">and</span> <span class="n">ev</span><span class="o">.</span><span class="n">access_type</span> <span class="o">==</span> <span class="s2">"write"</span><span class="p">:</span>
+                <span class="k">elif</span> <span class="n">last</span><span class="o">.</span><span class="n">access_type</span> <span class="o">==</span> <span class="s2">"read"</span> <span class="ow">and</span> <span class="n">ev</span><span class="o">.</span><span class="n">access_type</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"write"</span><span class="p">,</span> <span class="s2">"read+write"</span><span class="p">):</span>
                     <span class="n">last</span><span class="o">.</span><span class="n">access_type</span> <span class="o">=</span> <span class="s2">"read+write"</span>
-                <span class="k">elif</span> <span class="n">last</span><span class="o">.</span><span class="n">access_type</span> <span class="o">==</span> <span class="s2">"write"</span> <span class="ow">and</span> <span class="n">ev</span><span class="o">.</span><span class="n">access_type</span> <span class="o">==</span> <span class="s2">"read"</span><span class="p">:</span>
+                <span class="k">elif</span> <span class="n">last</span><span class="o">.</span><span class="n">access_type</span> <span class="o">==</span> <span class="s2">"write"</span> <span class="ow">and</span> <span class="n">ev</span><span class="o">.</span><span class="n">access_type</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"read"</span><span class="p">,</span> <span class="s2">"read+write"</span><span class="p">):</span>
                     <span class="n">last</span><span class="o">.</span><span class="n">access_type</span> <span class="o">=</span> <span class="s2">"read+write"</span>
-            <span class="c1"># Prefer more specific attr info</span>
+            <span class="c1"># Prefer more specific attr/detail info</span>
             <span class="k">if</span> <span class="n">ev</span><span class="o">.</span><span class="n">attr_name</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">last</span><span class="o">.</span><span class="n">attr_name</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="n">last</span><span class="o">.</span><span class="n">attr_name</span> <span class="o">=</span> <span class="n">ev</span><span class="o">.</span><span class="n">attr_name</span>
             <span class="k">if</span> <span class="n">ev</span><span class="o">.</span><span class="n">obj_type_name</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">last</span><span class="o">.</span><span class="n">obj_type_name</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="n">last</span><span class="o">.</span><span class="n">obj_type_name</span> <span class="o">=</span> <span class="n">ev</span><span class="o">.</span><span class="n">obj_type_name</span>
+            <span class="k">if</span> <span class="n">ev</span><span class="o">.</span><span class="n">detail</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">last</span><span class="o">.</span><span class="n">detail</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">last</span><span class="o">.</span><span class="n">detail</span> <span class="o">=</span> <span class="n">ev</span><span class="o">.</span><span class="n">detail</span>
+            <span class="n">last</span><span class="o">.</span><span class="n">opcodes</span><span class="o">.</span><span class="n">extend</span><span class="p">(</span><span class="n">ev_opcodes</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="n">source_line</span> <span class="o">=</span> <span class="n">linecache</span><span class="o">.</span><span class="n">getline</span><span class="p">(</span><span class="n">ev</span><span class="o">.</span><span class="n">filename</span><span class="p">,</span> <span class="n">ev</span><span class="o">.</span><span class="n">lineno</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
             <span class="n">result</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
@@ -584,6 +592,7 @@
                     <span class="n">obj_type_name</span><span class="o">=</span><span class="n">ev</span><span class="o">.</span><span class="n">obj_type_name</span><span class="p">,</span>
                     <span class="n">call_chain</span><span class="o">=</span><span class="n">ev</span><span class="o">.</span><span class="n">call_chain</span><span class="p">,</span>
                     <span class="n">detail</span><span class="o">=</span><span class="n">ev</span><span class="o">.</span><span class="n">detail</span><span class="p">,</span>
+                    <span class="n">opcodes</span><span class="o">=</span><span class="n">ev_opcodes</span><span class="p">,</span>
                 <span class="p">)</span>
             <span class="p">)</span>
             <span class="n">prev_tid</span> <span class="o">=</span> <span class="n">ev</span><span class="o">.</span><span class="n">thread_id</span>
@@ -624,13 +633,25 @@
     <span class="k">if</span> <span class="ow">not</span> <span class="n">events</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">ConflictInfo</span><span class="p">(</span><span class="n">pattern</span><span class="o">=</span><span class="s2">"unknown"</span><span class="p">,</span> <span class="n">summary</span><span class="o">=</span><span class="s2">"No shared-state accesses recorded."</span><span class="p">)</span>
 
-    <span class="c1"># Track per-attribute access sequences across threads</span>
-    <span class="c1"># Group by (obj_type, attr_name), look for cross-thread read-before-write patterns</span>
+    <span class="c1"># Track per-attribute access sequences across threads.</span>
+    <span class="c1"># Expand merged "read+write" source-line events (such as ``x += 1``) into</span>
+    <span class="c1"># ordered read/write steps so two threads executing an augmented assign on</span>
+    <span class="c1"># the same line are recognized as a lost update rather than write-write.</span>
     <span class="n">attr_accesses</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span> <span class="nb">str</span><span class="p">],</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">str</span><span class="p">]]]</span> <span class="o">=</span> <span class="p">{}</span>
     <span class="n">io_attrs</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span> <span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
     <span class="k">for</span> <span class="n">ev</span> <span class="ow">in</span> <span class="n">events</span><span class="p">:</span>
         <span class="n">key</span> <span class="o">=</span> <span class="p">(</span><span class="n">ev</span><span class="o">.</span><span class="n">obj_type_name</span><span class="p">,</span> <span class="n">ev</span><span class="o">.</span><span class="n">attr_name</span> <span class="ow">or</span> <span class="s2">"(unknown)"</span><span class="p">)</span>
-        <span class="n">attr_accesses</span><span class="o">.</span><span class="n">setdefault</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="p">[])</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">ev</span><span class="o">.</span><span class="n">thread_id</span><span class="p">,</span> <span class="n">ev</span><span class="o">.</span><span class="n">access_type</span> <span class="ow">or</span> <span class="s2">"unknown"</span><span class="p">))</span>
+        <span class="n">seq</span> <span class="o">=</span> <span class="n">attr_accesses</span><span class="o">.</span><span class="n">setdefault</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="p">[])</span>
+        <span class="n">atype</span> <span class="o">=</span> <span class="n">ev</span><span class="o">.</span><span class="n">access_type</span> <span class="ow">or</span> <span class="s2">"unknown"</span>
+        <span class="k">if</span> <span class="n">atype</span> <span class="o">==</span> <span class="s2">"read+write"</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">ev</span><span class="o">.</span><span class="n">opcodes</span> <span class="ow">and</span> <span class="n">ev</span><span class="o">.</span><span class="n">opcodes</span><span class="p">[</span><span class="mi">0</span><span class="p">][</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">startswith</span><span class="p">((</span><span class="s2">"STORE"</span><span class="p">,</span> <span class="s2">"DELETE"</span><span class="p">)):</span>
+                <span class="n">seq</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">ev</span><span class="o">.</span><span class="n">thread_id</span><span class="p">,</span> <span class="s2">"write"</span><span class="p">))</span>
+                <span class="n">seq</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">ev</span><span class="o">.</span><span class="n">thread_id</span><span class="p">,</span> <span class="s2">"read"</span><span class="p">))</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">seq</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">ev</span><span class="o">.</span><span class="n">thread_id</span><span class="p">,</span> <span class="s2">"read"</span><span class="p">))</span>
+                <span class="n">seq</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">ev</span><span class="o">.</span><span class="n">thread_id</span><span class="p">,</span> <span class="s2">"write"</span><span class="p">))</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">seq</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">ev</span><span class="o">.</span><span class="n">thread_id</span><span class="p">,</span> <span class="n">atype</span><span class="p">))</span>
         <span class="k">if</span> <span class="n">ev</span><span class="o">.</span><span class="n">obj_type_name</span> <span class="o">==</span> <span class="s2">"IO"</span><span class="p">:</span>
             <span class="n">io_attrs</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">key</span><span class="p">)</span>
 
@@ -671,14 +692,15 @@
                     <span class="n">writes_start</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="n">w_a</span><span class="p">,</span> <span class="n">w_b</span><span class="p">)</span>
                     <span class="k">if</span> <span class="n">r_a</span> <span class="o">&lt;</span> <span class="n">writes_start</span> <span class="ow">and</span> <span class="n">r_b</span> <span class="o">&lt;</span> <span class="n">writes_start</span><span class="p">:</span>
                         <span class="k">if</span> <span class="n">is_io</span><span class="p">:</span>
-                            <span class="n">io_fallback</span> <span class="o">=</span> <span class="n">io_fallback</span> <span class="ow">or</span> <span class="n">ConflictInfo</span><span class="p">(</span>
-                                <span class="n">pattern</span><span class="o">=</span><span class="s2">"lost_update"</span><span class="p">,</span>
-                                <span class="n">summary</span><span class="o">=</span><span class="p">(</span>
-                                    <span class="sa">f</span><span class="s2">"Lost update via database I/O: threads </span><span class="si">{</span><span class="n">t_a</span><span class="si">}</span><span class="s2"> and </span><span class="si">{</span><span class="n">t_b</span><span class="si">}</span><span class="s2"> "</span>
-                                    <span class="sa">f</span><span class="s2">"both queried </span><span class="si">{</span><span class="n">attr_display</span><span class="si">}</span><span class="s2"> before either committed."</span>
-                                <span class="p">),</span>
-                                <span class="n">attr_name</span><span class="o">=</span><span class="n">attr_name</span><span class="p">,</span>
-                            <span class="p">)</span>
+                            <span class="k">if</span> <span class="n">io_fallback</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">io_fallback</span><span class="o">.</span><span class="n">pattern</span> <span class="o">!=</span> <span class="s2">"lost_update"</span><span class="p">:</span>
+                                <span class="n">io_fallback</span> <span class="o">=</span> <span class="n">ConflictInfo</span><span class="p">(</span>
+                                    <span class="n">pattern</span><span class="o">=</span><span class="s2">"lost_update"</span><span class="p">,</span>
+                                    <span class="n">summary</span><span class="o">=</span><span class="p">(</span>
+                                        <span class="sa">f</span><span class="s2">"Lost update via database I/O: threads </span><span class="si">{</span><span class="n">t_a</span><span class="si">}</span><span class="s2"> and </span><span class="si">{</span><span class="n">t_b</span><span class="si">}</span><span class="s2"> "</span>
+                                        <span class="sa">f</span><span class="s2">"both queried </span><span class="si">{</span><span class="n">attr_display</span><span class="si">}</span><span class="s2"> before either committed."</span>
+                                    <span class="p">),</span>
+                                    <span class="n">attr_name</span><span class="o">=</span><span class="n">attr_name</span><span class="p">,</span>
+                                <span class="p">)</span>
                         <span class="k">else</span><span class="p">:</span>
                             <span class="k">return</span> <span class="n">ConflictInfo</span><span class="p">(</span>
                                 <span class="n">pattern</span><span class="o">=</span><span class="s2">"lost_update"</span><span class="p">,</span>
@@ -803,16 +825,24 @@
 <span class="sd">    """</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="n">events</span><span class="p">:</span>
         <span class="k">return</span> <span class="p">[]</span>
-    <span class="n">result</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">SourceLineEvent</span><span class="p">]</span> <span class="o">=</span> <span class="p">[</span><span class="n">replace</span><span class="p">(</span><span class="n">events</span><span class="p">[</span><span class="mi">0</span><span class="p">])]</span>
+    <span class="n">result</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">SourceLineEvent</span><span class="p">]</span> <span class="o">=</span> <span class="p">[</span><span class="n">replace</span><span class="p">(</span><span class="n">events</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">opcodes</span><span class="o">=</span><span class="nb">list</span><span class="p">(</span><span class="n">events</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">opcodes</span><span class="p">))]</span>
     <span class="k">for</span> <span class="n">ev</span> <span class="ow">in</span> <span class="n">events</span><span class="p">[</span><span class="mi">1</span><span class="p">:]:</span>
         <span class="n">prev</span> <span class="o">=</span> <span class="n">result</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
-        <span class="k">if</span> <span class="n">ev</span><span class="o">.</span><span class="n">thread_id</span> <span class="o">==</span> <span class="n">prev</span><span class="o">.</span><span class="n">thread_id</span> <span class="ow">and</span> <span class="n">ev</span><span class="o">.</span><span class="n">lineno</span> <span class="o">==</span> <span class="n">prev</span><span class="o">.</span><span class="n">lineno</span> <span class="ow">and</span> <span class="n">ev</span><span class="o">.</span><span class="n">filename</span> <span class="o">==</span> <span class="n">prev</span><span class="o">.</span><span class="n">filename</span><span class="p">:</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="n">ev</span><span class="o">.</span><span class="n">thread_id</span> <span class="o">==</span> <span class="n">prev</span><span class="o">.</span><span class="n">thread_id</span>
+            <span class="ow">and</span> <span class="n">ev</span><span class="o">.</span><span class="n">lineno</span> <span class="o">==</span> <span class="n">prev</span><span class="o">.</span><span class="n">lineno</span>
+            <span class="ow">and</span> <span class="n">ev</span><span class="o">.</span><span class="n">filename</span> <span class="o">==</span> <span class="n">prev</span><span class="o">.</span><span class="n">filename</span>
+            <span class="ow">and</span> <span class="p">(</span><span class="n">ev</span><span class="o">.</span><span class="n">obj_type_name</span><span class="p">,</span> <span class="n">ev</span><span class="o">.</span><span class="n">attr_name</span><span class="p">)</span> <span class="o">==</span> <span class="p">(</span><span class="n">prev</span><span class="o">.</span><span class="n">obj_type_name</span><span class="p">,</span> <span class="n">prev</span><span class="o">.</span><span class="n">attr_name</span><span class="p">)</span>
+        <span class="p">):</span>
             <span class="k">if</span> <span class="n">ev</span><span class="o">.</span><span class="n">access_type</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"write"</span><span class="p">,</span> <span class="s2">"read+write"</span><span class="p">)</span> <span class="ow">and</span> <span class="n">prev</span><span class="o">.</span><span class="n">access_type</span> <span class="o">==</span> <span class="s2">"read"</span><span class="p">:</span>
                 <span class="n">prev</span><span class="o">.</span><span class="n">access_type</span> <span class="o">=</span> <span class="s2">"read+write"</span>
             <span class="k">elif</span> <span class="n">ev</span><span class="o">.</span><span class="n">access_type</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"read"</span><span class="p">,</span> <span class="s2">"read+write"</span><span class="p">)</span> <span class="ow">and</span> <span class="n">prev</span><span class="o">.</span><span class="n">access_type</span> <span class="o">==</span> <span class="s2">"write"</span><span class="p">:</span>
                 <span class="n">prev</span><span class="o">.</span><span class="n">access_type</span> <span class="o">=</span> <span class="s2">"read+write"</span>
+            <span class="k">if</span> <span class="n">ev</span><span class="o">.</span><span class="n">detail</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">prev</span><span class="o">.</span><span class="n">detail</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">prev</span><span class="o">.</span><span class="n">detail</span> <span class="o">=</span> <span class="n">ev</span><span class="o">.</span><span class="n">detail</span>
+            <span class="n">prev</span><span class="o">.</span><span class="n">opcodes</span><span class="o">.</span><span class="n">extend</span><span class="p">(</span><span class="n">ev</span><span class="o">.</span><span class="n">opcodes</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="n">result</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">replace</span><span class="p">(</span><span class="n">ev</span><span class="p">))</span>
+            <span class="n">result</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">replace</span><span class="p">(</span><span class="n">ev</span><span class="p">,</span> <span class="n">opcodes</span><span class="o">=</span><span class="nb">list</span><span class="p">(</span><span class="n">ev</span><span class="o">.</span><span class="n">opcodes</span><span class="p">)))</span>
     <span class="k">return</span> <span class="n">result</span>
 
 
@@ -893,11 +923,11 @@
     <span class="c1"># Filter and deduplicate</span>
     <span class="n">shared</span> <span class="o">=</span> <span class="n">filter_to_shared_accesses</span><span class="p">(</span><span class="n">events</span><span class="p">)</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="n">shared</span><span class="p">:</span>
-        <span class="k">return</span> <span class="n">_format_no_shared_accesses</span><span class="p">(</span><span class="n">events</span><span class="p">,</span> <span class="n">num_explored</span><span class="o">=</span><span class="n">num_explored</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">_format_no_shared_accesses</span><span class="p">(</span><span class="n">num_explored</span><span class="o">=</span><span class="n">num_explored</span><span class="p">)</span>
 
     <span class="n">lines</span> <span class="o">=</span> <span class="n">deduplicate_to_source_lines</span><span class="p">(</span><span class="n">shared</span><span class="p">)</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="n">lines</span><span class="p">:</span>
-        <span class="k">return</span> <span class="n">_format_no_shared_accesses</span><span class="p">(</span><span class="n">events</span><span class="p">,</span> <span class="n">num_explored</span><span class="o">=</span><span class="n">num_explored</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">_format_no_shared_accesses</span><span class="p">(</span><span class="n">num_explored</span><span class="o">=</span><span class="n">num_explored</span><span class="p">)</span>
 
     <span class="n">conflict</span> <span class="o">=</span> <span class="n">classify_conflict</span><span class="p">(</span><span class="n">lines</span><span class="p">)</span>
 
@@ -918,7 +948,7 @@
 
     <span class="c1"># Interleaved trace</span>
     <span class="n">parts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s2">""</span><span class="p">)</span>
-    <span class="n">max_thread_label</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">name</span><span class="p">)</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">thread_names</span><span class="p">)</span>
+    <span class="n">max_thread_label</span> <span class="o">=</span> <span class="nb">max</span><span class="p">((</span><span class="nb">len</span><span class="p">(</span><span class="n">name</span><span class="p">)</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">thread_names</span><span class="p">),</span> <span class="n">default</span><span class="o">=</span><span class="mi">8</span><span class="p">)</span>
 
     <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">condensed</span><span class="p">:</span>
         <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="n">CollapsedRun</span><span class="p">):</span>
@@ -972,15 +1002,9 @@
 
         <span class="c1"># Optional opcode detail</span>
         <span class="k">if</span> <span class="n">show_opcodes</span><span class="p">:</span>
-            <span class="c1"># Show the raw opcodes that contributed to this source line</span>
-            <span class="n">matching</span> <span class="o">=</span> <span class="p">[</span>
-                <span class="n">ev</span>
-                <span class="k">for</span> <span class="n">ev</span> <span class="ow">in</span> <span class="n">shared</span>
-                <span class="k">if</span> <span class="n">ev</span><span class="o">.</span><span class="n">thread_id</span> <span class="o">==</span> <span class="n">line_ev</span><span class="o">.</span><span class="n">thread_id</span> <span class="ow">and</span> <span class="n">ev</span><span class="o">.</span><span class="n">lineno</span> <span class="o">==</span> <span class="n">line_ev</span><span class="o">.</span><span class="n">lineno</span> <span class="ow">and</span> <span class="n">ev</span><span class="o">.</span><span class="n">filename</span> <span class="o">==</span> <span class="n">line_ev</span><span class="o">.</span><span class="n">filename</span>
-            <span class="p">]</span>
-            <span class="k">for</span> <span class="n">ev</span> <span class="ow">in</span> <span class="n">matching</span><span class="p">:</span>
-                <span class="n">attr_detail</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">" .</span><span class="si">{</span><span class="n">ev</span><span class="o">.</span><span class="n">attr_name</span><span class="si">}</span><span class="s2">"</span> <span class="k">if</span> <span class="n">ev</span><span class="o">.</span><span class="n">attr_name</span> <span class="k">else</span> <span class="s2">""</span>
-                <span class="n">parts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"  </span><span class="si">{</span><span class="s1">''</span><span class="si">:</span><span class="s2">&gt;</span><span class="si">{</span><span class="n">max_thread_label</span><span class="si">}}</span><span class="s2"> |   </span><span class="si">{</span><span class="n">ev</span><span class="o">.</span><span class="n">opcode</span><span class="si">}{</span><span class="n">attr_detail</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+            <span class="k">for</span> <span class="n">op_name</span><span class="p">,</span> <span class="n">op_attr</span> <span class="ow">in</span> <span class="n">line_ev</span><span class="o">.</span><span class="n">opcodes</span><span class="p">:</span>
+                <span class="n">attr_detail</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">" .</span><span class="si">{</span><span class="n">op_attr</span><span class="si">}</span><span class="s2">"</span> <span class="k">if</span> <span class="n">op_attr</span> <span class="k">else</span> <span class="s2">""</span>
+                <span class="n">parts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"  </span><span class="si">{</span><span class="s1">''</span><span class="si">:</span><span class="s2">&gt;</span><span class="si">{</span><span class="n">max_thread_label</span><span class="si">}}</span><span class="s2"> |   </span><span class="si">{</span><span class="n">op_name</span><span class="si">}{</span><span class="n">attr_detail</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
     <span class="c1"># Invariant description</span>
     <span class="k">if</span> <span class="n">invariant_desc</span><span class="p">:</span>
@@ -998,7 +1022,7 @@
 
 
 
-<span class="k">def</span><span class="w"> </span><span class="nf">_format_no_shared_accesses</span><span class="p">(</span><span class="n">events</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">TraceEvent</span><span class="p">],</span> <span class="o">*</span><span class="p">,</span> <span class="n">num_explored</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">_format_no_shared_accesses</span><span class="p">(</span><span class="o">*</span><span class="p">,</span> <span class="n">num_explored</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Fallback when no shared-state accesses were detected."""</span>
     <span class="k">if</span> <span class="n">num_explored</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
         <span class="k">return</span> <span class="sa">f</span><span class="s2">"Race condition found after </span><span class="si">{</span><span class="n">num_explored</span><span class="si">}</span><span class="s2"> interleavings (no shared-state accesses recorded).</span><span class="se">\n</span><span class="s2">"</span>
@@ -1007,10 +1031,7 @@
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_short_filename</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Convert an absolute path to a short display name."""</span>
-    <span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
-
-    <span class="n">basename</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">basename</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
-    <span class="k">return</span> <span class="n">basename</span>
+    <span class="k">return</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">basename</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
 </pre></div>
         </article>
       </div>

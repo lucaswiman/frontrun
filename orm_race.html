@@ -13,12 +13,12 @@
 <link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="SQL Conflict Detection – Technical Details" href="sql-technical-details.html"><link rel="prev" title="Examples" href="examples.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/orm_race.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>SQLAlchemy Lost-Update Race Condition - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>SQLAlchemy Lost-Update Race Condition - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=55531714" />
     
     
 
@@ -170,7 +170,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -191,7 +191,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -209,7 +209,7 @@
 <li class="toctree-l1"><a class="reference internal" href="dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples.html">Examples</a></li>
 <li class="toctree-l1 current current-page"><a class="current reference internal" href="#">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -557,6 +557,10 @@ make<span class="w"> </span>build-examples-3.11<span class="w"> </span>build-io
 
 <span class="c1"># Create the test database (if it doesn't exist)</span>
 createdb<span class="w"> </span>frontrun_test
+
+<span class="c1"># Note: examples/orm_race.py honors DATABASE_URL when set, but refuses to</span>
+<span class="c1"># drop/recreate tables unless the database name contains "test" (or</span>
+<span class="c1"># FRONTRUN_ALLOW_DESTRUCTIVE_DB=1 is explicitly set).</span>
 
 <span class="c1"># Run via the frontrun CLI for C-level I/O interception</span>
 frontrun<span class="w"> </span>.venv-3.11/bin/python<span class="w"> </span>examples/orm_race.py

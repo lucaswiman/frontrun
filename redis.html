@@ -13,12 +13,12 @@
 <link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="Cross-Process Exploration" href="cross_process.html"><link rel="prev" title="SQL Conflict Detection – Technical Details" href="sql-technical-details.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/redis.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>Redis Conflict Detection – Technical Details - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>Redis Conflict Detection – Technical Details - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=55531714" />
     
     
 
@@ -170,7 +170,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -191,7 +191,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -209,7 +209,7 @@
 <li class="toctree-l1"><a class="reference internal" href="dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -308,14 +308,20 @@ commands like <code class="docutils literal notranslate"><span class="pre">FLUSH
 <li><p>Geo commands: <code class="docutils literal notranslate"><span class="pre">GEOPOS</span></code>/<code class="docutils literal notranslate"><span class="pre">GEODIST</span></code> (read), <code class="docutils literal notranslate"><span class="pre">GEOADD</span></code> (write),
 <code class="docutils literal notranslate"><span class="pre">GEORADIUS</span></code>/<code class="docutils literal notranslate"><span class="pre">GEORADIUSBYMEMBER</span></code> (read, or read+write if <code class="docutils literal notranslate"><span class="pre">STORE</span></code>/<code class="docutils literal notranslate"><span class="pre">STOREDIST</span></code> is used).</p></li>
 <li><p>Script commands: <code class="docutils literal notranslate"><span class="pre">EVAL</span></code>/<code class="docutils literal notranslate"><span class="pre">EVALSHA</span></code>/<code class="docutils literal notranslate"><span class="pre">FCALL</span></code> conservatively report all
-key arguments as read+write (scripts may do anything).</p></li>
-<li><p>Transaction control: <code class="docutils literal notranslate"><span class="pre">MULTI</span></code>/<code class="docutils literal notranslate"><span class="pre">EXEC</span></code>/<code class="docutils literal notranslate"><span class="pre">DISCARD</span></code>/<code class="docutils literal notranslate"><span class="pre">WATCH</span></code>/<code class="docutils literal notranslate"><span class="pre">UNWATCH</span></code> are
-flagged as <code class="docutils literal notranslate"><span class="pre">is_transaction_control=True</span></code> with no key sets.</p></li>
+declared key arguments as writes (and fall back to a database-wide keyspace
+write when <code class="docutils literal notranslate"><span class="pre">numkeys</span> <span class="pre">==</span> <span class="pre">0</span></code> or unparseable); <code class="docutils literal notranslate"><span class="pre">EVAL_RO</span></code>/<code class="docutils literal notranslate"><span class="pre">EVALSHA_RO</span></code>/<code class="docutils literal notranslate"><span class="pre">FCALL_RO</span></code>
+report their declared key arguments as reads.</p></li>
+<li><p>Transaction control: <code class="docutils literal notranslate"><span class="pre">MULTI</span></code>/<code class="docutils literal notranslate"><span class="pre">EXEC</span></code>/<code class="docutils literal notranslate"><span class="pre">DISCARD</span></code>/<code class="docutils literal notranslate"><span class="pre">UNWATCH</span></code> are
+flagged as <code class="docutils literal notranslate"><span class="pre">is_transaction_control=True</span></code> with no key sets. <code class="docutils literal notranslate"><span class="pre">WATCH</span></code> is
+also flagged as <code class="docutils literal notranslate"><span class="pre">is_transaction_control=True</span></code> and reports its argument
+keys as reads for conflict detection.</p></li>
 <li><p>Server/cluster commands: <code class="docutils literal notranslate"><span class="pre">PING</span></code>, <code class="docutils literal notranslate"><span class="pre">INFO</span></code>, <code class="docutils literal notranslate"><span class="pre">CONFIG</span></code>, <code class="docutils literal notranslate"><span class="pre">CLUSTER</span></code>, etc. produce
 empty read/write sets (no DPOR conflict).</p></li>
 </ul>
-<p>Over 160 Redis commands are handled explicitly; any unrecognised command falls
-back to a conservative read+write classification on all its key arguments.</p>
+<p>Over 160 Redis commands are handled explicitly; any unrecognised command (or
+unrecognised subcommand under a multi-word command family) falls back
+conservatively to a database-wide keyspace write (plus the first key argument,
+if present) so unknown mutations are never silently dropped.</p>
 <p><strong>Stage 2 – Monkey-patching</strong> (<code class="docutils literal notranslate"><span class="pre">_redis_client.py</span></code> for sync,
 <code class="docutils literal notranslate"><span class="pre">_redis_client_async.py</span></code> for async).
 <code class="docutils literal notranslate"><span class="pre">patch_redis()</span></code> / <code class="docutils literal notranslate"><span class="pre">patch_redis_async()</span></code> wraps the low-level
@@ -365,11 +371,12 @@ DPOR backtrack points from connection management code.</p>
 </section>
 <section id="pipeline-support">
 <h2>Pipeline support<a class="headerlink" href="#pipeline-support" title="Link to this heading">¶</a></h2>
-<p>Each command in a redis-py pipeline is intercepted individually when
-<code class="docutils literal notranslate"><span class="pre">pipe.execute()</span></code> runs (the wrapper walks the accumulated command stack).
-The commands are batched and sent to Redis in one round trip, but DPOR sees
-each command’s read/write set separately and can explore interleaving at the
-command level.</p>
+<p>Each command in a redis-py pipeline is parsed individually when
+<code class="docutils literal notranslate"><span class="pre">pipe.execute()</span></code> runs (the wrapper walks the accumulated command stack), and
+each command’s read/write key sets are reported to DPOR. However, the entire
+<code class="docutils literal notranslate"><span class="pre">pipe.execute()</span></code> runs inside a single <code class="docutils literal notranslate"><span class="pre">redis:PIPELINE</span></code> scheduling envelope,
+so a peer cannot be scheduled <em>between</em> two queued commands inside the same
+pipeline execution.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">pipe</span> <span class="o">=</span> <span class="n">r</span><span class="o">.</span><span class="n">pipeline</span><span class="p">()</span>
 <span class="n">pipe</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"balance"</span><span class="p">)</span>        <span class="c1"># reported as a read on "redis:balance:db=..."</span>
 <span class="n">pipe</span><span class="o">.</span><span class="n">set</span><span class="p">(</span><span class="s2">"balance"</span><span class="p">,</span> <span class="mi">200</span><span class="p">)</span>   <span class="c1"># reported as a write on "redis:balance:db=..."</span>
@@ -430,19 +437,19 @@ that can genuinely change the result.</p>
 </section>
 <section id="command-coverage-verification">
 <h2>Command coverage verification<a class="headerlink" href="#command-coverage-verification" title="Link to this heading">¶</a></h2>
-<p>The test suite (<code class="docutils literal notranslate"><span class="pre">tests/test_redis_parsing.py</span></code>) includes a
-<code class="docutils literal notranslate"><span class="pre">TestCommandCoverage</span></code> class that verifies all 160+ core Redis commands are
-handled explicitly — none fall through to the conservative fallback.  It also
-checks that no command appears in multiple mutually-exclusive classification
-sets (e.g. both <code class="docutils literal notranslate"><span class="pre">_SINGLE_KEY_READ_CMDS</span></code> and <code class="docutils literal notranslate"><span class="pre">_SINGLE_KEY_WRITE_CMDS</span></code>).</p>
+<p>The test suite (<code class="docutils literal notranslate"><span class="pre">tests/test_redis_parsing.py</span></code> and
+<code class="docutils literal notranslate"><span class="pre">tests/test_redis_parsing_exhaustive.py</span></code>) verifies that all core Redis
+commands in <code class="docutils literal notranslate"><span class="pre">_COMMAND_KEY_SPECS</span></code> are handled explicitly and that unrecognized
+commands fail closed via the conservative keyspace-write fallback.</p>
 <p>This coverage test is run as part of <code class="docutils literal notranslate"><span class="pre">make</span> <span class="pre">test</span></code>.</p>
 </section>
 <section id="known-limitations">
 <h2>Known limitations<a class="headerlink" href="#known-limitations" title="Link to this heading">¶</a></h2>
 <ul class="simple">
 <li><p><strong>Lua scripts</strong> (<code class="docutils literal notranslate"><span class="pre">EVAL</span></code>, <code class="docutils literal notranslate"><span class="pre">EVALSHA</span></code>, <code class="docutils literal notranslate"><span class="pre">FCALL</span></code>): classified conservatively
-as read+write on all declared key arguments.  The actual keys accessed inside
-the script are not inspected.</p></li>
+as writes on all declared key arguments (or a database-wide keyspace write
+when no keys are declared); <code class="docutils literal notranslate"><span class="pre">_RO</span></code> variants are classified as reads.  The
+actual keys accessed inside the script body are not inspected.</p></li>
 <li><p><strong>Pub/Sub channels</strong>: treated as independent resources from regular keys.
 A <code class="docutils literal notranslate"><span class="pre">PUBLISH</span></code> to <code class="docutils literal notranslate"><span class="pre">&quot;events&quot;</span></code> and a <code class="docutils literal notranslate"><span class="pre">GET</span></code> on <code class="docutils literal notranslate"><span class="pre">&quot;events&quot;</span></code> do not conflict
 (they use different Redis namespaces).</p></li>

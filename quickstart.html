@@ -7,18 +7,18 @@
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://lucaswiman.github.io/frontrun/quickstart.html" />
 <meta property="og:site_name" content="Frontrun" />
-<meta property="og:description" content="Finding a race automatically: The front door is frontrun.explore(): hand it a way to build shared state, some workers, and an invariant, and DPOR systematically explores every meaningfully differen..." />
-<meta name="description" content="Finding a race automatically: The front door is frontrun.explore(): hand it a way to build shared state, some workers, and an invariant, and DPOR systematically explores every meaningfully differen..." />
+<meta property="og:description" content="Finding a race automatically: The front door is frontrun.explore(): hand it a way to build shared state, some workers, and an invariant, and DPOR systematically explores meaningfully different thre..." />
+<meta name="description" content="Finding a race automatically: The front door is frontrun.explore(): hand it a way to build shared state, some workers, and an invariant, and DPOR systematically explores meaningfully different thre..." />
 <meta name="twitter:card" content="summary">
 <link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="Design Principles" href="design-principles.html"><link rel="prev" title="Installation" href="installation.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/quickstart.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>Quick Start - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>Quick Start - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=55531714" />
     
     
 
@@ -170,7 +170,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -191,7 +191,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -209,7 +209,7 @@
 <li class="toctree-l1"><a class="reference internal" href="dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -266,9 +266,11 @@
 <section id="finding-a-race-automatically">
 <h2>Finding a race automatically<a class="headerlink" href="#finding-a-race-automatically" title="Link to this heading">¶</a></h2>
 <p>The front door is <a class="reference internal" href="api_reference.html#frontrun.explore" title="frontrun.explore"><code class="xref py py-func docutils literal notranslate"><span class="pre">frontrun.explore()</span></code></a>: hand it a way to build shared
-state, some workers, and an invariant, and DPOR systematically explores every
-meaningfully different thread interleaving until one breaks the invariant or
-all of them are proven safe. No annotations needed:</p>
+state, some workers, and an invariant, and DPOR systematically explores
+meaningfully different thread interleavings (up to <code class="docutils literal notranslate"><span class="pre">preemption_bound=2</span></code> by
+default) until one breaks the invariant or the explored space is clean. Pass
+<code class="docutils literal notranslate"><span class="pre">preemption_bound=None</span></code> and check <code class="docutils literal notranslate"><span class="pre">result.exhausted</span> <span class="pre">is</span> <span class="pre">True</span></code> for an
+unbounded proof over modeled accesses. No annotations needed:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">frontrun</span>
 
 <span class="k">class</span><span class="w"> </span><span class="nc">Counter</span><span class="p">:</span>
@@ -486,7 +488,7 @@ scheduled tasks.</p>
 <p>Instead of writing <code class="docutils literal notranslate"><span class="pre">assert</span> <span class="pre">result.property_holds,</span> <span class="pre">result.explanation</span></code> after
 every exploration call, use the convenience helper <code class="xref py py-meth docutils literal notranslate"><span class="pre">InterleavingResult.assert_holds()</span></code>:</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">result</span> <span class="o">=</span> <span class="n">frontrun</span><span class="o">.</span><span class="n">explore</span><span class="p">(</span><span class="n">setup</span><span class="o">=</span><span class="n">setup</span><span class="p">,</span> <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">thread1</span><span class="p">,</span> <span class="n">thread2</span><span class="p">],</span> <span class="n">invariant</span><span class="o">=</span><span class="n">invariant</span><span class="p">)</span>
-<span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>  <span class="c1"># raises AssertionError with explanation on failure</span>
+<span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>  <span class="c1"># raises AssertionError on failure, InconclusiveExploration if inconclusive</span>
 </pre></div>
 </div>
 <p>An optional <code class="docutils literal notranslate"><span class="pre">msg_prefix</span></code> is prepended to the explanation, which is handy

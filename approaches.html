@@ -13,12 +13,12 @@
 <link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="Case Studies: Races in Real, Unmodified Libraries" href="case_studies.html"><link rel="prev" title="Design Principles" href="design-principles.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/approaches.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>How Frontrun Works - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>How Frontrun Works - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=55531714" />
     
     
 
@@ -170,7 +170,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -191,7 +191,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -209,7 +209,7 @@
 <li class="toctree-l1"><a class="reference internal" href="dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -268,10 +268,11 @@ operate at different levels of granularity and make different trade-offs between
 interpretability, coverage, and the kinds of bugs they can find.</p>
 <section id="dpor-systematic-exploration">
 <h2>DPOR (Systematic Exploration)<a class="headerlink" href="#dpor-systematic-exploration" title="Link to this heading">¶</a></h2>
-<p>DPOR (Dynamic Partial Order Reduction) <em>systematically</em> explores every
-meaningfully different thread interleaving. Where the bytecode explorer
-samples randomly, DPOR guarantees completeness: every distinct interleaving
-is tried exactly once and redundant orderings are never re-run.</p>
+<p>DPOR (Dynamic Partial Order Reduction) <em>systematically</em> explores meaningfully
+different thread interleavings without re-running redundant orderings. By
+default it bounds exploration to <code class="docutils literal notranslate"><span class="pre">preemption_bound=2</span></code>; for completeness over
+the entire modeled space, pass <code class="docutils literal notranslate"><span class="pre">preemption_bound=None</span></code> and verify
+<code class="docutils literal notranslate"><span class="pre">result.exhausted</span> <span class="pre">is</span> <span class="pre">True</span></code>.</p>
 <p>Like the bytecode explorer, DPOR instruments at the opcode level and needs no
 manual markers. It automatically detects attribute reads/writes, subscript
 accesses, and lock operations. The exploration engine is written in Rust for
@@ -689,7 +690,7 @@ any interleaving completed; <code class="docutils literal notranslate"><span cla
 Use <a class="reference internal" href="api_reference.html#frontrun.common.InterleavingResult.assert_holds" title="frontrun.common.InterleavingResult.assert_holds"><code class="xref py py-meth docutils literal notranslate"><span class="pre">assert_holds()</span></code></a> to check the result
 in a single call — it returns <code class="docutils literal notranslate"><span class="pre">None</span></code> on a certified pass and raises a distinct
 exception for each non-pass verdict: <code class="docutils literal notranslate"><span class="pre">AssertionError</span></code> (with the full race
-explanation) on failure, and <code class="xref py py-class docutils literal notranslate"><span class="pre">frontrun.InconclusiveExploration</span></code> when the
+explanation) on failure, and <a class="reference internal" href="api_reference.html#frontrun.InconclusiveExploration" title="frontrun.InconclusiveExploration"><code class="xref py py-class docutils literal notranslate"><span class="pre">frontrun.InconclusiveExploration</span></code></a> when the
 exploration was inconclusive:</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">result</span> <span class="o">=</span> <span class="n">frontrun</span><span class="o">.</span><span class="n">explore</span><span class="p">(</span><span class="n">setup</span><span class="o">=</span><span class="n">setup</span><span class="p">,</span> <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">t1</span><span class="p">,</span> <span class="n">t2</span><span class="p">],</span> <span class="n">invariant</span><span class="o">=</span><span class="n">invariant</span><span class="p">)</span>
 <span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>   <span class="c1"># raises unless the exploration certified a pass</span>

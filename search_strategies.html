@@ -1,0 +1,774 @@
+<!doctype html>
+<html class="no-js" lang="en" data-content_root="./">
+  <head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta property="og:title" content="Search Strategies" />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://lucaswiman.github.io/frontrun/search_strategies.html" />
+<meta property="og:site_name" content="Frontrun" />
+<meta property="og:description" content="Frontrun’s DPOR engine supports multiple search strategies that control the order in which wakeup-tree branches are explored. All strategies visit the same set of Mazurkiewicz trace equivalence cla..." />
+<meta name="description" content="Frontrun’s DPOR engine supports multiple search strategies that control the order in which wakeup-tree branches are explored. All strategies visit the same set of Mazurkiewicz trace equivalence cla..." />
+<meta name="twitter:card" content="summary">
+<link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="Examples" href="examples.html"><link rel="prev" title="Vector Clocks and Happens-Before" href="vector-clocks.html">
+        <link rel="canonical" href="https://lucaswiman.github.io/frontrun/search_strategies.html">
+
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>Search Strategies - Frontrun — Deterministic Concurrency Testing for Python</title>
+      <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=d111a655" />
+    <link rel="stylesheet" type="text/css" href="_static/styles/furo.css?v=7bdb33bb" />
+    <link rel="stylesheet" type="text/css" href="_static/styles/furo-extensions.css?v=8dab3a3b" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=55531714" />
+    
+    
+
+
+<style>
+  body {
+    --color-code-background: #f2f2f2;
+  --color-code-foreground: #1e1e1e;
+  
+  }
+  @media not print {
+    body[data-theme="dark"] {
+      --color-code-background: #202020;
+  --color-code-foreground: #d0d0d0;
+  
+    }
+    @media (prefers-color-scheme: dark) {
+      body:not([data-theme="light"]) {
+        --color-code-background: #202020;
+  --color-code-foreground: #d0d0d0;
+  
+      }
+    }
+  }
+</style></head>
+  <body>
+    
+    <script>
+      document.body.dataset.theme = localStorage.getItem("theme") || "auto";
+    </script>
+    
+
+<svg xmlns="http://www.w3.org/2000/svg" style="display: none;">
+  <symbol id="svg-toc" viewBox="0 0 24 24">
+    <title>Contents</title>
+    <svg stroke="currentColor" fill="currentColor" stroke-width="0" viewBox="0 0 1024 1024">
+      <path d="M408 442h480c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8H408c-4.4 0-8 3.6-8 8v56c0 4.4 3.6 8 8 8zm-8 204c0 4.4 3.6 8 8 8h480c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8H408c-4.4 0-8 3.6-8 8v56zm504-486H120c-4.4 0-8 3.6-8 8v56c0 4.4 3.6 8 8 8h784c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8zm0 632H120c-4.4 0-8 3.6-8 8v56c0 4.4 3.6 8 8 8h784c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8zM115.4 518.9L271.7 642c5.8 4.6 14.4.5 14.4-6.9V388.9c0-7.4-8.5-11.5-14.4-6.9L115.4 505.1a8.74 8.74 0 0 0 0 13.8z"/>
+    </svg>
+  </symbol>
+  <symbol id="svg-menu" viewBox="0 0 24 24">
+    <title>Menu</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather-menu">
+      <line x1="3" y1="12" x2="21" y2="12"></line>
+      <line x1="3" y1="6" x2="21" y2="6"></line>
+      <line x1="3" y1="18" x2="21" y2="18"></line>
+    </svg>
+  </symbol>
+  <symbol id="svg-arrow-right" viewBox="0 0 24 24">
+    <title>Expand</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather-chevron-right">
+      <polyline points="9 18 15 12 9 6"></polyline>
+    </svg>
+  </symbol>
+  <symbol id="svg-sun" viewBox="0 0 24 24">
+    <title>Light mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="feather-sun">
+      <circle cx="12" cy="12" r="5"></circle>
+      <line x1="12" y1="1" x2="12" y2="3"></line>
+      <line x1="12" y1="21" x2="12" y2="23"></line>
+      <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+      <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+      <line x1="1" y1="12" x2="3" y2="12"></line>
+      <line x1="21" y1="12" x2="23" y2="12"></line>
+      <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+      <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+    </svg>
+  </symbol>
+  <symbol id="svg-moon" viewBox="0 0 24 24">
+    <title>Dark mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="icon-tabler-moon">
+      <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+      <path d="M12 3c.132 0 .263 0 .393 0a7.5 7.5 0 0 0 7.92 12.446a9 9 0 1 1 -8.313 -12.454z" />
+    </svg>
+  </symbol>
+  <symbol id="svg-sun-with-moon" viewBox="0 0 24 24">
+    <title>Auto light/dark, in light mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round"
+      class="icon-custom-derived-from-feather-sun-and-tabler-moon">
+      <path style="opacity: 50%" d="M 5.411 14.504 C 5.471 14.504 5.532 14.504 5.591 14.504 C 3.639 16.319 4.383 19.569 6.931 20.352 C 7.693 20.586 8.512 20.551 9.25 20.252 C 8.023 23.207 4.056 23.725 2.11 21.184 C 0.166 18.642 1.702 14.949 4.874 14.536 C 5.051 14.512 5.231 14.5 5.411 14.5 L 5.411 14.504 Z"/>
+      <line x1="14.5" y1="3.25" x2="14.5" y2="1.25"/>
+      <line x1="14.5" y1="15.85" x2="14.5" y2="17.85"/>
+      <line x1="10.044" y1="5.094" x2="8.63" y2="3.68"/>
+      <line x1="19" y1="14.05" x2="20.414" y2="15.464"/>
+      <line x1="8.2" y1="9.55" x2="6.2" y2="9.55"/>
+      <line x1="20.8" y1="9.55" x2="22.8" y2="9.55"/>
+      <line x1="10.044" y1="14.006" x2="8.63" y2="15.42"/>
+      <line x1="19" y1="5.05" x2="20.414" y2="3.636"/>
+      <circle cx="14.5" cy="9.55" r="3.6"/>
+    </svg>
+  </symbol>
+  <symbol id="svg-moon-with-sun" viewBox="0 0 24 24">
+    <title>Auto light/dark, in dark mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round"
+      class="icon-custom-derived-from-feather-sun-and-tabler-moon">
+      <path d="M 8.282 7.007 C 8.385 7.007 8.494 7.007 8.595 7.007 C 5.18 10.184 6.481 15.869 10.942 17.24 C 12.275 17.648 13.706 17.589 15 17.066 C 12.851 22.236 5.91 23.143 2.505 18.696 C -0.897 14.249 1.791 7.786 7.342 7.063 C 7.652 7.021 7.965 7 8.282 7 L 8.282 7.007 Z"/>
+      <line style="opacity: 50%" x1="18" y1="3.705" x2="18" y2="2.5"/>
+      <line style="opacity: 50%" x1="18" y1="11.295" x2="18" y2="12.5"/>
+      <line style="opacity: 50%" x1="15.316" y1="4.816" x2="14.464" y2="3.964"/>
+      <line style="opacity: 50%" x1="20.711" y1="10.212" x2="21.563" y2="11.063"/>
+      <line style="opacity: 50%" x1="14.205" y1="7.5" x2="13.001" y2="7.5"/>
+      <line style="opacity: 50%" x1="21.795" y1="7.5" x2="23" y2="7.5"/>
+      <line style="opacity: 50%" x1="15.316" y1="10.184" x2="14.464" y2="11.036"/>
+      <line style="opacity: 50%" x1="20.711" y1="4.789" x2="21.563" y2="3.937"/>
+      <circle style="opacity: 50%" cx="18" cy="7.5" r="2.169"/>
+    </svg>
+  </symbol>
+  <symbol id="svg-pencil" viewBox="0 0 24 24">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="icon-tabler-pencil-code">
+      <path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4" />
+      <path d="M13.5 6.5l4 4" />
+      <path d="M20 21l2 -2l-2 -2" />
+      <path d="M17 17l-2 2l2 2" />
+    </svg>
+  </symbol>
+  <symbol id="svg-eye" viewBox="0 0 24 24">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="icon-tabler-eye-code">
+      <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+      <path d="M10 12a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" />
+      <path
+        d="M11.11 17.958c-3.209 -.307 -5.91 -2.293 -8.11 -5.958c2.4 -4 5.4 -6 9 -6c3.6 0 6.6 2 9 6c-.21 .352 -.427 .688 -.647 1.008" />
+      <path d="M20 21l2 -2l-2 -2" />
+      <path d="M17 17l-2 2l2 2" />
+    </svg>
+  </symbol>
+</svg>
+
+<input type="checkbox" class="sidebar-toggle" name="__navigation" id="__navigation" aria-label="Toggle site navigation sidebar">
+<input type="checkbox" class="sidebar-toggle" name="__toc" id="__toc" aria-label="Toggle table of contents sidebar">
+<label class="overlay sidebar-overlay" for="__navigation"></label>
+<label class="overlay toc-overlay" for="__toc"></label>
+
+<a class="skip-to-content muted-link" href="#furo-main-content">Skip to content</a>
+
+
+
+<div class="page">
+  <header class="mobile-header">
+    <div class="header-left">
+      <label class="nav-overlay-icon" for="__navigation">
+        <span class="icon"><svg><use href="#svg-menu"></use></svg></span>
+      </label>
+    </div>
+    <div class="header-center">
+      <a href="index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
+    </div>
+    <div class="header-right">
+      <div class="theme-toggle-container theme-toggle-header">
+        <button class="theme-toggle" aria-label="Toggle Light / Dark / Auto color theme">
+          <svg class="theme-icon-when-auto-light"><use href="#svg-sun-with-moon"></use></svg>
+          <svg class="theme-icon-when-auto-dark"><use href="#svg-moon-with-sun"></use></svg>
+          <svg class="theme-icon-when-dark"><use href="#svg-moon"></use></svg>
+          <svg class="theme-icon-when-light"><use href="#svg-sun"></use></svg>
+        </button>
+      </div>
+      <label class="toc-overlay-icon toc-header-icon" for="__toc">
+        <span class="icon"><svg><use href="#svg-toc"></use></svg></span>
+      </label>
+    </div>
+  </header>
+  <aside class="sidebar-drawer">
+    <div class="sidebar-container">
+      
+      <div class="sidebar-sticky"><a class="sidebar-brand" href="index.html">
+  
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
+  
+</a><form class="sidebar-search-container" method="get" action="search.html" role="search">
+  <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
+  <input type="hidden" name="check_keywords" value="yes">
+  <input type="hidden" name="area" value="default">
+</form>
+<div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
+  <p class="caption" role="heading"><span class="caption-text">Contents:</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="installation.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="quickstart.html">Quick Start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="design-principles.html">Design Principles</a></li>
+<li class="toctree-l1"><a class="reference internal" href="approaches.html">How Frontrun Works</a></li>
+<li class="toctree-l1"><a class="reference internal" href="case_studies.html">Case Studies: Races in Real, Unmodified Libraries</a></li>
+<li class="toctree-l1"><a class="reference internal" href="dpor_guide.html">DPOR in Practice</a></li>
+<li class="toctree-l1"><a class="reference internal" href="dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
+<li class="toctree-l1"><a class="reference internal" href="vector-clocks.html">Vector Clocks and Happens-Before</a></li>
+<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Search Strategies</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
+<li class="toctree-l1"><a class="reference internal" href="sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
+<li class="toctree-l1"><a class="reference internal" href="redis.html">Redis Conflict Detection – Technical Details</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cross_process.html">Cross-Process Exploration</a></li>
+<li class="toctree-l1"><a class="reference internal" href="virtual_clock.html">Virtual clock: timeout, retry, and TTL races</a></li>
+<li class="toctree-l1"><a class="reference internal" href="trace_filtering.html">Trace Filtering</a></li>
+<li class="toctree-l1"><a class="reference internal" href="internals.html">How It Works Under the Hood</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api_reference.html">API Reference</a></li>
+</ul>
+
+</div>
+</div>
+
+      </div>
+      
+    </div>
+  </aside>
+  <div class="main">
+    <div class="content">
+      <div class="article-container">
+        <a href="#" class="back-to-top muted-link">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+            <path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8v12z"></path>
+          </svg>
+          <span>Back to top</span>
+        </a>
+        <div class="content-icon-container">
+          <div class="view-this-page">
+  <a class="muted-link" href="https://github.com/lucaswiman/frontrun/blob/main/docs/search_strategies.rst?plain=true" title="View this page">
+    <svg><use href="#svg-eye"></use></svg>
+    <span class="visually-hidden">View this page</span>
+  </a>
+</div><div class="edit-this-page">
+  <a class="muted-link" href="https://github.com/lucaswiman/frontrun/edit/main/docs/search_strategies.rst" rel="edit" title="Edit this page">
+    <svg><use href="#svg-pencil"></use></svg>
+    <span class="visually-hidden">Edit this page</span>
+  </a>
+</div><div class="theme-toggle-container theme-toggle-content">
+            <button class="theme-toggle" aria-label="Toggle Light / Dark / Auto color theme">
+              <svg class="theme-icon-when-auto-light"><use href="#svg-sun-with-moon"></use></svg>
+              <svg class="theme-icon-when-auto-dark"><use href="#svg-moon-with-sun"></use></svg>
+              <svg class="theme-icon-when-dark"><use href="#svg-moon"></use></svg>
+              <svg class="theme-icon-when-light"><use href="#svg-sun"></use></svg>
+            </button>
+          </div>
+          <label class="toc-overlay-icon toc-content-icon" for="__toc">
+            <span class="icon"><svg><use href="#svg-toc"></use></svg></span>
+          </label>
+        </div>
+        <article role="main" id="furo-main-content">
+          <section id="search-strategies">
+<h1>Search Strategies<a class="headerlink" href="#search-strategies" title="Link to this heading">¶</a></h1>
+<p>Frontrun’s DPOR engine supports multiple <strong>search strategies</strong> that control
+the order in which wakeup-tree branches are explored.  All strategies visit
+the same set of <a class="reference external" href="https://en.wikipedia.org/wiki/Trace_theory">Mazurkiewicz trace</a> equivalence classes —
+soundness and completeness are preserved.  Only the <em>exploration order</em>
+differs, which affects how quickly bugs are found when <code class="docutils literal notranslate"><span class="pre">stop_on_first=True</span></code>.</p>
+<p>This page first reviews the wakeup-tree algorithm that underlies every
+strategy, then describes each strategy in detail and discusses their
+soundness and optimality trade-offs.</p>
+<nav class="contents local" id="contents">
+<p class="topic-title">Contents</p>
+<ul class="simple">
+<li><p><a class="reference internal" href="#the-optimal-dpor-algorithm" id="id3">The Optimal DPOR Algorithm</a></p>
+<ul>
+<li><p><a class="reference internal" href="#core-data-structures" id="id4">Core data structures</a></p></li>
+<li><p><a class="reference internal" href="#the-exploration-loop" id="id5">The exploration loop</a></p></li>
+<li><p><a class="reference internal" href="#notdep-sequences" id="id6">Notdep sequences</a></p></li>
+<li><p><a class="reference internal" href="#soundness-and-optimality" id="id7">Soundness and optimality</a></p></li>
+<li><p><a class="reference internal" href="#happens-before-tracking" id="id8">Happens-before tracking</a></p></li>
+</ul>
+</li>
+<li><p><a class="reference internal" href="#id1" id="id9">Search Strategies</a></p>
+<ul>
+<li><p><a class="reference internal" href="#dfs-depth-first-search" id="id10">DFS (depth-first search)</a></p></li>
+<li><p><a class="reference internal" href="#bitreversal" id="id11">BitReversal</a></p></li>
+<li><p><a class="reference internal" href="#roundrobin" id="id12">RoundRobin</a></p></li>
+<li><p><a class="reference internal" href="#stride" id="id13">Stride</a></p></li>
+<li><p><a class="reference internal" href="#conflictfirst" id="id14">ConflictFirst</a></p></li>
+</ul>
+</li>
+<li><p><a class="reference internal" href="#comparison-and-trade-offs" id="id15">Comparison and Trade-offs</a></p>
+<ul>
+<li><p><a class="reference internal" href="#why-dfs-is-optimal-and-the-others-are-not" id="id16">Why DFS is optimal and the others are not</a></p></li>
+</ul>
+</li>
+<li><p><a class="reference internal" href="#api-usage" id="id17">API usage</a></p></li>
+<li><p><a class="reference internal" href="#further-reading" id="id18">Further reading</a></p></li>
+</ul>
+</nav>
+<section id="the-optimal-dpor-algorithm">
+<h2><a class="toc-backref" href="#id3" role="doc-backlink">The Optimal DPOR Algorithm</a><a class="headerlink" href="#the-optimal-dpor-algorithm" title="Link to this heading">¶</a></h2>
+<p>Frontrun implements a hybrid of Algorithms 1 and 2 from Abdulla et al.,
+<a class="reference external" href="https://doi.org/10.1145/3073408">“Source Sets: A Foundation for Optimal Dynamic Partial Order Reduction”</a> (JACM 2017).  The goal is to explore
+exactly <strong>one execution per Mazurkiewicz trace equivalence class</strong> — two
+executions are equivalent when they differ only in the ordering of
+independent (non-conflicting) operations.</p>
+<section id="core-data-structures">
+<h3><a class="toc-backref" href="#id4" role="doc-backlink">Core data structures</a><a class="headerlink" href="#core-data-structures" title="Link to this heading">¶</a></h3>
+<p><strong>Wakeup tree</strong> (<code class="docutils literal notranslate"><span class="pre">WakeupTree</span></code>, Definition 6.1, JACM’17 p.21–22).
+An ordered tree of thread-ID sequences.  Each root-to-leaf path represents
+a sequence of scheduling decisions to explore.  Shared prefixes are merged
+and duplicate sequences deduplicated on insertion.  At each branch in the
+exploration tree, the wakeup tree records <em>which alternative interleavings
+still need to be explored</em>.</p>
+<p>Two properties make the tree optimal:</p>
+<ul class="simple">
+<li><p><strong>Property 1</strong> (no sleep-set–blocked leaves): for each leaf <em>w</em>,
+<span class="math notranslate nohighlight">\(\mathit{WI}[E](w) \cap P = \emptyset\)</span>.  No wakeup sequence leads
+to an execution that would be blocked by the sleep set.</p></li>
+<li><p><strong>Property 2</strong> (sleep-set removal across siblings): for siblings
+<span class="math notranslate nohighlight">\(u.p \prec u.w\)</span> where <span class="math notranslate nohighlight">\(u.w\)</span> is a leaf,
+<span class="math notranslate nohighlight">\(p \notin \mathit{WI}[E.u](w)\)</span>.  Exploring the earlier sibling
+<span class="math notranslate nohighlight">\(u.p\)</span> adds <em>p</em> to the sleep set, but the later sibling <span class="math notranslate nohighlight">\(u.w\)</span>
+removes <em>p</em> — so both orderings are eventually covered.</p></li>
+</ul>
+<p>Together these guarantee that each explored execution represents a
+<em>distinct</em> Mazurkiewicz trace.</p>
+<p><strong>Sleep set</strong>.
+At each scheduling point, threads whose remaining work is independent of
+the active thread’s work are <em>asleep</em>.  A sleeping thread will not be added
+to the wakeup tree because an equivalent execution starting with it has
+already been (or will be) explored.  Sleep sets are propagated forward
+across scheduling points using access-kind independence checks:</p>
+<div class="math-wrapper docutils container">
+<div class="math notranslate nohighlight">
+\[\mathit{Sleep}' = \{q \in \mathit{sleep}(E) \mid E \vdash p \mathbin{\diamond} q\}\]</div>
+</div>
+<p>where <span class="math notranslate nohighlight">\(p \mathbin{\diamond} q\)</span> means <em>p</em>’s and <em>q</em>’s accesses are
+independent (JACM’17 Def 3.3, p.13).</p>
+<p><strong>Branch</strong>.
+One node per scheduling decision, holding: per-thread status, the active
+thread, a wakeup tree, a sleep set, the preemption count, and per-thread
+access records for independence checks.</p>
+</section>
+<section id="the-exploration-loop">
+<h3><a class="toc-backref" href="#id5" role="doc-backlink">The exploration loop</a><a class="headerlink" href="#the-exploration-loop" title="Link to this heading">¶</a></h3>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>repeat:
+  1. EXECUTE under a deterministic schedule.
+     At each shared-memory access, report it to the engine.
+
+  2. DETECT RACES INLINE (Algorithm 1 style).
+     When access e' by thread T conflicts with prior access e by
+     another thread and e ∦ e' (concurrent, not happens-before
+     ordered), immediately insert [T] into the wakeup tree at
+     branch(e).
+
+  3. COLLECT DEFERRED RACES.
+     Also store each race as a PendingRace for post-execution
+     processing.
+
+  4. PROCESS DEFERRED RACES (Algorithm 2 style).
+     For each race (e, e'):
+       a. Compute notdep(e, E).e' — the threads between e and e'
+          whose accesses are independent of e, followed by the
+          racing thread.
+       b. Insert the full notdep sequence into the wakeup tree at
+          branch(e).  Multi-step sequences guide future exploration
+          through independent intermediates.
+
+  5. BACKTRACK (step()).
+     Walk backward through branches:
+       - Mark the active thread as Visited; add to sleep set.
+       - Remove its branch from the wakeup tree.
+       - Pick the next unexplored thread using the search strategy.
+       - Extract the subtree for wakeup guidance at deeper levels.
+       - If the wakeup tree is empty, pop the branch and continue.
+
+  6. REPLAY PREFIX.
+     The next execution replays the shared prefix identically,
+     propagating sleep sets via independence checks, then diverges
+     at the backtrack point.
+
+until no unexplored branches remain.
+</pre></div>
+</div>
+</section>
+<section id="notdep-sequences">
+<h3><a class="toc-backref" href="#id6" role="doc-backlink">Notdep sequences</a><a class="headerlink" href="#notdep-sequences" title="Link to this heading">¶</a></h3>
+<p>The <strong>notdep</strong> sequence for a race between events <em>e</em> (at position <em>i</em>) and
+<em>e’</em> (at position <em>j</em>, by thread <em>T</em>) is:</p>
+<div class="math-wrapper docutils container">
+<div class="math notranslate nohighlight">
+\[\mathit{notdep}(e, E) = \langle t_k \mid i &lt; k &lt; j,\;
+\mathit{thread}(e_k) \neq \mathit{thread}(e),\;
+\mathit{accesses}(e_k) \mathbin{\diamond} \mathit{accesses}(e) \rangle
+\cdot T\]</div>
+</div>
+<p>It contains the threads of events between <em>e</em> and <em>e’</em> that are
+<strong>independent</strong> of <em>e</em> (different thread, no conflicting accesses),
+followed by the racing thread <em>T</em>.  Inserting this multi-step sequence
+into the wakeup tree tells the scheduler: “replay these independent
+events first, <em>then</em> run <em>T</em> before <em>e</em>.”</p>
+</section>
+<section id="soundness-and-optimality">
+<h3><a class="toc-backref" href="#id7" role="doc-backlink">Soundness and optimality</a><a class="headerlink" href="#soundness-and-optimality" title="Link to this heading">¶</a></h3>
+<p><strong>Soundness</strong> (every distinct trace class is explored):</p>
+<ul class="simple">
+<li><p>Inline wakeup insertion ensures no race is ever lost — even if the
+notdep computation is infeasible, the single-thread insertion
+<code class="docutils literal notranslate"><span class="pre">[T]</span></code> is always performed.</p></li>
+<li><p>Vector clocks (<code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code>) precisely track happens-before via lock
+acquire/release, thread spawn/join, ensuring only genuinely concurrent
+accesses are flagged as races.</p></li>
+<li><p>Sleep sets only prune threads whose <em>remaining</em> work is independent
+(position-sensitive future cache prevents false omissions).</p></li>
+</ul>
+<p><strong>Optimality</strong> (at most one execution per trace class):</p>
+<ul class="simple">
+<li><p>Wakeup tree Properties 1 and 2 guarantee that no sleep-set–blocked
+exploration occurs and that every sleep-set entry is eventually woken.</p></li>
+<li><p>Notdep sequences provide precise multi-step guidance, reducing the
+branching factor compared to single-thread backtracking.</p></li>
+<li><p><em>Caveat</em>: the insert operation uses exact prefix matching rather than
+the paper’s equivalence check (<span class="math notranslate nohighlight">\(v \sim_{[E]} w\)</span>, Lemma 6.2).
+This is sound but may retain redundant branches, causing minor
+over-exploration relative to the theoretical optimum.</p></li>
+</ul>
+</section>
+<section id="happens-before-tracking">
+<h3><a class="toc-backref" href="#id8" role="doc-backlink">Happens-before tracking</a><a class="headerlink" href="#happens-before-tracking" title="Link to this heading">¶</a></h3>
+<p>The engine tracks happens-before using <strong>vector clocks</strong> — one
+<code class="docutils literal notranslate"><span class="pre">VersionVec</span></code> per thread, incremented on each scheduling step and joined
+on synchronization events (lock acquire/release, thread spawn/join).  Two
+accesses race when they are to the same object, at least one is a write,
+and their vector clocks are <em>concurrent</em> (neither dominates).</p>
+<p>Each thread actually carries two clocks: <code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code> (lock-aware, for
+shared-memory races) and <code class="docutils literal notranslate"><span class="pre">io_vv</span></code> (lock-oblivious, for TOCTOU/I/O races).
+See <a class="reference internal" href="vector-clocks.html"><span class="doc">Vector Clocks and Happens-Before</span></a> for the full explanation with worked examples.</p>
+</section>
+</section>
+<section id="id1">
+<h2><a class="toc-backref" href="#id9" role="doc-backlink">Search Strategies</a><a class="headerlink" href="#id1" title="Link to this heading">¶</a></h2>
+<p>All strategies operate on the <strong>sorted</strong> list of root-level thread IDs in
+the wakeup tree and pick one to explore next.  The choice determines which
+Mazurkiewicz trace classes are reached first.</p>
+<section id="dfs-depth-first-search">
+<h3><a class="toc-backref" href="#id10" role="doc-backlink">DFS (depth-first search)</a><a class="headerlink" href="#dfs-depth-first-search" title="Link to this heading">¶</a></h3>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">search</span> <span class="o">=</span> <span class="s2">"dfs"</span>   <span class="c1"># or search=None — DFS is the default</span>
+</pre></div>
+</div>
+<p>Always picks the <strong>minimum</strong> thread ID among wakeup tree roots.
+Deterministic, no seed parameter.  This is the default from Algorithm 2 of
+the JACM’17 paper.</p>
+<p><strong>Characteristics:</strong></p>
+<ul class="simple">
+<li><p>Fully deterministic and reproducible across runs.</p></li>
+<li><p>Explores traces in a predictable lexicographic order over thread IDs.</p></li>
+<li><p>Best sleep-set effectiveness: the DFS ordering matches the paper’s
+<span class="math notranslate nohighlight">\(\prec\)</span> relation exactly, so wakeup tree Properties 1 and 2 are
+maximally effective.</p></li>
+<li><p>Best for full-space exploration (<code class="docutils literal notranslate"><span class="pre">stop_on_first=False</span></code>) where minimizing
+total executions matters.</p></li>
+</ul>
+</section>
+<section id="bitreversal">
+<h3><a class="toc-backref" href="#id11" role="doc-backlink">BitReversal</a><a class="headerlink" href="#bitreversal" title="Link to this heading">¶</a></h3>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">search</span> <span class="o">=</span> <span class="s2">"bit-reversal:42"</span>   <span class="c1"># or "bit-reversal" for seed 0</span>
+</pre></div>
+</div>
+<p>Uses a <a class="reference external" href="https://en.wikipedia.org/wiki/Van_der_Corput_sequence">van der Corput</a>-style
+<strong>bit-reversal permutation</strong> over sibling positions.  Given <em>n</em> siblings,
+the first two picks are maximally spread (distance <em>n</em>/2 apart), and
+subsequent picks fill in the gaps — a low-discrepancy sequence over the
+wakeup tree.</p>
+<div class="math-wrapper docutils container">
+<div class="math notranslate nohighlight">
+\[\text{idx} = \text{bitrev}(\text{counter} + \text{seed}) \mod n\]</div>
+</div>
+<p>Different seeds rotate the permutation, producing different deterministic
+orderings that each cover the full tree exactly once (for power-of-two <em>n</em>).</p>
+<p><strong>Characteristics:</strong></p>
+<ul class="simple">
+<li><p>Maximally spreads exploration across distinct conflict points early.</p></li>
+<li><p>Best for <code class="docutils literal notranslate"><span class="pre">stop_on_first=True</span></code> when the bug could be at any depth —
+diverse early coverage increases the chance of hitting it quickly.</p></li>
+<li><p>Deterministic given the same seed.</p></li>
+</ul>
+</section>
+<section id="roundrobin">
+<h3><a class="toc-backref" href="#id12" role="doc-backlink">RoundRobin</a><a class="headerlink" href="#roundrobin" title="Link to this heading">¶</a></h3>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">search</span> <span class="o">=</span> <span class="s2">"round-robin"</span>   <span class="c1"># or "round-robin:7" to set the seed</span>
+</pre></div>
+</div>
+<p>Cycles through available threads with a rotating offset:</p>
+<div class="math-wrapper docutils container">
+<div class="math notranslate nohighlight">
+\[\text{idx} = (\text{counter} + \text{seed}) \bmod n\]</div>
+</div>
+<p>Each consecutive pick at the same wakeup-tree level chooses a different
+thread.</p>
+<p><strong>Characteristics:</strong></p>
+<ul class="simple">
+<li><p>Simple, predictable diversity across threads.</p></li>
+<li><p>Avoids the “always-thread-0-first” bias of DFS.</p></li>
+<li><p>Good general-purpose choice for <code class="docutils literal notranslate"><span class="pre">stop_on_first=True</span></code>.</p></li>
+</ul>
+</section>
+<section id="stride">
+<h3><a class="toc-backref" href="#id13" role="doc-backlink">Stride</a><a class="headerlink" href="#stride" title="Link to this heading">¶</a></h3>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">search</span> <span class="o">=</span> <span class="s2">"stride:7"</span>   <span class="c1"># or "stride" for seed 0</span>
+</pre></div>
+</div>
+<p>Picks every <em>s</em>-th sibling, where <em>s</em> is derived from the seed and chosen
+<strong>coprime</strong> to the branching factor <em>n</em>:</p>
+<div class="math-wrapper docutils container">
+<div class="math notranslate nohighlight">
+\[s = \text{coprime\_stride}(\text{seed}, n) \qquad
+\text{idx} = (\text{counter} \cdot s) \bmod n\]</div>
+</div>
+<p>Because <span class="math notranslate nohighlight">\(\gcd(s, n) = 1\)</span>, the sequence visits all <em>n</em> positions
+exactly once before repeating.</p>
+<p><strong>Characteristics:</strong></p>
+<ul class="simple">
+<li><p>Different seeds produce qualitatively different traversal patterns.</p></li>
+<li><p>Fuller coverage than RoundRobin for non-uniform branching factors.</p></li>
+<li><p>Deterministic given the same seed.</p></li>
+</ul>
+</section>
+<section id="conflictfirst">
+<h3><a class="toc-backref" href="#id14" role="doc-backlink">ConflictFirst</a><a class="headerlink" href="#conflictfirst" title="Link to this heading">¶</a></h3>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">search</span> <span class="o">=</span> <span class="s2">"conflict-first"</span>
+</pre></div>
+</div>
+<p>Always picks the <strong>maximum</strong> thread ID — the reverse of DFS.</p>
+<p><strong>Characteristics:</strong></p>
+<ul class="simple">
+<li><p>Prioritizes higher-numbered threads, which in many programs are the
+“later” threads involved in deeper wakeup sequences.</p></li>
+<li><p>Races reversed at shallower depths (by higher-priority threads) get
+explored first.</p></li>
+<li><p>A simple heuristic for bug-finding when conflicts cluster around
+higher thread IDs.</p></li>
+</ul>
+</section>
+</section>
+<section id="comparison-and-trade-offs">
+<h2><a class="toc-backref" href="#id15" role="doc-backlink">Comparison and Trade-offs</a><a class="headerlink" href="#comparison-and-trade-offs" title="Link to this heading">¶</a></h2>
+<div class="table-wrapper colwidths-given docutils container">
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 18.0%" />
+<col style="width: 12.0%" />
+<col style="width: 12.0%" />
+<col style="width: 12.0%" />
+<col style="width: 46.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Strategy</p></th>
+<th class="head"><p>Deterministic</p></th>
+<th class="head"><p>Seed</p></th>
+<th class="head"><p>Sleep-set quality</p></th>
+<th class="head"><p>Best for</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>DFS</p></td>
+<td><p>Yes</p></td>
+<td><p>—</p></td>
+<td><p>Optimal</p></td>
+<td><p>Full exploration, reproducibility</p></td>
+</tr>
+<tr class="row-odd"><td><p>BitReversal</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+<td><p>Reduced</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">stop_on_first</span></code>, diverse early coverage</p></td>
+</tr>
+<tr class="row-even"><td><p>RoundRobin</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+<td><p>Reduced</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">stop_on_first</span></code>, thread diversity</p></td>
+</tr>
+<tr class="row-odd"><td><p>Stride</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+<td><p>Reduced</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">stop_on_first</span></code>, non-uniform branching</p></td>
+</tr>
+<tr class="row-even"><td><p>ConflictFirst</p></td>
+<td><p>Yes</p></td>
+<td><p>—</p></td>
+<td><p>Reduced</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">stop_on_first</span></code>, deep-conflict programs</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<section id="why-dfs-is-optimal-and-the-others-are-not">
+<h3><a class="toc-backref" href="#id16" role="doc-backlink">Why DFS is optimal and the others are not</a><a class="headerlink" href="#why-dfs-is-optimal-and-the-others-are-not" title="Link to this heading">¶</a></h3>
+<p>Wakeup tree optimality depends on the <strong>sibling ordering</strong> <span class="math notranslate nohighlight">\(\prec\)</span>.
+The DFS strategy uses <code class="docutils literal notranslate"><span class="pre">min_thread()</span></code> as a deterministic proxy for
+<span class="math notranslate nohighlight">\(\prec\)</span>, which matches the paper’s Algorithm 2 default.  Under this
+ordering, the two wakeup tree properties hold precisely:</p>
+<ol class="arabic simple">
+<li><p>No leaf leads to a sleep-set–blocked execution (Property 1).</p></li>
+<li><p>For consecutive siblings <span class="math notranslate nohighlight">\(p \prec q\)</span>, exploring <em>p</em> first adds it
+to the sleep set, and <em>q</em>’s exploration removes it (Property 2).</p></li>
+</ol>
+<p>Non-DFS strategies reorder siblings, effectively using a different
+<span class="math notranslate nohighlight">\(\prec\)</span>.  This can violate Property 2: a sibling explored early under
+BitReversal might not be “removed” by the sibling explored next, because
+the second sibling’s wakeup sequence was designed (by the wakeup tree
+insertion algorithm) for the DFS ordering.  The consequence is:</p>
+<ul class="simple">
+<li><p><strong>No races are missed</strong> — soundness is preserved because races are
+detected during execution and inserted into the wakeup tree regardless of
+exploration order.</p></li>
+<li><p><strong>Some redundant traces may be explored</strong> — the sleep set may fail to
+prune equivalent interleavings that DFS would have caught, because the
+non-DFS ordering breaks the sleep-set removal guarantee.</p></li>
+</ul>
+<p>In practice, the overhead is small.  The non-DFS strategies trade a modest
+increase in total executions for significantly faster time-to-first-bug
+when used with <code class="docutils literal notranslate"><span class="pre">stop_on_first=True</span></code>.</p>
+</section>
+</section>
+<section id="api-usage">
+<h2><a class="toc-backref" href="#id17" role="doc-backlink">API usage</a><a class="headerlink" href="#api-usage" title="Link to this heading">¶</a></h2>
+<p>The search strategy is set via the <code class="docutils literal notranslate"><span class="pre">search</span></code> parameter to
+<code class="docutils literal notranslate"><span class="pre">frontrun.explore()</span></code> — a single string, with the optional seed appended
+after a colon.  Unknown spellings raise <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> (note the hyphens:
+<code class="docutils literal notranslate"><span class="pre">&quot;bit-reversal&quot;</span></code>, not <code class="docutils literal notranslate"><span class="pre">&quot;bit_reversal&quot;</span></code>).  This is distinct from the
+<code class="docutils literal notranslate"><span class="pre">strategy</span></code> parameter, which selects the exploration approach
+(<code class="docutils literal notranslate"><span class="pre">&quot;dpor&quot;</span></code> / <code class="docutils literal notranslate"><span class="pre">&quot;random&quot;</span></code>):</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">frontrun</span>
+
+<span class="c1"># Default: DFS</span>
+<span class="n">result</span> <span class="o">=</span> <span class="n">frontrun</span><span class="o">.</span><span class="n">explore</span><span class="p">(</span><span class="n">setup</span><span class="o">=</span><span class="n">Counter</span><span class="p">,</span> <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">t0</span><span class="p">,</span> <span class="n">t1</span><span class="p">],</span> <span class="n">invariant</span><span class="o">=</span><span class="n">inv</span><span class="p">)</span>
+
+<span class="c1"># BitReversal with seed 42</span>
+<span class="n">result</span> <span class="o">=</span> <span class="n">frontrun</span><span class="o">.</span><span class="n">explore</span><span class="p">(</span>
+    <span class="n">setup</span><span class="o">=</span><span class="n">Counter</span><span class="p">,</span> <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">t0</span><span class="p">,</span> <span class="n">t1</span><span class="p">],</span> <span class="n">invariant</span><span class="o">=</span><span class="n">inv</span><span class="p">,</span>
+    <span class="n">search</span><span class="o">=</span><span class="s2">"bit-reversal:42"</span><span class="p">,</span>
+<span class="p">)</span>
+
+<span class="c1"># Stop on first bug with RoundRobin</span>
+<span class="n">result</span> <span class="o">=</span> <span class="n">frontrun</span><span class="o">.</span><span class="n">explore</span><span class="p">(</span>
+    <span class="n">setup</span><span class="o">=</span><span class="n">Counter</span><span class="p">,</span> <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">t0</span><span class="p">,</span> <span class="n">t1</span><span class="p">],</span> <span class="n">invariant</span><span class="o">=</span><span class="n">inv</span><span class="p">,</span>
+    <span class="n">search</span><span class="o">=</span><span class="s2">"round-robin"</span><span class="p">,</span>
+    <span class="n">stop_on_first</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+<span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="further-reading">
+<h2><a class="toc-backref" href="#id18" role="doc-backlink">Further reading</a><a class="headerlink" href="#further-reading" title="Link to this heading">¶</a></h2>
+<ul class="simple">
+<li><p>Abdulla et al., <a class="reference external" href="https://doi.org/10.1145/3073408">“Source Sets: A Foundation for Optimal Dynamic Partial
+Order Reduction”</a>, JACM 2017 —
+Algorithms 1–2, wakeup trees (Definition 6.1), notdep sequences, sleep
+sets.</p></li>
+<li><p>Flanagan and Godefroid, <a class="reference external" href="https://dl.acm.org/doi/10.1145/1040305.1040315">“Dynamic Partial-Order Reduction for Model
+Checking Software”</a>, POPL 2005 —
+the original DPOR algorithm.</p></li>
+<li><p>Musuvathi and Qadeer, <a class="reference external" href="https://www.microsoft.com/en-us/research/publication/iterative-context-bounding-for-systematic-testing-of-multithreaded-programs/">“Iterative Context Bounding for Systematic Testing
+of Multithreaded Programs”</a>,
+PLDI 2007 — preemption bounding.</p></li>
+<li><p>See <a class="reference internal" href="dpor.html"><span class="doc">DPOR: Dynamic Partial Order Reduction</span></a> for a comprehensive overview of the DPOR engine, vector
+clocks, conflict detection, and data structures.</p></li>
+</ul>
+</section>
+</section>
+
+        </article>
+      </div>
+      <footer>
+        
+        <div class="related-pages">
+          <a class="next-page" href="examples.html">
+              <div class="page-info">
+                <div class="context">
+                  <span>Next</span>
+                </div>
+                <div class="title">Examples</div>
+              </div>
+              <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
+            </a>
+          <a class="prev-page" href="vector-clocks.html">
+              <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
+              <div class="page-info">
+                <div class="context">
+                  <span>Previous</span>
+                </div>
+                
+                <div class="title">Vector Clocks and Happens-Before</div>
+                
+              </div>
+            </a>
+        </div>
+        <div class="bottom-of-page">
+          <div class="left-details">
+            <div class="copyright">
+                Copyright &#169; 2026, Lucas Wiman
+            </div>
+            Made with <a href="https://www.sphinx-doc.org/">Sphinx</a> and <a class="muted-link" href="https://pradyunsg.me">@pradyunsg</a>'s
+            
+            <a href="https://github.com/pradyunsg/furo">Furo</a>
+            
+          </div>
+          <div class="right-details">
+            
+          </div>
+        </div>
+        
+      </footer>
+    </div>
+    <aside class="toc-drawer">
+      
+      
+      <div class="toc-sticky toc-scroll">
+        <div class="toc-title-container">
+          <span class="toc-title">
+            On this page
+          </span>
+        </div>
+        <div class="toc-tree-container">
+          <div class="toc-tree">
+            <ul>
+<li><a class="reference internal" href="#">Search Strategies</a><ul>
+<li><a class="reference internal" href="#the-optimal-dpor-algorithm">The Optimal DPOR Algorithm</a><ul>
+<li><a class="reference internal" href="#core-data-structures">Core data structures</a></li>
+<li><a class="reference internal" href="#the-exploration-loop">The exploration loop</a></li>
+<li><a class="reference internal" href="#notdep-sequences">Notdep sequences</a></li>
+<li><a class="reference internal" href="#soundness-and-optimality">Soundness and optimality</a></li>
+<li><a class="reference internal" href="#happens-before-tracking">Happens-before tracking</a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#id1">Search Strategies</a><ul>
+<li><a class="reference internal" href="#dfs-depth-first-search">DFS (depth-first search)</a></li>
+<li><a class="reference internal" href="#bitreversal">BitReversal</a></li>
+<li><a class="reference internal" href="#roundrobin">RoundRobin</a></li>
+<li><a class="reference internal" href="#stride">Stride</a></li>
+<li><a class="reference internal" href="#conflictfirst">ConflictFirst</a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#comparison-and-trade-offs">Comparison and Trade-offs</a><ul>
+<li><a class="reference internal" href="#why-dfs-is-optimal-and-the-others-are-not">Why DFS is optimal and the others are not</a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#api-usage">API usage</a></li>
+<li><a class="reference internal" href="#further-reading">Further reading</a></li>
+</ul>
+</li>
+</ul>
+
+          </div>
+        </div>
+      </div>
+      
+      
+    </aside>
+  </div>
+</div><script src="_static/documentation_options.js?v=486e5634"></script>
+    <script src="_static/doctools.js?v=fd6eb6e6"></script>
+    <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="_static/scripts/furo.js?v=46bd48cc"></script>
+    <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@4/tex-mml-chtml.js"></script>
+    </body>
+</html>

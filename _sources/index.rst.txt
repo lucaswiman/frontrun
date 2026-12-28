@@ -49,7 +49,7 @@ choice — see :doc:`virtual_clock`.
    dpor_guide
    dpor
    vector-clocks
-   search
+   search_strategies
    examples
    orm_race
    sql-technical-details

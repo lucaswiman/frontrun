@@ -5,12 +5,12 @@
     <meta name="color-scheme" content="light dark"><link rel="index" title="Index" href="../../genindex.html"><link rel="search" title="Search" href="../../search.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/_modules/frontrun/cross_process.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>frontrun.cross_process - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>frontrun.cross_process - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=55531714" />
     
     
 
@@ -162,7 +162,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="../../index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="../../index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -183,7 +183,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="../../index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="../../search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -201,7 +201,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -329,6 +329,7 @@
             <span class="n">property_holds</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
             <span class="n">num_explored</span><span class="o">=</span><span class="n">result</span><span class="o">.</span><span class="n">iterations</span><span class="p">,</span>
             <span class="n">unique_interleavings</span><span class="o">=</span><span class="n">result</span><span class="o">.</span><span class="n">iterations</span><span class="p">,</span>
+            <span class="n">explanation</span><span class="o">=</span><span class="n">reason</span><span class="p">,</span>
             <span class="n">exhausted</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
             <span class="n">inconclusive_reason</span><span class="o">=</span><span class="n">reason</span><span class="p">,</span>
         <span class="p">)</span>
@@ -365,6 +366,20 @@
             <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">result</span><span class="o">.</span><span class="n">worker_labels</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">wid</span><span class="p">,</span><span class="w"> </span><span class="sa">f</span><span class="s1">'w</span><span class="si">{</span><span class="n">wid</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span><span class="si">}</span><span class="s2">:</span><span class="si">{</span><span class="n">access</span><span class="si">}</span><span class="s2">:</span><span class="si">{</span><span class="n">rid</span><span class="si">}</span><span class="s2">"</span> <span class="k">for</span> <span class="n">wid</span><span class="p">,</span> <span class="n">rid</span><span class="p">,</span> <span class="n">access</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">accesses</span>
         <span class="p">)</span>
         <span class="n">explanation</span> <span class="o">+=</span> <span class="sa">f</span><span class="s2">"</span><span class="se">\n</span><span class="s2">  accesses: </span><span class="si">{</span><span class="n">trace</span><span class="si">}</span><span class="s2">"</span>
+    <span class="c1"># Soundness invariant: property_holds=False requires a counterexample</span>
+    <span class="c1"># schedule. Pre-execution failures (e.g. worker serialization errors or</span>
+    <span class="c1"># failed connections) carry no failing_schedule and must surface as</span>
+    <span class="c1"># inconclusive rather than a counterexample-less failure verdict.</span>
+    <span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">failing_schedule</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">InterleavingResult</span><span class="p">(</span>
+            <span class="n">property_holds</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+            <span class="n">num_explored</span><span class="o">=</span><span class="n">result</span><span class="o">.</span><span class="n">iterations</span><span class="p">,</span>
+            <span class="n">unique_interleavings</span><span class="o">=</span><span class="n">result</span><span class="o">.</span><span class="n">iterations</span><span class="p">,</span>
+            <span class="n">explanation</span><span class="o">=</span><span class="n">explanation</span><span class="p">,</span>
+            <span class="n">exhausted</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+            <span class="n">inconclusive_reason</span><span class="o">=</span><span class="n">explanation</span><span class="p">,</span>
+            <span class="n">failure_kind</span><span class="o">=</span><span class="n">result</span><span class="o">.</span><span class="n">failure_kind</span><span class="p">,</span>
+        <span class="p">)</span>
     <span class="k">return</span> <span class="n">InterleavingResult</span><span class="p">(</span>
         <span class="n">property_holds</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
         <span class="n">counterexample</span><span class="o">=</span><span class="n">result</span><span class="o">.</span><span class="n">failing_schedule</span><span class="p">,</span>

@@ -13,12 +13,12 @@
 <link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="DPOR: Dynamic Partial Order Reduction" href="dpor.html"><link rel="prev" title="Case Studies: Races in Real, Unmodified Libraries" href="case_studies.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/dpor_guide.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>DPOR in Practice - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>DPOR in Practice - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=55531714" />
     
     
 
@@ -170,7 +170,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -191,7 +191,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -209,7 +209,7 @@
 <li class="toctree-l1 current current-page"><a class="current reference internal" href="#">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -468,7 +468,7 @@ redundant trace classes (~5% overhead on complex lock patterns like
 dining philosophers) because changing the sibling ordering can reduce
 sleep-set effectiveness.  For exhaustive exploration where minimizing
 total executions matters, DFS is the best choice.</p>
-<p>See <a class="reference internal" href="search.html"><span class="doc">Search Strategies</span></a> for a detailed comparison of all strategies.</p>
+<p>See <a class="reference internal" href="search_strategies.html"><span class="doc">Search Strategies</span></a> for a detailed comparison of all strategies.</p>
 </dd>
 </dl>
 </section>
@@ -487,6 +487,9 @@ total executions matters, DFS is the best choice.</p>
     <span class="n">reproduction_attempts</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span>                    <span class="c1"># number of replay attempts</span>
     <span class="n">reproduction_successes</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span>                   <span class="c1"># how many replays reproduced the failure</span>
     <span class="n">sql_anomaly</span><span class="p">:</span> <span class="n">SqlAnomaly</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>             <span class="c1"># classified SQL isolation anomaly (if any)</span>
+    <span class="n">races_detected</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>                      <span class="c1"># whether DPOR observed any unsynchronized race</span>
+    <span class="n">exhausted</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>                     <span class="c1"># whether the search space was fully covered</span>
+    <span class="n">failure_kind</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>                   <span class="c1"># structured failure category (process mode)</span>
     <span class="n">inconclusive_reason</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>            <span class="c1"># cause + remedy when property_holds is None</span>
 </pre></div>
 </div>
@@ -755,7 +758,7 @@ Python-level attribute accesses.</p>
         <span class="n">invariant</span><span class="o">=</span><span class="n">invariant</span><span class="p">,</span>
         <span class="n">detect_io</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>          <span class="c1"># enables Redis key-level patching (default)</span>
     <span class="p">)</span>
-    <span class="k">assert</span> <span class="ow">not</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span>   <span class="c1"># race detected!</span>
+    <span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span> <span class="ow">is</span> <span class="kc">False</span>   <span class="c1"># race detected!</span>
 </pre></div>
 </div>
 <p><strong>Async usage</strong> (<code class="docutils literal notranslate"><span class="pre">detect_io=True</span></code> covers Redis):</p>
@@ -766,19 +769,27 @@ Python-level attribute accesses.</p>
 <span class="kn">import</span><span class="w"> </span><span class="nn">frontrun</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">test_async_redis_check_then_act</span><span class="p">(</span><span class="n">redis_port</span><span class="p">):</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">reset</span><span class="p">():</span>
+        <span class="n">r</span> <span class="o">=</span> <span class="n">redis</span><span class="o">.</span><span class="n">Redis</span><span class="p">(</span><span class="n">port</span><span class="o">=</span><span class="n">redis_port</span><span class="p">,</span> <span class="n">decode_responses</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+        <span class="n">r</span><span class="o">.</span><span class="n">delete</span><span class="p">(</span><span class="s2">"resource"</span><span class="p">)</span>
+        <span class="n">r</span><span class="o">.</span><span class="n">close</span><span class="p">()</span>
+        <span class="k">return</span> <span class="p">{</span><span class="s2">"inits"</span><span class="p">:</span> <span class="mi">0</span><span class="p">}</span>
+
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">maybe_init</span><span class="p">(</span><span class="n">state</span><span class="p">):</span>
         <span class="n">r</span> <span class="o">=</span> <span class="n">aioredis</span><span class="o">.</span><span class="n">Redis</span><span class="p">(</span><span class="n">port</span><span class="o">=</span><span class="n">redis_port</span><span class="p">,</span> <span class="n">decode_responses</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="k">await</span> <span class="n">r</span><span class="o">.</span><span class="n">exists</span><span class="p">(</span><span class="s2">"resource"</span><span class="p">):</span>
             <span class="k">await</span> <span class="n">r</span><span class="o">.</span><span class="n">set</span><span class="p">(</span><span class="s2">"resource"</span><span class="p">,</span> <span class="s2">"initialized"</span><span class="p">)</span>
+            <span class="n">state</span><span class="p">[</span><span class="s2">"inits"</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
         <span class="k">await</span> <span class="n">r</span><span class="o">.</span><span class="n">aclose</span><span class="p">()</span>
 
-    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">frontrun</span><span class="o">.</span><span class="n">explore</span><span class="p">(</span>
-        <span class="n">setup</span><span class="o">=</span><span class="k">lambda</span><span class="p">:</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">result</span> <span class="o">=</span> <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">frontrun</span><span class="o">.</span><span class="n">explore</span><span class="p">(</span>
+        <span class="n">setup</span><span class="o">=</span><span class="n">reset</span><span class="p">,</span>
         <span class="n">workers</span><span class="o">=</span><span class="n">maybe_init</span><span class="p">,</span>
         <span class="n">count</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span>
-        <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">s</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+        <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">s</span><span class="p">:</span> <span class="n">s</span><span class="p">[</span><span class="s2">"inits"</span><span class="p">]</span> <span class="o">&lt;=</span> <span class="mi">1</span><span class="p">,</span>
         <span class="n">detect_io</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
     <span class="p">))</span>
+    <span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span> <span class="ow">is</span> <span class="kc">False</span>  <span class="c1"># double-initialization race detected!</span>
 </pre></div>
 </div>
 <p>DPOR inserts fine-grained scheduling points around each Redis command, so it
@@ -805,7 +816,7 @@ key-level semantics.</p></li>
 <p><code class="xref py py-meth docutils literal notranslate"><span class="pre">InterleavingResult.assert_holds()</span></code> is the recommended way to check a DPOR
 result in a test.  It raises on <strong>both</strong> non-pass verdicts, with distinct
 exception types: <code class="docutils literal notranslate"><span class="pre">AssertionError</span></code> with the full race explanation when a
-counterexample was found, and <code class="xref py py-class docutils literal notranslate"><span class="pre">frontrun.InconclusiveExploration</span></code> (whose
+counterexample was found, and <a class="reference internal" href="api_reference.html#frontrun.InconclusiveExploration" title="frontrun.InconclusiveExploration"><code class="xref py py-class docutils literal notranslate"><span class="pre">frontrun.InconclusiveExploration</span></code></a> (whose
 message names the cause and remedy) when the exploration was inconclusive.  It
 does nothing on a certified pass:</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">result</span> <span class="o">=</span> <span class="n">frontrun</span><span class="o">.</span><span class="n">explore</span><span class="p">(</span><span class="n">setup</span><span class="o">=</span><span class="n">setup</span><span class="p">,</span> <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">thread1</span><span class="p">,</span> <span class="n">thread2</span><span class="p">],</span> <span class="n">invariant</span><span class="o">=</span><span class="n">invariant</span><span class="p">)</span>

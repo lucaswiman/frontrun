@@ -5,12 +5,12 @@
     <meta name="color-scheme" content="light dark"><link rel="index" title="Index" href="../../genindex.html"><link rel="search" title="Search" href="../../search.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/_modules/frontrun/trace_markers.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>frontrun.trace_markers - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>frontrun.trace_markers - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=55531714" />
     
     
 
@@ -162,7 +162,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="../../index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="../../index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -183,7 +183,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="../../index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="../../search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -201,7 +201,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -272,8 +272,9 @@
 <span class="sd">    ```</span>
 <span class="sd">"""</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">inspect</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">threading</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Iterator</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._certificate</span><span class="w"> </span><span class="kn">import</span> <span class="n">PassEvidence</span><span class="p">,</span> <span class="n">certify_pass</span>
@@ -412,6 +413,7 @@
             <span class="n">timeout_message</span><span class="o">=</span><span class="k">lambda</span> <span class="n">alive</span><span class="p">:</span> <span class="p">(</span>
                 <span class="s2">"Threads did not complete within timeout: "</span> <span class="o">+</span> <span class="s2">", "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">name</span> <span class="k">for</span> <span class="n">t</span> <span class="ow">in</span> <span class="n">alive</span><span class="p">)</span>
             <span class="p">),</span>
+            <span class="n">marker_registry</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">marker_registry</span><span class="p">,</span>
         <span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">reset</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
@@ -454,6 +456,7 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">schedule</span> <span class="o">=</span> <span class="n">schedule</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">deadlock_timeout</span> <span class="o">=</span> <span class="n">deadlock_timeout</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_mode</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_ran</span> <span class="o">=</span> <span class="kc">False</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_sync</span> <span class="o">=</span> <span class="n">_ThreadTraceExecutor</span><span class="p">(</span><span class="n">schedule</span><span class="p">,</span> <span class="n">deadlock_timeout</span><span class="o">=</span><span class="n">deadlock_timeout</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_async</span><span class="p">:</span> <span class="n">Any</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
 
@@ -475,9 +478,12 @@
             <span class="k">if</span> <span class="ow">not</span> <span class="nb">callable</span><span class="p">(</span><span class="n">fn</span><span class="p">):</span>
                 <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"TraceExecutor.run(): value for </span><span class="si">{</span><span class="n">name</span><span class="si">!r}</span><span class="s2"> must be callable, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">fn</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">!r}</span><span class="s2">."</span><span class="p">)</span>
 
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_ran</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span><span class="s2">"TraceExecutor has already run; call reset() or create a new TraceExecutor."</span><span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mode</span> <span class="o">==</span> <span class="s2">"async"</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="s2">"TraceExecutor is already running in async mode; cannot switch to sync dict form."</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_mode</span> <span class="o">=</span> <span class="s2">"sync"</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_ran</span> <span class="o">=</span> <span class="kc">True</span>
 
         <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">fn</span> <span class="ow">in</span> <span class="n">tasks</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_sync</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">fn</span><span class="p">)</span>
@@ -500,14 +506,54 @@
 <span class="sd">            timeout: Total wait timeout in seconds.</span>
 <span class="sd">        """</span>
         <span class="k">if</span> <span class="n">any_async</span><span class="p">(</span><span class="n">tasks</span><span class="o">.</span><span class="n">values</span><span class="p">()):</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_ran</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span><span class="s2">"TraceExecutor has already run; call reset() or create a new TraceExecutor."</span><span class="p">)</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mode</span> <span class="o">==</span> <span class="s2">"sync"</span><span class="p">:</span>
                 <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="s2">"TraceExecutor is already running in sync mode"</span><span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_mode</span> <span class="o">=</span> <span class="s2">"async"</span>
+            <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">fn</span> <span class="ow">in</span> <span class="n">tasks</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="nb">callable</span><span class="p">(</span><span class="n">fn</span><span class="p">):</span>
+                    <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                        <span class="sa">f</span><span class="s2">"TraceExecutor.run(): value for </span><span class="si">{</span><span class="n">name</span><span class="si">!r}</span><span class="s2"> must be callable, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">fn</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">!r}</span><span class="s2">."</span>
+                    <span class="p">)</span>
+            <span class="n">wrapped_async</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Callable</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="n">Any</span><span class="p">]]</span> <span class="o">=</span> <span class="p">{}</span>
+            <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">fn</span> <span class="ow">in</span> <span class="n">tasks</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+                <span class="k">if</span> <span class="n">_is_async_callable</span><span class="p">(</span><span class="n">fn</span><span class="p">):</span>
+                    <span class="n">wrapped_async</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="n">fn</span>
+                <span class="k">else</span><span class="p">:</span>
+
+                    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">_require_coro</span><span class="p">(</span><span class="n">_fn</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="n">fn</span><span class="p">,</span> <span class="n">_name</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">name</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+                        <span class="n">res</span> <span class="o">=</span> <span class="n">_fn</span><span class="p">()</span>
+                        <span class="k">if</span> <span class="ow">not</span> <span class="n">inspect</span><span class="o">.</span><span class="n">isawaitable</span><span class="p">(</span><span class="n">res</span><span class="p">):</span>
+                            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                                <span class="sa">f</span><span class="s2">"TraceExecutor.run(): task </span><span class="si">{</span><span class="n">_name</span><span class="si">!r}</span><span class="s2"> returned </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">res</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">, not an awaitable; "</span>
+                                <span class="s2">"cannot mix sync and async callables in the same TraceExecutor.run() call"</span>
+                            <span class="p">)</span>
+                        <span class="k">return</span> <span class="k">await</span> <span class="n">res</span>
+
+                    <span class="n">wrapped_async</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="n">_require_coro</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun.async_trace_markers</span><span class="w"> </span><span class="kn">import</span> <span class="n">AsyncTraceExecutor</span>
 
-                <span class="bp">self</span><span class="o">.</span><span class="n">_async</span> <span class="o">=</span> <span class="n">AsyncTraceExecutor</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="p">,</span> <span class="n">deadlock_timeout</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">deadlock_timeout</span><span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_async</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">tasks</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="n">_DEFAULT_ASYNC_TIMEOUT</span> <span class="k">if</span> <span class="n">timeout</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">timeout</span><span class="p">)</span>
+                <span class="k">class</span><span class="w"> </span><span class="nc">_TrackedAsyncTraceExecutor</span><span class="p">(</span><span class="n">AsyncTraceExecutor</span><span class="p">):</span>
+                    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">schedule</span><span class="p">:</span> <span class="n">Schedule</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">deadlock_timeout</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">5.0</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">schedule</span><span class="p">,</span> <span class="n">deadlock_timeout</span><span class="o">=</span><span class="n">deadlock_timeout</span><span class="p">)</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">threads</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">threading</span><span class="o">.</span><span class="n">Thread</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_threads_lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
+
+                    <span class="k">def</span><span class="w"> </span><span class="nf">_thread_wrapper</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">execution_name</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">task_fn</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="n">current</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">current_thread</span><span class="p">()</span>
+                        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_threads_lock</span><span class="p">:</span>
+                            <span class="bp">self</span><span class="o">.</span><span class="n">threads</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">current</span><span class="p">)</span>
+                        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">_thread_wrapper</span><span class="p">(</span><span class="n">execution_name</span><span class="p">,</span> <span class="n">task_fn</span><span class="p">)</span>
+
+                    <span class="k">def</span><span class="w"> </span><span class="nf">reset</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">reset</span><span class="p">()</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">threads</span> <span class="o">=</span> <span class="p">[]</span>
+
+                <span class="bp">self</span><span class="o">.</span><span class="n">_async</span> <span class="o">=</span> <span class="n">_TrackedAsyncTraceExecutor</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="p">,</span> <span class="n">deadlock_timeout</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">deadlock_timeout</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_mode</span> <span class="o">=</span> <span class="s2">"async"</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_ran</span> <span class="o">=</span> <span class="kc">True</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_async</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">wrapped_async</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="n">_DEFAULT_ASYNC_TIMEOUT</span> <span class="k">if</span> <span class="n">timeout</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">timeout</span><span class="p">)</span>
             <span class="k">return</span>
 
         <span class="c1"># All values are sync callables → use the sync dict form.</span>
@@ -526,6 +572,7 @@
 <a class="viewcode-back" href="../../api_reference.html#frontrun.trace_markers.TraceExecutor.reset">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">reset</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_mode</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_ran</span> <span class="o">=</span> <span class="kc">False</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_sync</span><span class="o">.</span><span class="n">reset</span><span class="p">()</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_async</span><span class="o">.</span><span class="n">reset</span><span class="p">()</span></div>
@@ -533,18 +580,26 @@
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">threads</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="n">threading</span><span class="o">.</span><span class="n">Thread</span><span class="p">]:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mode</span> <span class="o">==</span> <span class="s2">"async"</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async</span><span class="o">.</span><span class="n">threads</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_sync</span><span class="o">.</span><span class="n">threads</span>
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">thread_errors</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="ne">BaseException</span><span class="p">]:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mode</span> <span class="o">==</span> <span class="s2">"async"</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async</span><span class="o">.</span><span class="n">task_errors</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_sync</span><span class="o">.</span><span class="n">thread_errors</span>
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">coordinator</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">ThreadCoordinator</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mode</span> <span class="o">==</span> <span class="s2">"async"</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async</span><span class="o">.</span><span class="n">coordinator</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_sync</span><span class="o">.</span><span class="n">coordinator</span>
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">marker_registry</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">MarkerRegistry</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mode</span> <span class="o">==</span> <span class="s2">"async"</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async</span><span class="o">.</span><span class="n">marker_registry</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_sync</span><span class="o">.</span><span class="n">marker_registry</span>
 
     <span class="nd">@property</span>
@@ -693,6 +748,53 @@
 
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_iter_marker_schedules</span><span class="p">(</span>
+    <span class="n">threads</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]],</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Iterator</span><span class="p">[</span><span class="n">Schedule</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Lazily yield ALL valid interleavings of thread markers (iterative DFS)."""</span>
+    <span class="n">thread_items</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">threads</span><span class="o">.</span><span class="n">items</span><span class="p">())</span>  <span class="c1"># deterministic order</span>
+    <span class="n">names</span> <span class="o">=</span> <span class="p">[</span><span class="n">name</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">_</span> <span class="ow">in</span> <span class="n">thread_items</span><span class="p">]</span>
+    <span class="n">markers_by_thread</span> <span class="o">=</span> <span class="p">[</span><span class="nb">list</span><span class="p">(</span><span class="n">markers</span><span class="p">)</span> <span class="k">for</span> <span class="n">_</span><span class="p">,</span> <span class="n">markers</span> <span class="ow">in</span> <span class="n">thread_items</span><span class="p">]</span>
+    <span class="n">lengths</span> <span class="o">=</span> <span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="n">m</span><span class="p">)</span> <span class="k">for</span> <span class="n">m</span> <span class="ow">in</span> <span class="n">markers_by_thread</span><span class="p">]</span>
+    <span class="n">total_steps</span> <span class="o">=</span> <span class="nb">sum</span><span class="p">(</span><span class="n">lengths</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">total_steps</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="k">yield</span> <span class="n">Schedule</span><span class="p">([])</span>
+        <span class="k">return</span>
+
+    <span class="n">indices</span> <span class="o">=</span> <span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">*</span> <span class="nb">len</span><span class="p">(</span><span class="n">names</span><span class="p">)</span>
+    <span class="n">path</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">Step</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="n">chosen</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="n">stack</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+
+    <span class="k">while</span> <span class="n">stack</span><span class="p">:</span>
+        <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">chosen</span><span class="p">)</span> <span class="o">==</span> <span class="n">total_steps</span><span class="p">:</span>
+            <span class="k">yield</span> <span class="n">Schedule</span><span class="p">(</span><span class="nb">list</span><span class="p">(</span><span class="n">path</span><span class="p">))</span>
+            <span class="n">last_tid</span> <span class="o">=</span> <span class="n">chosen</span><span class="o">.</span><span class="n">pop</span><span class="p">()</span>
+            <span class="n">path</span><span class="o">.</span><span class="n">pop</span><span class="p">()</span>
+            <span class="n">indices</span><span class="p">[</span><span class="n">last_tid</span><span class="p">]</span> <span class="o">-=</span> <span class="mi">1</span>
+            <span class="n">stack</span><span class="o">.</span><span class="n">pop</span><span class="p">()</span>
+            <span class="k">continue</span>
+
+        <span class="n">ti</span> <span class="o">=</span> <span class="n">stack</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+        <span class="k">while</span> <span class="n">ti</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">names</span><span class="p">)</span> <span class="ow">and</span> <span class="n">indices</span><span class="p">[</span><span class="n">ti</span><span class="p">]</span> <span class="o">&gt;=</span> <span class="n">lengths</span><span class="p">[</span><span class="n">ti</span><span class="p">]:</span>
+            <span class="n">ti</span> <span class="o">+=</span> <span class="mi">1</span>
+
+        <span class="k">if</span> <span class="n">ti</span> <span class="o">&gt;=</span> <span class="nb">len</span><span class="p">(</span><span class="n">names</span><span class="p">):</span>
+            <span class="n">stack</span><span class="o">.</span><span class="n">pop</span><span class="p">()</span>
+            <span class="k">if</span> <span class="n">chosen</span><span class="p">:</span>
+                <span class="n">last_tid</span> <span class="o">=</span> <span class="n">chosen</span><span class="o">.</span><span class="n">pop</span><span class="p">()</span>
+                <span class="n">path</span><span class="o">.</span><span class="n">pop</span><span class="p">()</span>
+                <span class="n">indices</span><span class="p">[</span><span class="n">last_tid</span><span class="p">]</span> <span class="o">-=</span> <span class="mi">1</span>
+            <span class="k">continue</span>
+
+        <span class="n">stack</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">=</span> <span class="n">ti</span> <span class="o">+</span> <span class="mi">1</span>
+        <span class="n">marker</span> <span class="o">=</span> <span class="n">markers_by_thread</span><span class="p">[</span><span class="n">ti</span><span class="p">][</span><span class="n">indices</span><span class="p">[</span><span class="n">ti</span><span class="p">]]</span>
+        <span class="n">indices</span><span class="p">[</span><span class="n">ti</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
+        <span class="n">chosen</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">ti</span><span class="p">)</span>
+        <span class="n">path</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">Step</span><span class="p">(</span><span class="n">names</span><span class="p">[</span><span class="n">ti</span><span class="p">],</span> <span class="n">marker</span><span class="p">))</span>
+        <span class="n">stack</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
+
+
 <div class="viewcode-block" id="all_marker_schedules">
 <a class="viewcode-back" href="../../api_reference.html#frontrun.trace_markers.all_marker_schedules">[docs]</a>
 <span class="k">def</span><span class="w"> </span><span class="nf">all_marker_schedules</span><span class="p">(</span>
@@ -722,30 +824,7 @@
 <span class="sd">        )</span>
 <span class="sd">        assert len(schedules) == 6  # C(4,2)</span>
 <span class="sd">    """</span>
-    <span class="n">thread_items</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">threads</span><span class="o">.</span><span class="n">items</span><span class="p">())</span>  <span class="c1"># deterministic order</span>
-    <span class="n">schedules</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">Schedule</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">_recurse</span><span class="p">(</span>
-        <span class="n">remaining</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]],</span>
-        <span class="n">path</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">Step</span><span class="p">],</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">available</span> <span class="o">=</span> <span class="p">[</span><span class="n">name</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">markers</span> <span class="ow">in</span> <span class="n">remaining</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">markers</span><span class="p">]</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="n">available</span><span class="p">:</span>
-            <span class="n">schedules</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">Schedule</span><span class="p">(</span><span class="nb">list</span><span class="p">(</span><span class="n">path</span><span class="p">)))</span>
-            <span class="k">return</span>
-
-        <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">available</span><span class="p">:</span>
-            <span class="n">marker</span> <span class="o">=</span> <span class="n">remaining</span><span class="p">[</span><span class="n">name</span><span class="p">][</span><span class="mi">0</span><span class="p">]</span>
-            <span class="c1"># Pop first marker, recurse, restore</span>
-            <span class="n">remaining</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="n">remaining</span><span class="p">[</span><span class="n">name</span><span class="p">][</span><span class="mi">1</span><span class="p">:]</span>
-            <span class="n">path</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">Step</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">marker</span><span class="p">))</span>
-            <span class="n">_recurse</span><span class="p">(</span><span class="n">remaining</span><span class="p">,</span> <span class="n">path</span><span class="p">)</span>
-            <span class="n">path</span><span class="o">.</span><span class="n">pop</span><span class="p">()</span>
-            <span class="n">remaining</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="p">[</span><span class="n">marker</span><span class="p">,</span> <span class="o">*</span><span class="n">remaining</span><span class="p">[</span><span class="n">name</span><span class="p">]]</span>
-
-    <span class="n">initial</span> <span class="o">=</span> <span class="p">{</span><span class="n">name</span><span class="p">:</span> <span class="nb">list</span><span class="p">(</span><span class="n">markers</span><span class="p">)</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">markers</span> <span class="ow">in</span> <span class="n">thread_items</span><span class="p">}</span>
-    <span class="n">_recurse</span><span class="p">(</span><span class="n">initial</span><span class="p">,</span> <span class="p">[])</span>
-    <span class="k">return</span> <span class="n">schedules</span></div>
+    <span class="k">return</span> <span class="nb">list</span><span class="p">(</span><span class="n">_iter_marker_schedules</span><span class="p">(</span><span class="n">threads</span><span class="p">))</span></div>
 
 
 
@@ -787,8 +866,9 @@
 <span class="sd">        field is a :class:`Schedule` (not a list of ints) when a violation is</span>
 <span class="sd">        found.</span>
 <span class="sd">    """</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">threads</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"explore_marker_interleavings() requires at least one thread"</span><span class="p">)</span>
     <span class="n">marker_decl</span> <span class="o">=</span> <span class="p">{</span><span class="n">name</span><span class="p">:</span> <span class="n">markers</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="p">(</span><span class="n">_</span><span class="p">,</span> <span class="n">markers</span><span class="p">)</span> <span class="ow">in</span> <span class="n">threads</span><span class="o">.</span><span class="n">items</span><span class="p">()}</span>
-    <span class="n">schedules</span> <span class="o">=</span> <span class="n">all_marker_schedules</span><span class="p">(</span><span class="n">marker_decl</span><span class="p">)</span>
 
     <span class="n">num_explored</span> <span class="o">=</span> <span class="mi">0</span>
     <span class="n">failures</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">Schedule</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[]</span>
@@ -796,7 +876,7 @@
     <span class="c1"># Pass-certificate evidence: each worker's body entered at least once.</span>
     <span class="n">workers_entered</span> <span class="o">=</span> <span class="nb">dict</span><span class="o">.</span><span class="n">fromkeys</span><span class="p">(</span><span class="n">threads</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
 
-    <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">schedule</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">schedules</span><span class="p">):</span>
+    <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">schedule</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">_iter_marker_schedules</span><span class="p">(</span><span class="n">marker_decl</span><span class="p">)):</span>
         <span class="n">state</span> <span class="o">=</span> <span class="n">_call_sync_setup</span><span class="p">(</span><span class="n">setup</span><span class="p">)</span>
         <span class="n">executor</span> <span class="o">=</span> <span class="n">TraceExecutor</span><span class="p">(</span><span class="n">schedule</span><span class="p">,</span> <span class="n">deadlock_timeout</span><span class="o">=</span><span class="n">deadlock_timeout</span><span class="p">)</span>
 
@@ -811,29 +891,48 @@
 
         <span class="k">try</span><span class="p">:</span>
             <span class="n">executor</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">runners</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="n">timeout</span><span class="p">)</span>
-            <span class="k">if</span> <span class="n">executor</span><span class="o">.</span><span class="n">coordinator</span><span class="o">.</span><span class="n">current_step</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">executor</span><span class="o">.</span><span class="n">coordinator</span><span class="o">.</span><span class="n">completed</span><span class="p">:</span>
-                <span class="n">remaining</span> <span class="o">=</span> <span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">[</span><span class="n">executor</span><span class="o">.</span><span class="n">coordinator</span><span class="o">.</span><span class="n">current_step</span> <span class="p">:]</span>
-                <span class="n">step_strs</span> <span class="o">=</span> <span class="p">[</span><span class="sa">f</span><span class="s2">"Step(</span><span class="si">{</span><span class="n">s</span><span class="o">.</span><span class="n">execution_name</span><span class="si">!r}</span><span class="s2">, </span><span class="si">{</span><span class="n">s</span><span class="o">.</span><span class="n">marker_name</span><span class="si">!r}</span><span class="s2">)"</span> <span class="k">for</span> <span class="n">s</span> <span class="ow">in</span> <span class="n">remaining</span><span class="p">]</span>
-                <span class="k">raise</span> <span class="ne">TimeoutError</span><span class="p">(</span>
-                    <span class="sa">f</span><span class="s2">"Schedule incomplete: </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">remaining</span><span class="p">)</span><span class="si">}</span><span class="s2"> step(s) were never reached: </span><span class="si">{</span><span class="s1">', '</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">step_strs</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
-                <span class="p">)</span>
         <span class="k">except</span> <span class="ne">TimeoutError</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
-            <span class="c1"># An unexecuted schedule proves nothing. Surface it as a failing</span>
-            <span class="c1"># exploration instead of claiming exhaustive marker coverage.</span>
-            <span class="n">num_explored</span> <span class="o">+=</span> <span class="mi">1</span>
+            <span class="c1"># All workers exited cleanly but a declared marker was never reached:</span>
+            <span class="c1"># treat as a genuine schedule failure rather than a live-thread timeout.</span>
+            <span class="k">if</span> <span class="nb">str</span><span class="p">(</span><span class="n">exc</span><span class="p">)</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"Schedule incomplete:"</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">all</span><span class="p">(</span><span class="ow">not</span> <span class="n">t</span><span class="o">.</span><span class="n">is_alive</span><span class="p">()</span> <span class="k">for</span> <span class="n">t</span> <span class="ow">in</span> <span class="n">executor</span><span class="o">.</span><span class="n">threads</span><span class="p">):</span>
+                <span class="n">num_explored</span> <span class="o">+=</span> <span class="mi">1</span>
+                <span class="n">explanation</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"TimeoutError: </span><span class="si">{</span><span class="n">exc</span><span class="si">}</span><span class="s2">"</span>
+                <span class="k">if</span> <span class="n">first_explanation</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">first_explanation</span> <span class="o">=</span> <span class="n">explanation</span>
+                <span class="n">failures</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">i</span><span class="p">,</span> <span class="n">schedule</span><span class="p">))</span>
+                <span class="k">if</span> <span class="n">stop_on_first</span><span class="p">:</span>
+                    <span class="k">return</span> <span class="n">InterleavingResult</span><span class="p">(</span>
+                        <span class="n">property_holds</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+                        <span class="n">counterexample</span><span class="o">=</span><span class="n">schedule</span><span class="p">,</span>
+                        <span class="n">num_explored</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
+                        <span class="n">unique_interleavings</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
+                        <span class="n">failures</span><span class="o">=</span><span class="n">failures</span><span class="p">,</span>  <span class="c1"># type: ignore[arg-type]</span>
+                        <span class="n">explanation</span><span class="o">=</span><span class="n">explanation</span><span class="p">,</span>
+                    <span class="p">)</span>
+                <span class="k">continue</span>
+            <span class="c1"># A timed-out schedule proves neither a pass nor a counterexample,</span>
+            <span class="c1"># and surviving Python threads cannot be killed safely. Stop</span>
+            <span class="c1"># immediately rather than launching more schedules over live</span>
+            <span class="c1"># workers; preserve an earlier verified counterexample if one ran.</span>
             <span class="n">explanation</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"TimeoutError: </span><span class="si">{</span><span class="n">exc</span><span class="si">}</span><span class="s2">"</span>
-            <span class="k">if</span> <span class="n">first_explanation</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-                <span class="n">first_explanation</span> <span class="o">=</span> <span class="n">explanation</span>
-            <span class="n">failures</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">i</span><span class="p">,</span> <span class="n">schedule</span><span class="p">))</span>
-            <span class="k">if</span> <span class="n">stop_on_first</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">failures</span><span class="p">:</span>
                 <span class="k">return</span> <span class="n">InterleavingResult</span><span class="p">(</span>
                     <span class="n">property_holds</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
-                    <span class="n">counterexample</span><span class="o">=</span><span class="n">schedule</span><span class="p">,</span>
+                    <span class="n">counterexample</span><span class="o">=</span><span class="n">failures</span><span class="p">[</span><span class="mi">0</span><span class="p">][</span><span class="mi">1</span><span class="p">],</span>
                     <span class="n">num_explored</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
                     <span class="n">unique_interleavings</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
-                    <span class="n">explanation</span><span class="o">=</span><span class="n">explanation</span><span class="p">,</span>
+                    <span class="n">failures</span><span class="o">=</span><span class="n">failures</span><span class="p">,</span>  <span class="c1"># type: ignore[arg-type]</span>
+                    <span class="n">explanation</span><span class="o">=</span><span class="n">first_explanation</span><span class="p">,</span>
+                    <span class="n">exhausted</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
                 <span class="p">)</span>
-            <span class="k">continue</span>
+            <span class="k">return</span> <span class="n">InterleavingResult</span><span class="p">(</span>
+                <span class="n">property_holds</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+                <span class="n">num_explored</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
+                <span class="n">unique_interleavings</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
+                <span class="n">explanation</span><span class="o">=</span><span class="n">explanation</span><span class="p">,</span>
+                <span class="n">exhausted</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+                <span class="n">inconclusive_reason</span><span class="o">=</span><span class="n">explanation</span><span class="p">,</span>
+            <span class="p">)</span>
         <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
             <span class="c1"># Thread exceptions are violations, just like failed invariants.</span>
             <span class="n">num_explored</span> <span class="o">+=</span> <span class="mi">1</span>
@@ -847,6 +946,29 @@
                     <span class="n">counterexample</span><span class="o">=</span><span class="n">schedule</span><span class="p">,</span>
                     <span class="n">num_explored</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
                     <span class="n">unique_interleavings</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
+                    <span class="n">failures</span><span class="o">=</span><span class="n">failures</span><span class="p">,</span>  <span class="c1"># type: ignore[arg-type]</span>
+                    <span class="n">explanation</span><span class="o">=</span><span class="n">explanation</span><span class="p">,</span>
+                <span class="p">)</span>
+            <span class="k">continue</span>
+
+        <span class="k">if</span> <span class="n">executor</span><span class="o">.</span><span class="n">coordinator</span><span class="o">.</span><span class="n">current_step</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">executor</span><span class="o">.</span><span class="n">coordinator</span><span class="o">.</span><span class="n">completed</span><span class="p">:</span>
+            <span class="n">remaining</span> <span class="o">=</span> <span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">[</span><span class="n">executor</span><span class="o">.</span><span class="n">coordinator</span><span class="o">.</span><span class="n">current_step</span> <span class="p">:]</span>
+            <span class="n">step_strs</span> <span class="o">=</span> <span class="p">[</span><span class="sa">f</span><span class="s2">"Step(</span><span class="si">{</span><span class="n">s</span><span class="o">.</span><span class="n">execution_name</span><span class="si">!r}</span><span class="s2">, </span><span class="si">{</span><span class="n">s</span><span class="o">.</span><span class="n">marker_name</span><span class="si">!r}</span><span class="s2">)"</span> <span class="k">for</span> <span class="n">s</span> <span class="ow">in</span> <span class="n">remaining</span><span class="p">]</span>
+            <span class="n">num_explored</span> <span class="o">+=</span> <span class="mi">1</span>
+            <span class="n">explanation</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"TimeoutError: Schedule incomplete: </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">remaining</span><span class="p">)</span><span class="si">}</span><span class="s2"> step(s) were never reached: "</span>
+                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="s1">', '</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">step_strs</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
+            <span class="p">)</span>
+            <span class="k">if</span> <span class="n">first_explanation</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">first_explanation</span> <span class="o">=</span> <span class="n">explanation</span>
+            <span class="n">failures</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">i</span><span class="p">,</span> <span class="n">schedule</span><span class="p">))</span>
+            <span class="k">if</span> <span class="n">stop_on_first</span><span class="p">:</span>
+                <span class="k">return</span> <span class="n">InterleavingResult</span><span class="p">(</span>
+                    <span class="n">property_holds</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+                    <span class="n">counterexample</span><span class="o">=</span><span class="n">schedule</span><span class="p">,</span>
+                    <span class="n">num_explored</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
+                    <span class="n">unique_interleavings</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
+                    <span class="n">failures</span><span class="o">=</span><span class="n">failures</span><span class="p">,</span>  <span class="c1"># type: ignore[arg-type]</span>
                     <span class="n">explanation</span><span class="o">=</span><span class="n">explanation</span><span class="p">,</span>
                 <span class="p">)</span>
             <span class="k">continue</span>
@@ -869,6 +991,7 @@
                     <span class="n">counterexample</span><span class="o">=</span><span class="n">schedule</span><span class="p">,</span>
                     <span class="n">num_explored</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
                     <span class="n">unique_interleavings</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
+                    <span class="n">failures</span><span class="o">=</span><span class="n">failures</span><span class="p">,</span>  <span class="c1"># type: ignore[arg-type]</span>
                     <span class="n">explanation</span><span class="o">=</span><span class="n">explanation</span><span class="p">,</span>
                 <span class="p">)</span>
 

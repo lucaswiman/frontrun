@@ -13,12 +13,12 @@
 <link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="prev" title="How It Works Under the Hood" href="internals.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/api_reference.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>API Reference - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>API Reference - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=55531714" />
     
     
 
@@ -170,7 +170,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -191,7 +191,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -209,7 +209,7 @@
 <li class="toctree-l1"><a class="reference internal" href="dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -666,7 +666,7 @@ do not raise when the result is inconclusive
 <dd class="field-even"><ul class="simple">
 <li><p><strong>AssertionError</strong> – A counterexample was found (<code class="docutils literal notranslate"><span class="pre">property_holds</span></code> is
     <code class="docutils literal notranslate"><span class="pre">False</span></code>); the message carries the explanation.</p></li>
-<li><p><strong>InconclusiveExploration</strong> – The exploration was inconclusive
+<li><p><a class="reference internal" href="#frontrun.InconclusiveExploration" title="frontrun.InconclusiveExploration"><strong>InconclusiveExploration</strong></a> – The exploration was inconclusive
     (<code class="docutils literal notranslate"><span class="pre">property_holds</span></code> is <code class="docutils literal notranslate"><span class="pre">None</span></code>) and <code class="docutils literal notranslate"><span class="pre">allow_inconclusive</span></code>
     was not set; the message names cause and remedy.</p></li>
 </ul>
@@ -818,6 +818,22 @@ caller can early-return.  Returns <code class="docutils literal notranslate"><sp
 <dd class="field-even"><p>bool</p>
 </dd>
 </dl>
+</dd></dl>
+
+<dl class="py exception">
+<dt class="sig sig-object py" id="frontrun.InconclusiveExploration">
+<span class="property"><span class="k"><span class="pre">exception</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">frontrun.</span></span><span class="sig-name descname"><span class="pre">InconclusiveExploration</span></span><a class="reference internal" href="_modules/frontrun/_certificate.html#InconclusiveExploration"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.InconclusiveExploration" title="Link to this definition">¶</a></dt>
+<dd><p><code class="docutils literal notranslate"><span class="pre">assert_holds()</span></code> on an inconclusive result (<code class="docutils literal notranslate"><span class="pre">property_holds=None</span></code>).</p>
+<p>Exploration produced no evidence either way — e.g. a user-set budget or
+timeout expired before any interleaving completed.  Distinct from the
+<code class="docutils literal notranslate"><span class="pre">AssertionError</span></code> raised for a genuine counterexample; accept the weaker
+claim explicitly with <code class="docutils literal notranslate"><span class="pre">assert_holds(allow_inconclusive=True)</span></code>.</p>
+</dd></dl>
+
+<dl class="py exception">
+<dt class="sig sig-object py" id="frontrun.FrontrunInternalError">
+<span class="property"><span class="k"><span class="pre">exception</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">frontrun.</span></span><span class="sig-name descname"><span class="pre">FrontrunInternalError</span></span><a class="reference internal" href="_modules/frontrun/_certificate.html#FrontrunInternalError"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.FrontrunInternalError" title="Link to this definition">¶</a></dt>
+<dd><p>Exploration evidence is internally contradictory — a frontrun bug, never a verdict.</p>
 </dd></dl>
 
 </section>
@@ -1310,9 +1326,11 @@ each thread executes markers in the order specified by the schedule.</p>
 <span class="sig-name descname"><span class="pre">wait_for_turn</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">execution_name</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">marker_name</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">_reacquire_execution_lock</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/_marker_coordination.html#ThreadCoordinator.wait_for_turn"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.trace_markers.ThreadCoordinator.wait_for_turn" title="Link to this definition">¶</a></dt>
 <dd><p>Block until it’s this execution unit’s turn to execute this marker.</p>
 <p>When <em>_reacquire_execution_lock</em> is <code class="docutils literal notranslate"><span class="pre">True</span></code> (used by the trace
-executors), <code class="docutils literal notranslate"><span class="pre">_execution_lock</span></code> is acquired while the condition lock
-is still held, before returning.  This prevents other threads from
-racing ahead between being notified and the caller resuming execution.
+executors), <code class="docutils literal notranslate"><span class="pre">_execution_lock</span></code> is claimed atomically under the
+condition monitor before notifying peers so other threads cannot race
+ahead before the caller resumes execution. Waiting for the execution
+lock releases the condition via <code class="docutils literal notranslate"><span class="pre">condition.wait()</span></code>, preventing
+AB-BA deadlocks with <code class="docutils literal notranslate"><span class="pre">report_error()</span></code> and stall timeouts.
 The caller must have already released <code class="docutils literal notranslate"><span class="pre">_execution_lock</span></code> before
 calling this method.</p>
 <dl class="field-list simple">
@@ -1329,7 +1347,7 @@ calling this method.</p>
 <dl class="py method">
 <dt class="sig sig-object py" id="frontrun.trace_markers.ThreadCoordinator.report_error">
 <span class="sig-name descname"><span class="pre">report_error</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">error</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/_marker_coordination.html#ThreadCoordinator.report_error"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.trace_markers.ThreadCoordinator.report_error" title="Link to this definition">¶</a></dt>
-<dd><p>Report an error and wake up all waiting threads.</p>
+<dd><p>Report an error and wake up all waiting threads (first-wins).</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>error</strong> (<em>Exception</em>) – The exception that occurred</p>
@@ -2146,12 +2164,6 @@ in <code class="docutils literal notranslate"><span class="pre">pause()</span></
 </dl>
 </dd></dl>
 
-<dl class="py property">
-<dt class="sig sig-object py" id="frontrun.async_shuffler.AwaitScheduler.had_error">
-<span class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">had_error</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">bool</span></span><a class="headerlink" href="#frontrun.async_shuffler.AwaitScheduler.had_error" title="Link to this definition">¶</a></dt>
-<dd><p>Check if an error occurred during execution.</p>
-</dd></dl>
-
 </dd></dl>
 
 <dl class="py class">
@@ -2213,7 +2225,7 @@ context setup.</p>
 
 <dl class="py function">
 <dt class="sig sig-object py" id="frontrun.async_shuffler.run_with_schedule">
-<span class="property"><span class="k"><span class="pre">async</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">frontrun.async_shuffler.</span></span><span class="sig-name descname"><span class="pre">run_with_schedule</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">schedule</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">setup</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">tasks</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">timeout</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">5.0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">deadlock_timeout</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">5.0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">detect_sql</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/async_shuffler.html#run_with_schedule"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.async_shuffler.run_with_schedule" title="Link to this definition">¶</a></dt>
+<span class="property"><span class="k"><span class="pre">async</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">frontrun.async_shuffler.</span></span><span class="sig-name descname"><span class="pre">run_with_schedule</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">schedule</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">setup</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">tasks</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">timeout</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">5.0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">deadlock_timeout</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">5.0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">detect_sql</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">patch_sleep</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/async_shuffler.html#run_with_schedule"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.async_shuffler.run_with_schedule" title="Link to this definition">¶</a></dt>
 <dd><p>Run one async interleaving and return the state object.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
@@ -2228,6 +2240,8 @@ in C extensions (NumPy, database queries, network I/O).</p></li>
 <li><p><strong>detect_sql</strong> (<em>bool</em>) – If <code class="docutils literal notranslate"><span class="pre">True</span></code>, patch async DBAPI drivers (aiosqlite,
 psycopg AsyncCursor, aiomysql, asyncpg) to intercept SQL
 and report table-level conflicts.</p></li>
+<li><p><strong>patch_sleep</strong> (<em>bool</em>) – If <code class="docutils literal notranslate"><span class="pre">True</span></code>, replace <code class="docutils literal notranslate"><span class="pre">asyncio.sleep</span></code> with a cooperative
+zero-delay yield to match <code class="docutils literal notranslate"><span class="pre">explore_async_random(patch_sleep=True)</span></code>.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
@@ -2306,8 +2320,9 @@ field reports how many distinct schedule orderings were observed.</p>
 <span class="sig-prename descclassname"><span class="pre">frontrun.async_shuffler.</span></span><span class="sig-name descname"><span class="pre">schedule_strategy</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">num_tasks</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">max_ops</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">100</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/async_shuffler.html#schedule_strategy"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.async_shuffler.schedule_strategy" title="Link to this definition">¶</a></dt>
 <dd><p>Hypothesis strategy for generating fair await-point schedules.</p>
 <p>Generates schedules as a sequence of rounds, where each round is a
-random permutation of all task indices.  This guarantees every task
-gets exactly the same number of scheduling slots, preventing starvation.</p>
+random permutation of all task indices with a variable-length burst per
+task.  Every task appears once per round, preventing starvation (though
+burst lengths may differ across tasks within a round).</p>
 <p>For use with hypothesis &#64;given decorator in your own tests:</p>
 <div class="doctest highlight-default notranslate"><div class="highlight"><pre><span></span><span class="gp">&gt;&gt;&gt; </span><span class="kn">from</span><span class="w"> </span><span class="nn">hypothesis</span><span class="w"> </span><span class="kn">import</span> <span class="n">given</span>
 <span class="gp">&gt;&gt;&gt; </span><span class="kn">from</span><span class="w"> </span><span class="nn">frontrun.async_shuffler</span><span class="w"> </span><span class="kn">import</span> <span class="n">schedule_strategy</span><span class="p">,</span> <span class="n">run_with_schedule</span>
@@ -2429,7 +2444,7 @@ human-readable “story” of which source lines executed in which order.</p>
 
 <dl class="py class">
 <dt class="sig sig-object py" id="frontrun._trace_format.SourceLineEvent">
-<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">frontrun._trace_format.</span></span><span class="sig-name descname"><span class="pre">SourceLineEvent</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">thread_id</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">filename</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">lineno</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">function_name</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">source_line</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">access_type</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">attr_name</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">obj_type_name</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">call_chain</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">detail</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/_trace_format.html#SourceLineEvent"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun._trace_format.SourceLineEvent" title="Link to this definition">¶</a></dt>
+<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">frontrun._trace_format.</span></span><span class="sig-name descname"><span class="pre">SourceLineEvent</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">thread_id</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">filename</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">lineno</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">function_name</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">source_line</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">access_type</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">attr_name</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">obj_type_name</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">call_chain</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">detail</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">opcodes</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">&lt;factory&gt;</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/_trace_format.html#SourceLineEvent"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun._trace_format.SourceLineEvent" title="Link to this definition">¶</a></dt>
 <dd><p>Bases: <code class="xref py py-class docutils literal notranslate"><span class="pre">object</span></code></p>
 <p>A deduplicated, source-level event for display.</p>
 <dl class="field-list simple">
@@ -2445,6 +2460,7 @@ human-readable “story” of which source lines executed in which order.</p>
 <li><p><strong>obj_type_name</strong> (<em>str</em><em> | </em><em>None</em>)</p></li>
 <li><p><strong>call_chain</strong> (<em>list</em><em>[</em><em>str</em><em>] </em><em>| </em><em>None</em>)</p></li>
 <li><p><strong>detail</strong> (<em>str</em><em> | </em><em>None</em>)</p></li>
+<li><p><strong>opcodes</strong> (<em>list</em><em>[</em><em>tuple</em><em>[</em><em>str</em><em>, </em><em>str</em><em> | </em><em>None</em><em>]</em><em>]</em>)</p></li>
 </ul>
 </dd>
 </dl>
@@ -2496,6 +2512,11 @@ human-readable “story” of which source lines executed in which order.</p>
 <dl class="py attribute">
 <dt class="sig sig-object py" id="frontrun._trace_format.SourceLineEvent.detail">
 <span class="sig-name descname"><span class="pre">detail</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><a class="headerlink" href="#frontrun._trace_format.SourceLineEvent.detail" title="Link to this definition">¶</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="frontrun._trace_format.SourceLineEvent.opcodes">
+<span class="sig-name descname"><span class="pre">opcodes</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">list</span><span class="p"><span class="pre">[</span></span><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">]</span></span></span><a class="headerlink" href="#frontrun._trace_format.SourceLineEvent.opcodes" title="Link to this definition">¶</a></dt>
 <dd></dd></dl>
 
 </dd></dl>
@@ -2884,7 +2905,7 @@ Error propagation, timeout handling, and done-task tracking</p>
 <dl class="py method">
 <dt class="sig sig-object py" id="frontrun.async_scheduler.InterleavedLoop.report_task_sync">
 <span class="sig-name descname"><span class="pre">report_task_sync</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">task_id</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">event_type</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">sync_id</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/async_scheduler.html#InterleavedLoop.report_task_sync"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.async_scheduler.InterleavedLoop.report_task_sync" title="Link to this definition">¶</a></dt>
-<dd><p>Report a happens-before sync edge to the engine (no-op default).</p>
+<dd><p>Report a happens-before sync edge to the engine (tracks turn sync activity).</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -2895,6 +2916,20 @@ Error propagation, timeout handling, and done-task tracking</p>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p>None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="frontrun.async_scheduler.InterleavedLoop.has_turn_sync">
+<span class="sig-name descname"><span class="pre">has_turn_sync</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">task_id</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/async_scheduler.html#InterleavedLoop.has_turn_sync"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.async_scheduler.InterleavedLoop.has_turn_sync" title="Link to this definition">¶</a></dt>
+<dd><p>Return whether <em>task_id</em> has already emitted a sync event in its current turn.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>task_id</strong> (<em>Any</em>)</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>bool</p>
 </dd>
 </dl>
 </dd></dl>
@@ -2918,12 +2953,33 @@ Error propagation, timeout handling, and done-task tracking</p>
 </dd></dl>
 
 <dl class="py method">
+<dt class="sig sig-object py" id="frontrun.async_scheduler.InterleavedLoop.report_task_first_access">
+<span class="sig-name descname"><span class="pre">report_task_first_access</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">task_id</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">object_id</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">kind</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/async_scheduler.html#InterleavedLoop.report_task_first_access"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.async_scheduler.InterleavedLoop.report_task_first_access" title="Link to this definition">¶</a></dt>
+<dd><p>Report a non-attribute synthetic access to the engine (no-op default).</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>task_id</strong> (<em>int</em>)</p></li>
+<li><p><strong>object_id</strong> (<em>int</em>)</p></li>
+<li><p><strong>kind</strong> (<em>str</em>)</p></li>
+</ul>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="frontrun.async_scheduler.InterleavedLoop.on_task_suspended">
-<span class="sig-name descname"><span class="pre">on_task_suspended</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">task_id</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/async_scheduler.html#InterleavedLoop.on_task_suspended"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.async_scheduler.InterleavedLoop.on_task_suspended" title="Link to this definition">¶</a></dt>
+<span class="sig-name descname"><span class="pre">on_task_suspended</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">task_id</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">yielded</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/async_scheduler.html#InterleavedLoop.on_task_suspended"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.async_scheduler.InterleavedLoop.on_task_suspended" title="Link to this definition">¶</a></dt>
 <dd><p>Mark an ordinary natural await as physically suspended.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>task_id</strong> (<em>int</em>)</p>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>task_id</strong> (<em>int</em>)</p></li>
+<li><p><strong>yielded</strong> (<em>Any</em>)</p></li>
+</ul>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p>None</p>
@@ -3114,7 +3170,11 @@ out, so callers can tell it from a slow-but-correct run.</p></li>
 <dl class="py function">
 <dt class="sig sig-object py" id="frontrun.async_scheduler.frontrun_wait_for">
 <span class="property"><span class="k"><span class="pre">async</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">frontrun.async_scheduler.</span></span><span class="sig-name descname"><span class="pre">frontrun_wait_for</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">awaitable</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">timeout</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/async_scheduler.html#frontrun_wait_for"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.async_scheduler.frontrun_wait_for" title="Link to this definition">¶</a></dt>
-<dd><p><code class="docutils literal notranslate"><span class="pre">asyncio.wait_for</span></code> whose timeout timer is tagged as frontrun-internal.</p>
+<dd><p>Await <em>awaitable</em> with a timeout timer tagged as frontrun-internal.</p>
+<p>Uses <code class="docutils literal notranslate"><span class="pre">asyncio.timeout</span></code> (saved before virtual-clock patching) instead of
+<code class="docutils literal notranslate"><span class="pre">asyncio.wait_for</span></code> so Python 3.11 runs <code class="docutils literal notranslate"><span class="pre">Condition.wait()</span></code> inline in the
+caller’s task rather than wrapping it in a child Task (which can swallow
+external cancellation or strand the condition lock during abort cleanup).</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -3154,7 +3214,7 @@ out, so callers can tell it from a slow-but-correct run.</p></li>
 <span class="property"><span class="k"><span class="pre">async</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">frontrun.contrib.django.</span></span><span class="sig-name descname"><span class="pre">async_django_dpor</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">setup</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">tasks</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">invariant</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">db_alias</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'default'</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">lock_timeout</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">detect_sql</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">trace_packages</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">kwargs</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="_modules/frontrun/contrib/django/_async.html#async_django_dpor"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#frontrun.contrib.django.async_django_dpor" title="Link to this definition">¶</a></dt>
 <dd><p>Run async DPOR exploration with per-task Django async connection management.</p>
 <p>Each task closes the shared Django connection and opens a fresh one.</p>
-<p>By default, <code class="docutils literal notranslate"><span class="pre">trace_packages</span></code> is set to <code class="xref py py-data docutils literal notranslate"><span class="pre">DJANGO_TRACE_PACKAGES</span></code>
+<p>By default, <code class="docutils literal notranslate"><span class="pre">trace_packages</span></code> is set to <a class="reference internal" href="trace_filtering.html#frontrun.contrib.django.DJANGO_TRACE_PACKAGES" title="frontrun.contrib.django.DJANGO_TRACE_PACKAGES"><code class="xref py py-data docutils literal notranslate"><span class="pre">DJANGO_TRACE_PACKAGES</span></code></a>
 so that code inside <code class="docutils literal notranslate"><span class="pre">django_*</span></code> apps and <code class="docutils literal notranslate"><span class="pre">django.contrib.sites</span></code>
 submodules is traced.  Pass an explicit list (or <code class="docutils literal notranslate"><span class="pre">[]</span></code>) to override.</p>
 <dl class="field-list simple">
@@ -3168,7 +3228,7 @@ submodules is traced.  Pass an explicit list (or <code class="docutils literal n
 task’s connection.</p></li>
 <li><p><strong>detect_sql</strong> (<em>bool</em>) – Passed through to the async DPOR engine (default True).</p></li>
 <li><p><strong>trace_packages</strong> (<em>list</em><em>[</em><em>str</em><em>] </em><em>| </em><em>None</em>) – Package name patterns (fnmatch syntax) to trace.
-Defaults to <code class="xref py py-data docutils literal notranslate"><span class="pre">DJANGO_TRACE_PACKAGES</span></code>.
+Defaults to <a class="reference internal" href="trace_filtering.html#frontrun.contrib.django.DJANGO_TRACE_PACKAGES" title="frontrun.contrib.django.DJANGO_TRACE_PACKAGES"><code class="xref py py-data docutils literal notranslate"><span class="pre">DJANGO_TRACE_PACKAGES</span></code></a>.
 Pass <code class="docutils literal notranslate"><span class="pre">[]</span></code> to disable extra tracing beyond user code.</p></li>
 <li><p><strong>**kwargs</strong> (<em>Any</em>) – Forwarded verbatim to <a class="reference internal" href="#frontrun.explore" title="frontrun.explore"><code class="xref py py-func docutils literal notranslate"><span class="pre">frontrun.explore()</span></code></a>.</p></li>
 </ul>
@@ -3387,6 +3447,8 @@ The async form returns an awaitable.</p>
 <li><a class="reference internal" href="#frontrun.common.check_serializability_violation"><code class="docutils literal notranslate"><span class="pre">check_serializability_violation()</span></code></a></li>
 <li><a class="reference internal" href="#frontrun.common.validate_random_exploration_params"><code class="docutils literal notranslate"><span class="pre">validate_random_exploration_params()</span></code></a></li>
 <li><a class="reference internal" href="#frontrun.common.record_serializability_violation"><code class="docutils literal notranslate"><span class="pre">record_serializability_violation()</span></code></a></li>
+<li><a class="reference internal" href="#frontrun.InconclusiveExploration"><code class="docutils literal notranslate"><span class="pre">InconclusiveExploration</span></code></a></li>
+<li><a class="reference internal" href="#frontrun.FrontrunInternalError"><code class="docutils literal notranslate"><span class="pre">FrontrunInternalError</span></code></a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#unified-exploration-entry-points">Unified Exploration Entry Points</a><ul>
@@ -3462,7 +3524,6 @@ The async form returns an awaitable.</p>
 <li><a class="reference internal" href="#frontrun.async_shuffler.AwaitScheduler.acquire_row_locks"><code class="docutils literal notranslate"><span class="pre">AwaitScheduler.acquire_row_locks()</span></code></a></li>
 <li><a class="reference internal" href="#frontrun.async_shuffler.AwaitScheduler.release_row_locks"><code class="docutils literal notranslate"><span class="pre">AwaitScheduler.release_row_locks()</span></code></a></li>
 <li><a class="reference internal" href="#frontrun.async_shuffler.AwaitScheduler.pause"><code class="docutils literal notranslate"><span class="pre">AwaitScheduler.pause()</span></code></a></li>
-<li><a class="reference internal" href="#frontrun.async_shuffler.AwaitScheduler.had_error"><code class="docutils literal notranslate"><span class="pre">AwaitScheduler.had_error</span></code></a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#frontrun.async_shuffler.AsyncShuffler"><code class="docutils literal notranslate"><span class="pre">AsyncShuffler</span></code></a><ul>
@@ -3501,6 +3562,7 @@ The async form returns an awaitable.</p>
 <li><a class="reference internal" href="#frontrun._trace_format.SourceLineEvent.obj_type_name"><code class="docutils literal notranslate"><span class="pre">SourceLineEvent.obj_type_name</span></code></a></li>
 <li><a class="reference internal" href="#frontrun._trace_format.SourceLineEvent.call_chain"><code class="docutils literal notranslate"><span class="pre">SourceLineEvent.call_chain</span></code></a></li>
 <li><a class="reference internal" href="#frontrun._trace_format.SourceLineEvent.detail"><code class="docutils literal notranslate"><span class="pre">SourceLineEvent.detail</span></code></a></li>
+<li><a class="reference internal" href="#frontrun._trace_format.SourceLineEvent.opcodes"><code class="docutils literal notranslate"><span class="pre">SourceLineEvent.opcodes</span></code></a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#frontrun._trace_format.qualified_name"><code class="docutils literal notranslate"><span class="pre">qualified_name()</span></code></a></li>
@@ -3537,7 +3599,9 @@ The async form returns an awaitable.</p>
 <li><a class="reference internal" href="#frontrun.async_scheduler.InterleavedLoop.kick_stalled_schedule"><code class="docutils literal notranslate"><span class="pre">InterleavedLoop.kick_stalled_schedule()</span></code></a></li>
 <li><a class="reference internal" href="#frontrun.async_scheduler.InterleavedLoop.wait_until_scheduled_after_block"><code class="docutils literal notranslate"><span class="pre">InterleavedLoop.wait_until_scheduled_after_block()</span></code></a></li>
 <li><a class="reference internal" href="#frontrun.async_scheduler.InterleavedLoop.report_task_sync"><code class="docutils literal notranslate"><span class="pre">InterleavedLoop.report_task_sync()</span></code></a></li>
+<li><a class="reference internal" href="#frontrun.async_scheduler.InterleavedLoop.has_turn_sync"><code class="docutils literal notranslate"><span class="pre">InterleavedLoop.has_turn_sync()</span></code></a></li>
 <li><a class="reference internal" href="#frontrun.async_scheduler.InterleavedLoop.report_task_access"><code class="docutils literal notranslate"><span class="pre">InterleavedLoop.report_task_access()</span></code></a></li>
+<li><a class="reference internal" href="#frontrun.async_scheduler.InterleavedLoop.report_task_first_access"><code class="docutils literal notranslate"><span class="pre">InterleavedLoop.report_task_first_access()</span></code></a></li>
 <li><a class="reference internal" href="#frontrun.async_scheduler.InterleavedLoop.on_task_suspended"><code class="docutils literal notranslate"><span class="pre">InterleavedLoop.on_task_suspended()</span></code></a></li>
 <li><a class="reference internal" href="#frontrun.async_scheduler.InterleavedLoop.on_task_resumed"><code class="docutils literal notranslate"><span class="pre">InterleavedLoop.on_task_resumed()</span></code></a></li>
 <li><a class="reference internal" href="#frontrun.async_scheduler.InterleavedLoop.add_timeout_deadline"><code class="docutils literal notranslate"><span class="pre">InterleavedLoop.add_timeout_deadline()</span></code></a></li>

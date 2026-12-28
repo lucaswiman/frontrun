@@ -13,12 +13,12 @@
 <link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="API Reference" href="api_reference.html"><link rel="prev" title="Trace Filtering" href="trace_filtering.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/internals.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>How It Works Under the Hood - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>How It Works Under the Hood - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=55531714" />
     
     
 
@@ -170,7 +170,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -191,7 +191,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -209,7 +209,7 @@
 <li class="toctree-l1"><a class="reference internal" href="dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -285,7 +285,7 @@ runs an entire source line atomically.  CPython can release the GIL
 between any two opcodes (and periodically does, to give other threads a
 chance to run).  So <code class="docutils literal notranslate"><span class="pre">self.value</span> <span class="pre">=</span> <span class="pre">temp</span> <span class="pre">+</span> <span class="pre">1</span></code> is not atomic — another
 thread can execute between <code class="docutils literal notranslate"><span class="pre">LOAD_FAST</span></code> and <code class="docutils literal notranslate"><span class="pre">STORE_ATTR</span></code>.</p>
-<p>The free-threaded build (Python 3.13t+) removes the GIL entirely,
+<p>The free-threaded build (CPython 3.13t+; frontrun supports 3.14t and 3.15t) removes the GIL entirely,
 allowing true parallel execution.  But even with the GIL, the
 interleaving window between opcodes is enough to produce race conditions
 in pure Python code.  The classic lost-update bug:</p>
@@ -535,8 +535,9 @@ plus monkey-patched cooperative threading primitives (to prevent
 deadlocks) and optionally monkey-patched I/O (to detect socket/file
 conflicts).  The scheduler controls every single bytecode instruction.
 High overhead, but complete control over interleaving.</p>
-<p><strong>DPOR</strong> uses the same opcode-level <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> and cooperative
-primitives as bytecode exploration.  The difference is the scheduling
+<p><code class="docutils literal notranslate"><span class="pre">frontrun.explore(...,</span> <span class="pre">strategy=&quot;dpor&quot;)</span></code> uses the same opcode-level
+<code class="docutils literal notranslate"><span class="pre">sys.monitoring</span></code> / <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> and cooperative primitives as bytecode
+exploration.  The difference is the scheduling policy:
 policy: DPOR uses a Rust engine (<code class="docutils literal notranslate"><span class="pre">crates/dpor/</span></code>) that tracks
 shared-memory accesses via dual vector clocks (<code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code> for
 lock-aware happens-before, <code class="docutils literal notranslate"><span class="pre">io_vv</span></code> for lock-oblivious I/O tracking)
@@ -582,9 +583,9 @@ orderings around the I/O.</p>
 It relies on Python-level monkey-patching (and random scheduling) to
 find races involving C-level I/O.</p>
 </div>
-<div class="table-wrapper colwidths-given docutils container" id="id1">
-<table class="docutils align-default" id="id1">
-<caption><span class="caption-text">Mechanism usage by approach</span><a class="headerlink" href="#id1" title="Link to this table">¶</a></caption>
+<div class="table-wrapper colwidths-given docutils container" id="id3">
+<table class="docutils align-default" id="id3">
+<caption><span class="caption-text">Mechanism usage by approach</span><a class="headerlink" href="#id3" title="Link to this table">¶</a></caption>
 <colgroup>
 <col style="width: 30.0%" />
 <col style="width: 14.0%" />
@@ -648,9 +649,9 @@ find races involving C-level I/O.</p>
 </tbody>
 </table>
 </div>
-<div class="table-wrapper colwidths-given docutils container" id="id2">
-<table class="docutils align-default" id="id2">
-<caption><span class="caption-text">Mechanism usage by async approach</span><a class="headerlink" href="#id2" title="Link to this table">¶</a></caption>
+<div class="table-wrapper colwidths-given docutils container" id="id4">
+<table class="docutils align-default" id="id4">
+<caption><span class="caption-text">Mechanism usage by async approach</span><a class="headerlink" href="#id4" title="Link to this table">¶</a></caption>
 <colgroup>
 <col style="width: 48.6%" />
 <col style="width: 25.7%" />
@@ -855,8 +856,10 @@ explore checks isinstance(scheduler._error, DeadlockError)
 </pre></div>
 </div>
 <p>Because <code class="docutils literal notranslate"><span class="pre">DeadlockError</span></code> is not a subclass of <code class="docutils literal notranslate"><span class="pre">TimeoutError</span></code>, it is
-not swallowed by the <code class="docutils literal notranslate"><span class="pre">except</span> <span class="pre">TimeoutError:</span> <span class="pre">pass</span></code> guard in the main
-exploration loop.</p>
+reported directly as a verified deadlock failure (<code class="docutils literal notranslate"><span class="pre">property_holds=False</span></code>)
+rather than taking the timeout path (where scheduler timeouts fail closed
+as inconclusive <code class="docutils literal notranslate"><span class="pre">property_holds=None</span></code> with <code class="docutils literal notranslate"><span class="pre">exhausted=False</span></code>, and
+worker-originated <a href="#id1"><span class="problematic" id="id2">``</span></a>TimeoutError``s surface as worker crashes).</p>
 <p><strong>What is NOT covered:</strong></p>
 <ul class="simple">
 <li><p>Deadlocks that occur entirely inside a C extension without going through

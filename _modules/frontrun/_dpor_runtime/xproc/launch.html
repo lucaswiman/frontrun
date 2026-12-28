@@ -5,12 +5,12 @@
     <meta name="color-scheme" content="light dark"><link rel="index" title="Index" href="../../../../genindex.html"><link rel="search" title="Search" href="../../../../search.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/_modules/frontrun/_dpor_runtime/xproc/launch.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>frontrun._dpor_runtime.xproc.launch - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>frontrun._dpor_runtime.xproc.launch - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="../../../../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../../../../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../../../../_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="../../../../_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="../../../../_static/custom.css?v=55531714" />
     
     
 
@@ -162,7 +162,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="../../../../index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="../../../../index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -183,7 +183,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="../../../../index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="../../../../search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -201,7 +201,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../../../dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../../../search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -382,20 +382,29 @@
 <span class="n">_TRACEBACK_ERROR_RE</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span><span class="sa">r</span><span class="s2">"^[\w.]*\w(Error|Exception)\b"</span><span class="p">)</span>
 
 
+<span class="n">_STDERR_TAIL_BYTES</span> <span class="o">=</span> <span class="mi">65_536</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">_stderr_last_line</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Return the most diagnostic captured stderr line, or ``None`` if unreadable/empty.</span>
 
 <span class="sd">    Prefers the last line that looks like a traceback's error line — a crashing</span>
 <span class="sd">    child can print more after its traceback (atexit handlers, multiprocessing</span>
-<span class="sd">    teardown chatter) — falling back to the last non-blank line.</span>
+<span class="sd">    teardown chatter) — falling back to the last non-blank line. Only the</span>
+<span class="sd">    trailing 64 KiB are read so a noisy worker cannot exhaust parent memory.</span>
 <span class="sd">    """</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="n">path</span><span class="p">:</span>
         <span class="k">return</span> <span class="kc">None</span>
     <span class="k">try</span><span class="p">:</span>
-        <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="n">errors</span><span class="o">=</span><span class="s2">"replace"</span><span class="p">)</span> <span class="k">as</span> <span class="n">fh</span><span class="p">:</span>
-            <span class="n">text</span> <span class="o">=</span> <span class="n">fh</span><span class="o">.</span><span class="n">read</span><span class="p">()</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+        <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="s2">"rb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">fh</span><span class="p">:</span>
+            <span class="n">fh</span><span class="o">.</span><span class="n">seek</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">os</span><span class="o">.</span><span class="n">SEEK_END</span><span class="p">)</span>
+            <span class="n">size</span> <span class="o">=</span> <span class="n">fh</span><span class="o">.</span><span class="n">tell</span><span class="p">()</span>
+            <span class="n">start</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">size</span> <span class="o">-</span> <span class="n">_STDERR_TAIL_BYTES</span><span class="p">)</span>
+            <span class="n">fh</span><span class="o">.</span><span class="n">seek</span><span class="p">(</span><span class="n">start</span><span class="p">,</span> <span class="n">os</span><span class="o">.</span><span class="n">SEEK_SET</span><span class="p">)</span>
+            <span class="n">raw</span> <span class="o">=</span> <span class="n">fh</span><span class="o">.</span><span class="n">read</span><span class="p">()</span>
     <span class="k">except</span> <span class="ne">OSError</span><span class="p">:</span>
         <span class="k">return</span> <span class="kc">None</span>
+    <span class="n">text</span> <span class="o">=</span> <span class="n">raw</span><span class="o">.</span><span class="n">decode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">,</span> <span class="n">errors</span><span class="o">=</span><span class="s2">"replace"</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
     <span class="n">lines</span> <span class="o">=</span> <span class="p">[</span><span class="n">line</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span> <span class="k">for</span> <span class="n">line</span> <span class="ow">in</span> <span class="n">text</span><span class="o">.</span><span class="n">splitlines</span><span class="p">()</span> <span class="k">if</span> <span class="n">line</span><span class="o">.</span><span class="n">strip</span><span class="p">()]</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="n">lines</span><span class="p">:</span>
         <span class="k">return</span> <span class="kc">None</span>
@@ -617,24 +626,29 @@
         <span class="c1"># Fresh per-worker stderr capture files for this launch (drop the</span>
         <span class="c1"># previous iteration's so they do not accumulate).</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_cleanup_stderr_files</span><span class="p">()</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_stderr_files</span> <span class="o">=</span> <span class="p">[</span><span class="n">_make_stderr_file</span><span class="p">(</span><span class="n">target</span><span class="o">.</span><span class="n">worker_id</span><span class="p">)</span> <span class="k">for</span> <span class="n">target</span> <span class="ow">in</span> <span class="n">targets</span><span class="p">]</span>
-        <span class="c1"># Serialise with dill up front (raises a clear error for genuinely</span>
-        <span class="c1"># unserialisable workers/state) so children receive plain bytes that</span>
-        <span class="c1"># multiprocessing's own stdlib pickling handles trivially.</span>
-        <span class="n">procs</span> <span class="o">=</span> <span class="p">[</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_ctx</span><span class="o">.</span><span class="n">Process</span><span class="p">(</span>
-                <span class="n">target</span><span class="o">=</span><span class="n">_mp_worker_entry</span><span class="p">,</span>
-                <span class="n">args</span><span class="o">=</span><span class="p">(</span>
-                    <span class="n">socket_path</span><span class="p">,</span>
-                    <span class="n">target</span><span class="o">.</span><span class="n">worker_id</span><span class="p">,</span>
-                    <span class="n">_dumps_worker</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_worker_fns</span><span class="p">[</span><span class="n">target</span><span class="o">.</span><span class="n">worker_id</span><span class="p">],</span> <span class="n">state</span><span class="p">),</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">_reuse</span><span class="p">,</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">_stderr_files</span><span class="p">[</span><span class="n">idx</span><span class="p">],</span>
-                <span class="p">),</span>
-                <span class="n">daemon</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
-            <span class="p">)</span>
-            <span class="k">for</span> <span class="n">idx</span><span class="p">,</span> <span class="n">target</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">targets</span><span class="p">)</span>
-        <span class="p">]</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="k">for</span> <span class="n">target</span> <span class="ow">in</span> <span class="n">targets</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_stderr_files</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">_make_stderr_file</span><span class="p">(</span><span class="n">target</span><span class="o">.</span><span class="n">worker_id</span><span class="p">))</span>
+            <span class="c1"># Serialise with dill up front (raises a clear error for genuinely</span>
+            <span class="c1"># unserialisable workers/state) so children receive plain bytes that</span>
+            <span class="c1"># multiprocessing's own stdlib pickling handles trivially.</span>
+            <span class="n">procs</span> <span class="o">=</span> <span class="p">[</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_ctx</span><span class="o">.</span><span class="n">Process</span><span class="p">(</span>
+                    <span class="n">target</span><span class="o">=</span><span class="n">_mp_worker_entry</span><span class="p">,</span>
+                    <span class="n">args</span><span class="o">=</span><span class="p">(</span>
+                        <span class="n">socket_path</span><span class="p">,</span>
+                        <span class="n">target</span><span class="o">.</span><span class="n">worker_id</span><span class="p">,</span>
+                        <span class="n">_dumps_worker</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_worker_fns</span><span class="p">[</span><span class="n">target</span><span class="o">.</span><span class="n">worker_id</span><span class="p">],</span> <span class="n">state</span><span class="p">),</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_reuse</span><span class="p">,</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_stderr_files</span><span class="p">[</span><span class="n">idx</span><span class="p">],</span>
+                    <span class="p">),</span>
+                    <span class="n">daemon</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+                <span class="p">)</span>
+                <span class="k">for</span> <span class="n">idx</span><span class="p">,</span> <span class="n">target</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">targets</span><span class="p">)</span>
+            <span class="p">]</span>
+        <span class="k">except</span> <span class="ne">BaseException</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_cleanup_stderr_files</span><span class="p">()</span>
+            <span class="k">raise</span>
         <span class="c1"># Scrub the C-level preload from the children's environment. This must</span>
         <span class="c1"># happen parent-side: multiprocessing has no per-child env parameter,</span>
         <span class="c1"># and a child-side scrub would come too late — LD_PRELOAD is consumed</span>
@@ -645,7 +659,11 @@
         <span class="c1"># serialises concurrent launches so one launch's restore cannot clobber</span>
         <span class="c1"># another's scrub (os.environ is process-global).</span>
         <span class="k">with</span> <span class="n">_env_scrub_lock</span><span class="p">:</span>
-            <span class="n">scrubbed</span> <span class="o">=</span> <span class="p">{</span><span class="n">k</span><span class="p">:</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">k</span><span class="p">)</span> <span class="k">for</span> <span class="n">k</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"LD_PRELOAD"</span><span class="p">,</span> <span class="s2">"FRONTRUN_IO_FD"</span><span class="p">)</span> <span class="k">if</span> <span class="n">k</span> <span class="ow">in</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">}</span>
+            <span class="n">scrubbed</span> <span class="o">=</span> <span class="p">{</span>
+                <span class="n">k</span><span class="p">:</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">k</span><span class="p">)</span>
+                <span class="k">for</span> <span class="n">k</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"LD_PRELOAD"</span><span class="p">,</span> <span class="s2">"DYLD_INSERT_LIBRARIES"</span><span class="p">,</span> <span class="s2">"FRONTRUN_IO_FD"</span><span class="p">,</span> <span class="s2">"FRONTRUN_IO_LOG"</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">k</span> <span class="ow">in</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span>
+            <span class="p">}</span>
             <span class="k">try</span><span class="p">:</span>
                 <span class="n">started</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
                 <span class="k">try</span><span class="p">:</span>
@@ -773,7 +791,9 @@
         <span class="c1"># wrapper). Scrub it so a worker spawned under `frontrun pytest` cannot</span>
         <span class="c1"># block writing preload events nobody is draining.</span>
         <span class="n">env</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"LD_PRELOAD"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="n">env</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"DYLD_INSERT_LIBRARIES"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
         <span class="n">env</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"FRONTRUN_IO_FD"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="n">env</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"FRONTRUN_IO_LOG"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">env</span>
 </pre></div>
         </article>

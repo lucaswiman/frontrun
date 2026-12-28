@@ -13,12 +13,12 @@
 <link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="Redis Conflict Detection – Technical Details" href="redis.html"><link rel="prev" title="SQLAlchemy Lost-Update Race Condition" href="orm_race.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/sql-technical-details.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>SQL Conflict Detection – Technical Details - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>SQL Conflict Detection – Technical Details - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=55531714" />
     
     
 
@@ -170,7 +170,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -191,7 +191,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -209,7 +209,7 @@
 <li class="toctree-l1"><a class="reference internal" href="dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1 current current-page"><a class="current reference internal" href="#">SQL Conflict Detection – Technical Details</a></li>
@@ -282,17 +282,20 @@ Thread A executes:</p>
 <p>Without SQL-level detection, both statements produce <code class="docutils literal notranslate"><span class="pre">send()</span></code>/<code class="docutils literal notranslate"><span class="pre">recv()</span></code>
 on the same socket (<code class="docutils literal notranslate"><span class="pre">localhost:5432</span></code>).  DPOR sees a write-write conflict
 on a single <code class="docutils literal notranslate"><span class="pre">ObjectId</span></code> and explores O(n!) interleavings – none of which
-can actually race, because the two statements touch different rows on
-different tables.</p>
+can actually race, because the two statements touch different rows of the
+<code class="docutils literal notranslate"><span class="pre">accounts</span></code> table.</p>
 <p>With SQL detection enabled, the data flows through six stages:</p>
 <p><strong>Stage 1 – SQL parsing</strong> (<code class="docutils literal notranslate"><span class="pre">_sql_parsing.py</span></code>).
 <code class="docutils literal notranslate"><span class="pre">parse_sql_access(sql)</span></code> returns a <code class="docutils literal notranslate"><span class="pre">SqlAccessResult</span></code> whose main fields
 are <code class="docutils literal notranslate"><span class="pre">read_tables</span></code>, <code class="docutils literal notranslate"><span class="pre">write_tables</span></code>, <code class="docutils literal notranslate"><span class="pre">lock_intent</span></code>, and <code class="docutils literal notranslate"><span class="pre">tx_op</span></code>
-(plus <code class="docutils literal notranslate"><span class="pre">temporal_clauses</span></code>, <code class="docutils literal notranslate"><span class="pre">delete_tables</span></code>, and the parsed <code class="docutils literal notranslate"><span class="pre">ast</span></code>).
+(plus <code class="docutils literal notranslate"><span class="pre">temporal_clauses</span></code>, <code class="docutils literal notranslate"><span class="pre">delete_tables</span></code>, <code class="docutils literal notranslate"><span class="pre">opaque</span></code>, and the parsed
+<code class="docutils literal notranslate"><span class="pre">ast</span></code>).
 All statements go through sqlglot for full AST analysis; string-based
 handling exists only for constructs sqlglot cannot parse (<code class="docutils literal notranslate"><span class="pre">LOCK</span> <span class="pre">TABLE</span></code>,
 <code class="docutils literal notranslate"><span class="pre">SAVEPOINT</span></code>, <code class="docutils literal notranslate"><span class="pre">PREPARE</span></code>, and similar).  Statements that fail to parse
-entirely return empty sets, falling back to endpoint-level detection.
+entirely or are opaque are reported as a conservative database-wide write
+(<code class="docutils literal notranslate"><span class="pre">sql:__database__</span></code>) so they conflict with every other statement on that
+database.
 Transaction control statements (BEGIN, COMMIT, ROLLBACK, SAVEPOINT) are
 detected and returned as <code class="docutils literal notranslate"><span class="pre">tx_op</span></code> with no table sets.</p>
 <p><strong>Stage 2 – Parameter resolution</strong> (<code class="docutils literal notranslate"><span class="pre">_sql_params.py</span></code>).
@@ -348,11 +351,12 @@ extract table names; operations on different tables are independent,
 and same-table operations use Adya Read/Write classification.
 Row-level (when both operations have complete PK predicates) treats
 same-table, different-PK operations as independent.</p>
-<p>When parsing fails, the system falls back to the next coarser layer.
-Parse failure returns empty table sets, so endpoint-level suppression
-never fires and socket-level detection remains in effect.  When
-parameter resolution fails, row-level falls back to table-level.
-Fallback is always in the conservative direction.</p>
+<p>When parsing fails, the system falls back to a coarser layer: opaque or
+unparseable SQL is reported as a conservative database-wide write
+(<code class="docutils literal notranslate"><span class="pre">sql:__database__</span></code>), which conflicts with every other statement on that
+database (which reports a read on <code class="docutils literal notranslate"><span class="pre">sql:__database__</span></code>).  When parameter
+resolution fails, row-level falls back to table-level.  Fallback is always
+in the conservative direction.</p>
 </section>
 <section id="transaction-grouping">
 <h2>Transaction Grouping<a class="headerlink" href="#transaction-grouping" title="Link to this heading">¶</a></h2>
@@ -487,24 +491,26 @@ same-table write); suppression correctness; conflict symmetry; and
 parameter resolution safety (unresolved params fall back conservatively,
 resolved params enable row-level precision).</p>
 </section>
-<section id="spec-2-dporsqlscheduling-2-048-states-7-invariants">
-<h3>Spec 2: DporSqlScheduling (2,048 states, 7 invariants)<a class="headerlink" href="#spec-2-dporsqlscheduling-2-048-states-7-invariants" title="Link to this heading">¶</a></h3>
+<section id="spec-2-dporsqlscheduling">
+<h3>Spec 2: DporSqlScheduling<a class="headerlink" href="#spec-2-dporsqlscheduling" title="Link to this heading">¶</a></h3>
 <p>Models a database as a map from <code class="docutils literal notranslate"><span class="pre">(table,</span> <span class="pre">pk)</span> <span class="pre">-&gt;</span> <span class="pre">value</span></code>, applies every
-pair of operations in both orders (A;B vs B;A), and checks that when
-the detector says “no conflict”, both orders produce the same database
-state.  Seven invariants verify soundness at both table and row level,
-the refinement chain, and parameter resolution safety.</p>
+pair of operations in both orders (A;B vs B;A) while capturing both the
+final database state and each read’s observed value, and checks that when
+the detector says “no conflict”, both orders produce identical final states
+and identical read results.  Seven invariants verify soundness at both table
+and row level, the refinement chain, and parameter resolution safety.</p>
 <p>The <code class="docutils literal notranslate"><span class="pre">NoMissedBugs</span></code> invariants are the strongest: for any two
-operations where execution order matters (different DB states), the
-detector reports a conflict, guaranteeing DPOR explores the
-interleaving.</p>
+operations where execution order matters (different DB states or different
+read values), the detector reports a conflict, guaranteeing DPOR explores
+the interleaving.</p>
 </section>
-<section id="spec-3-suppressionsafety-32-768-states-3-invariants">
-<h3>Spec 3: SuppressionSafety (32,768 states, 3 invariants)<a class="headerlink" href="#spec-3-suppressionsafety-32-768-states-3-invariants" title="Link to this heading">¶</a></h3>
-<p>Non-deterministically generates arbitrary parser outputs (including
-incorrect ones) and verifies that: a correct parser detects ground-truth
-conflicts; parse failure prevents suppression so endpoint-level always
-conflicts; and empty parses (BEGIN/COMMIT) do not suppress.</p>
+<section id="spec-3-suppressionsafety">
+<h3>Spec 3: SuppressionSafety<a class="headerlink" href="#spec-3-suppressionsafety" title="Link to this heading">¶</a></h3>
+<p>Non-deterministically generates ground-truth operations and arbitrary parser
+outputs (including incorrect or opaque ones) and verifies that: accurate
+parses catch every ground-truth conflict under endpoint suppression, and
+parse failure or opaque SQL (modeled via the conservative <code class="docutils literal notranslate"><span class="pre">__database__</span></code>
+write fallback) conflicts with every other SQL operation.</p>
 </section>
 <section id="running-the-specs">
 <h3>Running the specs<a class="headerlink" href="#running-the-specs" title="Link to this heading">¶</a></h3>
@@ -690,8 +696,8 @@ OSDI 2023.</p></li>
 <li><a class="reference internal" href="#sqlite-write-lock">SQLite Write Lock</a></li>
 <li><a class="reference internal" href="#formal-verification-with-tla">Formal Verification with TLA+</a><ul>
 <li><a class="reference internal" href="#spec-1-sqlconflictrefinement-3-200-states-13-invariants">Spec 1: SqlConflictRefinement (3,200 states, 13 invariants)</a></li>
-<li><a class="reference internal" href="#spec-2-dporsqlscheduling-2-048-states-7-invariants">Spec 2: DporSqlScheduling (2,048 states, 7 invariants)</a></li>
-<li><a class="reference internal" href="#spec-3-suppressionsafety-32-768-states-3-invariants">Spec 3: SuppressionSafety (32,768 states, 3 invariants)</a></li>
+<li><a class="reference internal" href="#spec-2-dporsqlscheduling">Spec 2: DporSqlScheduling</a></li>
+<li><a class="reference internal" href="#spec-3-suppressionsafety">Spec 3: SuppressionSafety</a></li>
 <li><a class="reference internal" href="#running-the-specs">Running the specs</a></li>
 </ul>
 </li>

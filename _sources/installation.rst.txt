@@ -19,7 +19,13 @@ worker callables and ``setup()`` state with `dill
    pip install "frontrun[process]"
 
 The lower-level ``frontrun.explore_processes()`` entry point uses importable
-module targets and JSON-serialisable arguments, so it does not require dill.
+module targets and JSON-serialisable arguments, so it does not require dill,
+but worker bootstrap still installs SQL interception and therefore requires
+the ``sql`` extra (``pip install "frontrun[sql]"``, which installs ``sqlglot``)
+even for Redis-only targets.
+
+Other optional extras include ``sql`` (``sqlglot`` for semantic SQL conflict
+parsing) and ``sql-async`` (``aiosqlite`` for async SQLite support).
 
 CLI Setup
 ----------
@@ -38,7 +44,9 @@ Building the I/O Library from source
 Binary wheels already bundle the native I/O interception library. No Rust
 toolchain or separate build step is needed after a normal ``pip install``.
 Source distributions build the library during package installation and require
-a Rust toolchain, but no separate command.
+a Rust toolchain (``cargo``) on ``PATH``, with no separate command. (Even if
+``maturin`` bootstraps a temporary toolchain via ``puccinialin`` to build
+``_dpor``, ``cargo`` must be on ``PATH`` to compile ``crates/io``.)
 
 When installing from a source checkout, build the native ``LD_PRELOAD`` library
 for C-level I/O interception (required for opaque database drivers, Redis

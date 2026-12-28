@@ -109,14 +109,14 @@ Output when the race is found:
 
    Race condition found after 2 interleavings.
 
-     Write-write conflict: threads 0 and 1 both wrote to value.
+     Lost update: threads 0 and 1 both read Counter.value before either wrote it back.
 
      Thread 0 | counter.py:7             temp = self.value
               | [read Counter.value]
-     Thread 0 | counter.py:8             self.value = temp + 1
-              | [write Counter.value]
      Thread 1 | counter.py:7             temp = self.value
               | [read Counter.value]
+     Thread 0 | counter.py:8             self.value = temp + 1
+              | [write Counter.value]
      Thread 1 | counter.py:8             self.value = temp + 1
               | [write Counter.value]
 

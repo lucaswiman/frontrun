@@ -5,12 +5,12 @@
     <meta name="color-scheme" content="light dark"><link rel="index" title="Index" href="../../../../genindex.html"><link rel="search" title="Search" href="../../../../search.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/_modules/frontrun/contrib/django/_async.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>frontrun.contrib.django._async - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>frontrun.contrib.django._async - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="../../../../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../../../../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../../../../_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="../../../../_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="../../../../_static/custom.css?v=55531714" />
     
     
 
@@ -162,7 +162,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="../../../../index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="../../../../index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -183,7 +183,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="../../../../index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="../../../../search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -201,7 +201,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../../../dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../../../search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -290,7 +290,7 @@
 
 <span class="sd">    Each task closes the shared Django connection and opens a fresh one.</span>
 
-<span class="sd">    By default, ``trace_packages`` is set to :data:`~frontrun.contrib.django._sync.DJANGO_TRACE_PACKAGES`</span>
+<span class="sd">    By default, ``trace_packages`` is set to :data:`~frontrun.contrib.django.DJANGO_TRACE_PACKAGES`</span>
 <span class="sd">    so that code inside ``django_*`` apps and ``django.contrib.sites``</span>
 <span class="sd">    submodules is traced.  Pass an explicit list (or ``[]``) to override.</span>
 
@@ -303,7 +303,7 @@
 <span class="sd">            task's connection.</span>
 <span class="sd">        detect_sql: Passed through to the async DPOR engine (default True).</span>
 <span class="sd">        trace_packages: Package name patterns (fnmatch syntax) to trace.</span>
-<span class="sd">            Defaults to :data:`~frontrun.contrib.django._sync.DJANGO_TRACE_PACKAGES`.</span>
+<span class="sd">            Defaults to :data:`~frontrun.contrib.django.DJANGO_TRACE_PACKAGES`.</span>
 <span class="sd">            Pass ``[]`` to disable extra tracing beyond user code.</span>
 <span class="sd">        **kwargs: Forwarded verbatim to :func:`frontrun.explore`.</span>
 <span class="sd">    """</span>

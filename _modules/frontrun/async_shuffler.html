@@ -5,12 +5,12 @@
     <meta name="color-scheme" content="light dark"><link rel="index" title="Index" href="../../genindex.html"><link rel="search" title="Search" href="../../search.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/_modules/frontrun/async_shuffler.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>frontrun.async_shuffler - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>frontrun.async_shuffler - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=55531714" />
     
     
 
@@ -162,7 +162,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="../../index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="../../index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -183,7 +183,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="../../index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="../../search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -201,7 +201,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../examples.html">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -303,6 +303,8 @@
 <span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._async_cooperative</span><span class="w"> </span><span class="kn">import</span> <span class="n">_guard_async_exploration</span><span class="p">,</span> <span class="n">_real_asyncio_sleep</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._certificate</span><span class="w"> </span><span class="kn">import</span> <span class="n">PassEvidence</span><span class="p">,</span> <span class="n">certify_pass</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._deadlock</span><span class="w"> </span><span class="kn">import</span> <span class="n">DeadlockError</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._dpor_core.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">stable_str_key</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._random_schedules</span><span class="w"> </span><span class="kn">import</span> <span class="n">burst_round</span><span class="p">,</span> <span class="n">fair_schedule_strategy</span><span class="p">,</span> <span class="n">random_round_robin_schedule</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._sql_cursor_async</span><span class="w"> </span><span class="kn">import</span> <span class="n">patch_sql_async</span><span class="p">,</span> <span class="n">unpatch_sql_async</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._threaded_runner</span><span class="w"> </span><span class="kn">import</span> <span class="n">PatchScope</span>
@@ -368,7 +370,9 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">_index</span> <span class="o">=</span> <span class="mi">0</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_extend_enabled</span> <span class="o">=</span> <span class="n">max_ops</span> <span class="o">&gt;</span> <span class="mi">0</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_max_ops</span> <span class="o">=</span> <span class="n">max_ops</span> <span class="k">if</span> <span class="n">max_ops</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="k">else</span> <span class="nb">len</span><span class="p">(</span><span class="n">schedule</span><span class="p">)</span> <span class="o">*</span> <span class="mi">10</span> <span class="o">+</span> <span class="mi">10_000</span>
-        <span class="n">seed</span> <span class="o">=</span> <span class="n">extension_seed</span> <span class="k">if</span> <span class="n">extension_seed</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="nb">hash</span><span class="p">(</span><span class="nb">tuple</span><span class="p">(</span><span class="n">schedule</span><span class="p">))</span> <span class="o">&amp;</span> <span class="mh">0xFFFFFFFF</span>
+        <span class="n">seed</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">extension_seed</span> <span class="k">if</span> <span class="n">extension_seed</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">stable_str_key</span><span class="p">(</span><span class="s2">","</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="nb">map</span><span class="p">(</span><span class="nb">str</span><span class="p">,</span> <span class="n">schedule</span><span class="p">)))</span> <span class="o">&amp;</span> <span class="mh">0xFFFFFFFF</span>
+        <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_extend_rng</span> <span class="o">=</span> <span class="n">random</span><span class="o">.</span><span class="n">Random</span><span class="p">(</span><span class="n">seed</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_max_ops_exhausted</span> <span class="o">=</span> <span class="kc">False</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_detect_sql</span> <span class="o">=</span> <span class="n">detect_sql</span>
@@ -537,9 +541,11 @@
                     <span class="c1"># earlier due deadlines in order) instead of returning</span>
                     <span class="c1"># with the clock frozen (a silently truncated sleep).</span>
                     <span class="k">if</span> <span class="n">deadline</span> <span class="o">==</span> <span class="n">math</span><span class="o">.</span><span class="n">inf</span><span class="p">:</span>
-                        <span class="bp">self</span><span class="o">.</span><span class="n">_error</span> <span class="o">=</span> <span class="n">SchedulerTimeoutError</span><span class="p">(</span>
-                            <span class="sa">f</span><span class="s2">"Deadlock: task </span><span class="si">{</span><span class="n">task_id</span><span class="si">}</span><span class="s2"> is blocked on a perpetual virtual sleep"</span>
-                        <span class="p">)</span>
+                        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_error</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                            <span class="bp">self</span><span class="o">.</span><span class="n">_error</span> <span class="o">=</span> <span class="n">SchedulerTimeoutError</span><span class="p">(</span>
+                                <span class="sa">f</span><span class="s2">"Deadlock: task </span><span class="si">{</span><span class="n">task_id</span><span class="si">}</span><span class="s2"> is blocked on a perpetual virtual sleep"</span>
+                            <span class="p">)</span>
+                            <span class="bp">self</span><span class="o">.</span><span class="n">_on_error_set</span><span class="p">()</span>
                         <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
                         <span class="k">return</span>
                     <span class="bp">self</span><span class="o">.</span><span class="n">_advance_clock_to</span><span class="p">(</span><span class="n">deadline</span><span class="p">)</span>
@@ -557,9 +563,11 @@
                             <span class="c1"># See the pre-registration check above.</span>
                             <span class="n">sleep_deadline</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_deadlines</span><span class="o">.</span><span class="n">sleep_deadline</span><span class="p">(</span><span class="n">task_id</span><span class="p">)</span>
                             <span class="k">if</span> <span class="n">sleep_deadline</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-                                <span class="bp">self</span><span class="o">.</span><span class="n">_error</span> <span class="o">=</span> <span class="n">SchedulerTimeoutError</span><span class="p">(</span>
-                                    <span class="sa">f</span><span class="s2">"Deadlock: task </span><span class="si">{</span><span class="n">task_id</span><span class="si">}</span><span class="s2"> is blocked on a perpetual virtual sleep"</span>
-                                <span class="p">)</span>
+                                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_error</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                                    <span class="bp">self</span><span class="o">.</span><span class="n">_error</span> <span class="o">=</span> <span class="n">SchedulerTimeoutError</span><span class="p">(</span>
+                                        <span class="sa">f</span><span class="s2">"Deadlock: task </span><span class="si">{</span><span class="n">task_id</span><span class="si">}</span><span class="s2"> is blocked on a perpetual virtual sleep"</span>
+                                    <span class="p">)</span>
+                                    <span class="bp">self</span><span class="o">.</span><span class="n">_on_error_set</span><span class="p">()</span>
                                 <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
                                 <span class="k">return</span>
                             <span class="bp">self</span><span class="o">.</span><span class="n">_advance_clock_to</span><span class="p">(</span><span class="n">sleep_deadline</span><span class="p">)</span>
@@ -601,9 +609,11 @@
                                     <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
                                     <span class="k">continue</span>
                             <span class="k">if</span> <span class="n">_real_monotonic</span><span class="p">()</span> <span class="o">-</span> <span class="n">wait_started</span> <span class="o">&gt;</span> <span class="bp">self</span><span class="o">.</span><span class="n">deadlock_timeout</span><span class="p">:</span>
-                                <span class="bp">self</span><span class="o">.</span><span class="n">_error</span> <span class="o">=</span> <span class="n">SchedulerTimeoutError</span><span class="p">(</span>
-                                    <span class="sa">f</span><span class="s2">"Deadlock: task </span><span class="si">{</span><span class="n">task_id</span><span class="si">}</span><span class="s2"> sleeping until t=</span><span class="si">{</span><span class="n">deadline</span><span class="si">}</span><span class="s2"> was never woken"</span>
-                                <span class="p">)</span>
+                                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_error</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                                    <span class="bp">self</span><span class="o">.</span><span class="n">_error</span> <span class="o">=</span> <span class="n">SchedulerTimeoutError</span><span class="p">(</span>
+                                        <span class="sa">f</span><span class="s2">"Deadlock: task </span><span class="si">{</span><span class="n">task_id</span><span class="si">}</span><span class="s2"> sleeping until t=</span><span class="si">{</span><span class="n">deadline</span><span class="si">}</span><span class="s2"> was never woken"</span>
+                                    <span class="p">)</span>
+                                    <span class="bp">self</span><span class="o">.</span><span class="n">_on_error_set</span><span class="p">()</span>
                                 <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
                                 <span class="k">return</span>
                 <span class="k">finally</span><span class="p">:</span>
@@ -687,9 +697,11 @@
             <span class="c1"># _wait_watching_progress and avoiding a fabricated counterexample.</span>
             <span class="k">return</span> <span class="kc">False</span>
         <span class="n">needed</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="p">[</span><span class="bp">self</span><span class="o">.</span><span class="n">_index</span><span class="p">]</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_index</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="p">)</span> <span class="k">else</span> <span class="s2">"?"</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_error</span> <span class="o">=</span> <span class="n">SchedulerTimeoutError</span><span class="p">(</span>
-            <span class="sa">f</span><span class="s2">"Deadlock: schedule wants task </span><span class="si">{</span><span class="n">needed</span><span class="si">}</span><span class="s2"> at index </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">_index</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
-        <span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_error</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_error</span> <span class="o">=</span> <span class="n">SchedulerTimeoutError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"Deadlock: schedule wants task </span><span class="si">{</span><span class="n">needed</span><span class="si">}</span><span class="s2"> at index </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">_index</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">schedule</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
+            <span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_on_error_set</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
         <span class="k">return</span> <span class="kc">True</span>
 
@@ -718,30 +730,25 @@
         <span class="c1"># cursors report table/row accesses.  The random shuffler has no DPOR</span>
         <span class="c1"># engine, so report_and_wait / row-lock methods are no-ops; scheduling</span>
         <span class="c1"># already happens at await points.</span>
-        <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._io_detection</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
-            <span class="n">set_dpor_scheduler_task</span><span class="p">,</span>
-            <span class="n">set_dpor_thread_id_task</span><span class="p">,</span>
-            <span class="n">set_io_reporter_task</span><span class="p">,</span>
-            <span class="n">set_tx_store_task</span><span class="p">,</span>
-        <span class="p">)</span>
-
-        <span class="n">set_dpor_scheduler_task</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span>
-        <span class="n">set_dpor_thread_id_task</span><span class="p">(</span><span class="n">task_id</span><span class="p">)</span>
-        <span class="n">set_tx_store_task</span><span class="p">()</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._io_detection</span><span class="w"> </span><span class="kn">import</span> <span class="n">push_task_dpor_context</span>
 
         <span class="k">def</span><span class="w"> </span><span class="nf">_io_reporter</span><span class="p">(</span><span class="n">resource_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">kind</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">current</span> <span class="o">=</span> <span class="n">_task_id_var</span><span class="o">.</span><span class="n">get</span><span class="p">()</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">sql_accesses</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">current</span> <span class="k">if</span> <span class="n">current</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">task_id</span><span class="p">,</span> <span class="n">resource_id</span><span class="p">,</span> <span class="n">kind</span><span class="p">))</span>
 
-        <span class="n">set_io_reporter_task</span><span class="p">(</span><span class="n">_io_reporter</span><span class="p">)</span>
+        <span class="n">tokens</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">push_task_dpor_context</span><span class="p">(</span>
+            <span class="n">scheduler</span><span class="o">=</span><span class="bp">self</span><span class="p">,</span>
+            <span class="n">thread_id</span><span class="o">=</span><span class="n">task_id</span><span class="p">,</span>
+            <span class="n">io_reporter</span><span class="o">=</span><span class="n">_io_reporter</span><span class="p">,</span>
+            <span class="n">tx_store</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+        <span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_task_ctx_tokens</span><span class="p">[</span><span class="n">task_id</span><span class="p">]</span> <span class="o">=</span> <span class="n">tokens</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_cleanup_task_context</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">task_id</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_detect_sql</span><span class="p">:</span>
-            <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._io_detection</span><span class="w"> </span><span class="kn">import</span> <span class="n">set_dpor_scheduler_task</span><span class="p">,</span> <span class="n">set_dpor_thread_id_task</span><span class="p">,</span> <span class="n">set_io_reporter_task</span>
+            <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._io_detection</span><span class="w"> </span><span class="kn">import</span> <span class="n">pop_task_dpor_context</span>
 
-            <span class="n">set_dpor_scheduler_task</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span>
-            <span class="n">set_dpor_thread_id_task</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span>
-            <span class="n">set_io_reporter_task</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span>
+            <span class="n">pop_task_dpor_context</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_task_ctx_tokens</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">task_id</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
         <span class="n">_scheduler_var</span><span class="o">.</span><span class="n">set</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span>
         <span class="n">_task_id_var</span><span class="o">.</span><span class="n">set</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span>
 
@@ -776,16 +783,11 @@
         <span class="n">depth</span> <span class="o">=</span> <span class="n">_in_scheduler_pause</span><span class="o">.</span><span class="n">get</span><span class="p">()</span>
         <span class="n">_in_scheduler_pause</span><span class="o">.</span><span class="n">set</span><span class="p">(</span><span class="n">depth</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span>
         <span class="k">try</span><span class="p">:</span>
-            <span class="k">await</span> <span class="n">asyncio</span><span class="o">.</span><span class="n">sleep</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
+            <span class="k">await</span> <span class="n">_real_asyncio_sleep</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
             <span class="k">await</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">pause</span><span class="p">(</span><span class="n">task_id</span><span class="p">,</span> <span class="n">marker</span><span class="p">)</span>
         <span class="k">finally</span><span class="p">:</span>
             <span class="n">_in_scheduler_pause</span><span class="o">.</span><span class="n">set</span><span class="p">(</span><span class="n">depth</span><span class="p">)</span></div>
-
-
-    <span class="nd">@property</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">had_error</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Check if an error occurred during execution."""</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_error</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span></div>
+</div>
 
 
 
@@ -801,7 +803,6 @@
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">scheduler</span><span class="p">:</span> <span class="n">AwaitScheduler</span><span class="p">):</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span> <span class="o">=</span> <span class="n">scheduler</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">errors</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="ne">Exception</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="c1"># Whether the most recent run was cut short by a timeout/deadlock.</span>
         <span class="c1"># When True the resulting state is partial/cancelled and must NOT be</span>
         <span class="c1"># evaluated as a normal completion.</span>
@@ -922,6 +923,7 @@
     <span class="n">timeout</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">5.0</span><span class="p">,</span>
     <span class="n">deadlock_timeout</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">5.0</span><span class="p">,</span>
     <span class="n">detect_sql</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+    <span class="n">patch_sleep</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Run one async interleaving and return the state object.</span>
 
@@ -936,11 +938,13 @@
 <span class="sd">        detect_sql: If ``True``, patch async DBAPI drivers (aiosqlite,</span>
 <span class="sd">            psycopg AsyncCursor, aiomysql, asyncpg) to intercept SQL</span>
 <span class="sd">            and report table-level conflicts.</span>
+<span class="sd">        patch_sleep: If ``True``, replace ``asyncio.sleep`` with a cooperative</span>
+<span class="sd">            zero-delay yield to match ``explore_async_random(patch_sleep=True)``.</span>
 
 <span class="sd">    Returns:</span>
 <span class="sd">        The state object after execution.</span>
 <span class="sd">    """</span>
-    <span class="k">with</span> <span class="n">_patch_async_runtime</span><span class="p">(</span><span class="n">detect_sql</span><span class="o">=</span><span class="n">detect_sql</span><span class="p">):</span>
+    <span class="k">with</span> <span class="n">_patch_async_runtime</span><span class="p">(</span><span class="n">detect_sql</span><span class="o">=</span><span class="n">detect_sql</span><span class="p">,</span> <span class="n">patch_sleep</span><span class="o">=</span><span class="n">patch_sleep</span><span class="p">):</span>
         <span class="n">state</span><span class="p">,</span> <span class="n">runner</span> <span class="o">=</span> <span class="k">await</span> <span class="n">_run_with_schedule_status</span><span class="p">(</span>
             <span class="n">schedule</span><span class="p">,</span> <span class="n">setup</span><span class="p">,</span> <span class="n">tasks</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="n">timeout</span><span class="p">,</span> <span class="n">deadlock_timeout</span><span class="o">=</span><span class="n">deadlock_timeout</span><span class="p">,</span> <span class="n">detect_sql</span><span class="o">=</span><span class="n">detect_sql</span>
         <span class="p">)</span>
@@ -1085,22 +1089,20 @@
         <span class="n">virtual_time</span><span class="o">=</span><span class="n">clock</span> <span class="o">!=</span> <span class="s2">"real"</span><span class="p">,</span>
         <span class="n">pin_loop_time</span><span class="o">=</span><span class="n">asyncio</span><span class="o">.</span><span class="n">get_running_loop</span><span class="p">()</span> <span class="k">if</span> <span class="n">clock</span> <span class="o">!=</span> <span class="s2">"real"</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">):</span>
-        <span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
-
         <span class="n">rng</span> <span class="o">=</span> <span class="n">random</span><span class="o">.</span><span class="n">Random</span><span class="p">(</span><span class="n">seed</span><span class="p">)</span>
         <span class="n">num_tasks</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">tasks</span><span class="p">)</span>
         <span class="c1"># Verdict-less accumulator: the pass verdict is only stamped by</span>
         <span class="c1"># certify_pass() at the end, from evidence gathered below.</span>
         <span class="n">result</span> <span class="o">=</span> <span class="n">InterleavingResult</span><span class="p">(</span><span class="n">property_holds</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">num_explored</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
         <span class="n">workers_entered</span> <span class="o">=</span> <span class="p">[</span><span class="kc">False</span><span class="p">]</span> <span class="o">*</span> <span class="n">num_tasks</span>
-        <span class="n">seen_schedule_hashes</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
+        <span class="n">seen_schedules</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
         <span class="n">decisive_executions</span> <span class="o">=</span> <span class="mi">0</span>
         <span class="n">inconclusive_timeouts</span> <span class="o">=</span> <span class="mi">0</span>
         <span class="n">max_ops_truncations</span> <span class="o">=</span> <span class="mi">0</span>
-        <span class="n">total_deadline</span> <span class="o">=</span> <span class="n">time</span><span class="o">.</span><span class="n">monotonic</span><span class="p">()</span> <span class="o">+</span> <span class="n">total_timeout</span> <span class="k">if</span> <span class="n">total_timeout</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="n">total_deadline</span> <span class="o">=</span> <span class="n">_real_monotonic</span><span class="p">()</span> <span class="o">+</span> <span class="n">total_timeout</span> <span class="k">if</span> <span class="n">total_timeout</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
 
         <span class="k">for</span> <span class="n">_attempt</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">max_attempts</span><span class="p">):</span>
-            <span class="k">if</span> <span class="n">total_deadline</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">time</span><span class="o">.</span><span class="n">monotonic</span><span class="p">()</span> <span class="o">&gt;</span> <span class="n">total_deadline</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">total_deadline</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">_real_monotonic</span><span class="p">()</span> <span class="o">&gt;</span> <span class="n">total_deadline</span><span class="p">:</span>
                 <span class="c1"># A pre-expired budget explores nothing: the final result is</span>
                 <span class="c1"># then inconclusive, never a vacuous pass.</span>
                 <span class="k">break</span>
@@ -1143,10 +1145,21 @@
 
                 <span class="k">try</span><span class="p">:</span>
                     <span class="k">await</span> <span class="n">runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">funcs</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="n">timeout_per_run</span><span class="p">,</span> <span class="n">detect_external_deadlock</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+                <span class="k">except</span> <span class="n">DeadlockError</span> <span class="k">as</span> <span class="n">deadlock_err</span><span class="p">:</span>
+                    <span class="n">result</span><span class="o">.</span><span class="n">num_explored</span> <span class="o">+=</span> <span class="mi">1</span>
+                    <span class="n">seen_schedules</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">tuple</span><span class="p">(</span><span class="n">schedule</span><span class="p">))</span>
+                    <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span> <span class="o">=</span> <span class="kc">False</span>
+                    <span class="n">result</span><span class="o">.</span><span class="n">counterexample</span> <span class="o">=</span> <span class="n">schedule</span>
+                    <span class="n">result</span><span class="o">.</span><span class="n">unique_interleavings</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">seen_schedules</span><span class="p">)</span>
+                    <span class="n">detail</span> <span class="o">=</span> <span class="n">deadlock_err</span><span class="o">.</span><span class="n">cycle_description</span> <span class="ow">or</span> <span class="nb">str</span><span class="p">(</span><span class="n">deadlock_err</span><span class="p">)</span>
+                    <span class="n">result</span><span class="o">.</span><span class="n">explanation</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"Deadlock detected after </span><span class="si">{</span><span class="n">result</span><span class="o">.</span><span class="n">num_explored</span><span class="si">}</span><span class="s2"> interleaving(s).</span><span class="se">\n\n</span><span class="si">{</span><span class="n">detail</span><span class="si">}</span><span class="s2">"</span>
+                    <span class="k">return</span> <span class="n">result</span>
                 <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">task_err</span><span class="p">:</span>  <span class="c1"># noqa: BLE001</span>
+                    <span class="k">if</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">_internal_error</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">task_err</span> <span class="ow">is</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">_internal_error</span><span class="p">:</span>
+                        <span class="k">raise</span>
                     <span class="k">if</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">_max_ops_exhausted</span><span class="p">:</span>
                         <span class="n">result</span><span class="o">.</span><span class="n">num_explored</span> <span class="o">+=</span> <span class="mi">1</span>
-                        <span class="n">seen_schedule_hashes</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">hash</span><span class="p">(</span><span class="nb">tuple</span><span class="p">(</span><span class="n">schedule</span><span class="p">)))</span>
+                        <span class="n">seen_schedules</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">tuple</span><span class="p">(</span><span class="n">schedule</span><span class="p">))</span>
                         <span class="n">max_ops_truncations</span> <span class="o">+=</span> <span class="mi">1</span>
                         <span class="k">continue</span>
                     <span class="c1"># A task raised under this interleaving.  That is a legitimate</span>
@@ -1155,16 +1168,16 @@
                     <span class="c1"># should abort exploration.  Surface it the same way the DPOR</span>
                     <span class="c1"># path does instead of letting it propagate.</span>
                     <span class="n">result</span><span class="o">.</span><span class="n">num_explored</span> <span class="o">+=</span> <span class="mi">1</span>
-                    <span class="n">seen_schedule_hashes</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">hash</span><span class="p">(</span><span class="nb">tuple</span><span class="p">(</span><span class="n">schedule</span><span class="p">)))</span>
+                    <span class="n">seen_schedules</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">tuple</span><span class="p">(</span><span class="n">schedule</span><span class="p">))</span>
                     <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span> <span class="o">=</span> <span class="kc">False</span>
                     <span class="n">result</span><span class="o">.</span><span class="n">counterexample</span> <span class="o">=</span> <span class="n">schedule</span>
-                    <span class="n">result</span><span class="o">.</span><span class="n">unique_interleavings</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">seen_schedule_hashes</span><span class="p">)</span>
+                    <span class="n">result</span><span class="o">.</span><span class="n">unique_interleavings</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">seen_schedules</span><span class="p">)</span>
                     <span class="n">result</span><span class="o">.</span><span class="n">explanation</span> <span class="o">=</span> <span class="p">(</span>
                         <span class="sa">f</span><span class="s2">"Task crash in execution </span><span class="si">{</span><span class="n">result</span><span class="o">.</span><span class="n">num_explored</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">task_err</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">task_err</span><span class="si">}</span><span class="s2">"</span>
                     <span class="p">)</span>
                     <span class="k">return</span> <span class="n">result</span>
                 <span class="n">result</span><span class="o">.</span><span class="n">num_explored</span> <span class="o">+=</span> <span class="mi">1</span>
-                <span class="n">seen_schedule_hashes</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">hash</span><span class="p">(</span><span class="nb">tuple</span><span class="p">(</span><span class="n">schedule</span><span class="p">)))</span>
+                <span class="n">seen_schedules</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">tuple</span><span class="p">(</span><span class="n">schedule</span><span class="p">))</span>
 
                 <span class="k">if</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">_max_ops_exhausted</span><span class="p">:</span>
                     <span class="n">max_ops_truncations</span> <span class="o">+=</span> <span class="mi">1</span>
@@ -1180,15 +1193,7 @@
                 <span class="c1"># constructive counterexample and is surfaced; a plain wall-clock</span>
                 <span class="c1"># timeout with no scheduler-detected deadlock only means the</span>
                 <span class="c1"># worker was slow, which is inconclusive.</span>
-                <span class="k">if</span> <span class="n">runner</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">had_error</span><span class="p">:</span>
-                    <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span> <span class="o">=</span> <span class="kc">False</span>
-                    <span class="n">result</span><span class="o">.</span><span class="n">counterexample</span> <span class="o">=</span> <span class="n">schedule</span>
-                    <span class="n">result</span><span class="o">.</span><span class="n">unique_interleavings</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">seen_schedule_hashes</span><span class="p">)</span>
-                    <span class="n">sched_err</span> <span class="o">=</span> <span class="n">runner</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">_error</span>
-                    <span class="n">detail</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">sched_err</span><span class="p">)</span> <span class="k">if</span> <span class="n">sched_err</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="s2">"tasks did not complete within the timeout"</span>
-                    <span class="n">result</span><span class="o">.</span><span class="n">explanation</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"Deadlock detected after </span><span class="si">{</span><span class="n">result</span><span class="o">.</span><span class="n">num_explored</span><span class="si">}</span><span class="s2"> interleaving(s).</span><span class="se">\n\n</span><span class="si">{</span><span class="n">detail</span><span class="si">}</span><span class="s2">"</span>
-                    <span class="k">return</span> <span class="n">result</span>
-                <span class="k">if</span> <span class="n">runner</span><span class="o">.</span><span class="n">timed_out</span><span class="p">:</span>
+                <span class="k">if</span> <span class="n">runner</span><span class="o">.</span><span class="n">timed_out</span> <span class="ow">or</span> <span class="n">runner</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">had_error</span><span class="p">:</span>
                     <span class="n">inconclusive_timeouts</span> <span class="o">+=</span> <span class="mi">1</span>
                     <span class="k">continue</span>
 
@@ -1201,7 +1206,7 @@
                     <span class="n">serial_valid_states</span><span class="o">=</span><span class="n">serial_valid_states</span><span class="p">,</span>
                     <span class="n">serial_hash_fn</span><span class="o">=</span><span class="n">serial_hash_fn</span><span class="p">,</span>
                     <span class="n">schedule</span><span class="o">=</span><span class="n">schedule</span><span class="p">,</span>
-                    <span class="n">unique_interleavings</span><span class="o">=</span><span class="nb">len</span><span class="p">(</span><span class="n">seen_schedule_hashes</span><span class="p">),</span>
+                    <span class="n">unique_interleavings</span><span class="o">=</span><span class="nb">len</span><span class="p">(</span><span class="n">seen_schedules</span><span class="p">),</span>
                 <span class="p">):</span>
                     <span class="k">return</span> <span class="n">result</span>
 
@@ -1209,7 +1214,7 @@
                 <span class="k">if</span> <span class="n">invariant_failed</span><span class="p">:</span>
                     <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span> <span class="o">=</span> <span class="kc">False</span>
                     <span class="n">result</span><span class="o">.</span><span class="n">counterexample</span> <span class="o">=</span> <span class="n">schedule</span>
-                    <span class="n">result</span><span class="o">.</span><span class="n">unique_interleavings</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">seen_schedule_hashes</span><span class="p">)</span>
+                    <span class="n">result</span><span class="o">.</span><span class="n">unique_interleavings</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">seen_schedules</span><span class="p">)</span>
                     <span class="n">result</span><span class="o">.</span><span class="n">explanation</span> <span class="o">=</span> <span class="p">(</span>
                         <span class="sa">f</span><span class="s2">"AssertionError: </span><span class="si">{</span><span class="n">assertion_msg</span><span class="si">}</span><span class="s2">"</span>
                         <span class="k">if</span> <span class="n">assertion_msg</span>
@@ -1217,7 +1222,7 @@
                     <span class="p">)</span>
                     <span class="k">return</span> <span class="n">result</span>
 
-        <span class="n">result</span><span class="o">.</span><span class="n">unique_interleavings</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">seen_schedule_hashes</span><span class="p">)</span>
+        <span class="n">result</span><span class="o">.</span><span class="n">unique_interleavings</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">seen_schedules</span><span class="p">)</span>
         <span class="c1"># Every failure path above returned early, so no failure was found:</span>
         <span class="c1"># certify (or honestly refuse to certify) the pass.</span>
         <span class="n">details</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
@@ -1253,8 +1258,9 @@
 <span class="w">    </span><span class="sd">"""Hypothesis strategy for generating fair await-point schedules.</span>
 
 <span class="sd">    Generates schedules as a sequence of rounds, where each round is a</span>
-<span class="sd">    random permutation of all task indices.  This guarantees every task</span>
-<span class="sd">    gets exactly the same number of scheduling slots, preventing starvation.</span>
+<span class="sd">    random permutation of all task indices with a variable-length burst per</span>
+<span class="sd">    task.  Every task appears once per round, preventing starvation (though</span>
+<span class="sd">    burst lengths may differ across tasks within a round).</span>
 
 <span class="sd">    For use with hypothesis @given decorator in your own tests:</span>
 

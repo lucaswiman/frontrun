@@ -10,15 +10,15 @@
 <meta property="og:description" content="Practical examples of using Frontrun to test concurrent code. Bank Account Transfer (Lost Update): Two concurrent transfers each read the balance before either writes. The second write overwrites t..." />
 <meta name="description" content="Practical examples of using Frontrun to test concurrent code. Bank Account Transfer (Lost Update): Two concurrent transfers each read the balance before either writes. The second write overwrites t..." />
 <meta name="twitter:card" content="summary">
-<link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="SQLAlchemy Lost-Update Race Condition" href="orm_race.html"><link rel="prev" title="Search Strategies" href="search.html">
+<link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="SQLAlchemy Lost-Update Race Condition" href="orm_race.html"><link rel="prev" title="Search Strategies" href="search_strategies.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/examples.html">
 
-    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>Examples - Frontrun 0.8.0 documentation</title>
+    <!-- Generated with Sphinx 9.2.0 and Furo 2025.12.19 -->
+        <title>Examples - Frontrun — Deterministic Concurrency Testing for Python</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=58a6b0e8" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=55531714" />
     
     
 
@@ -170,7 +170,7 @@
       </label>
     </div>
     <div class="header-center">
-      <a href="index.html"><div class="brand">Frontrun 0.8.0 documentation</div></a>
+      <a href="index.html"><div class="brand">Frontrun — Deterministic Concurrency Testing for Python</div></a>
     </div>
     <div class="header-right">
       <div class="theme-toggle-container theme-toggle-header">
@@ -191,7 +191,7 @@
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="index.html">
   
-  <span class="sidebar-brand-text">Frontrun 0.8.0 documentation</span>
+  <span class="sidebar-brand-text">Frontrun — Deterministic Concurrency Testing for Python</span>
   
 </a><form class="sidebar-search-container" method="get" action="search.html" role="search">
   <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
@@ -209,7 +209,7 @@
 <li class="toctree-l1"><a class="reference internal" href="dpor_guide.html">DPOR in Practice</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dpor.html">DPOR: Dynamic Partial Order Reduction</a></li>
 <li class="toctree-l1"><a class="reference internal" href="vector-clocks.html">Vector Clocks and Happens-Before</a></li>
-<li class="toctree-l1"><a class="reference internal" href="search.html">Search Page</a></li>
+<li class="toctree-l1"><a class="reference internal" href="search_strategies.html">Search Strategies</a></li>
 <li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Examples</a></li>
 <li class="toctree-l1"><a class="reference internal" href="orm_race.html">SQLAlchemy Lost-Update Race Condition</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sql-technical-details.html">SQL Conflict Detection – Technical Details</a></li>
@@ -357,14 +357,14 @@ No markers needed — it detects shared-memory conflicts automatically:</p>
 <p>Output when the race is found:</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>Race condition found after 2 interleavings.
 
-  Write-write conflict: threads 0 and 1 both wrote to value.
+  Lost update: threads 0 and 1 both read Counter.value before either wrote it back.
 
   Thread 0 | counter.py:7             temp = self.value
            | [read Counter.value]
-  Thread 0 | counter.py:8             self.value = temp + 1
-           | [write Counter.value]
   Thread 1 | counter.py:7             temp = self.value
            | [read Counter.value]
+  Thread 0 | counter.py:8             self.value = temp + 1
+           | [write Counter.value]
   Thread 1 | counter.py:8             self.value = temp + 1
            | [write Counter.value]
 
@@ -579,7 +579,7 @@ interception via <code class="docutils literal notranslate"><span class="pre">LD
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
-          <a class="prev-page" href="search.html">
+          <a class="prev-page" href="search_strategies.html">
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
               <div class="page-info">
                 <div class="context">

@@ -446,7 +446,7 @@ The vector clock comparison (``partial_le`` / ``concurrent_with``) is the
 *sole decision point* for whether a race exists.  Everything else in the
 DPOR algorithm --- wakeup trees, sleep sets, notdep sequences --- flows
 from this check.  See :doc:`dpor` for the full algorithm description and
-:doc:`search` for how search strategies affect exploration order.
+:doc:`search_strategies` for how search strategies affect exploration order.
 
 
 Complexity
@@ -477,6 +477,6 @@ Further reading
   Order Reduction" <https://doi.org/10.1145/3073408>`_, JACM 2017 ---
   Def 3.2 (happens-before, p.12--13), Section 10 (implementation with
   vector clocks, p.34--35).
-- See :doc:`dpor` for the full DPOR algorithm, :doc:`search` for search
+- See :doc:`dpor` for the full DPOR algorithm, :doc:`search_strategies` for search
   strategies, and :doc:`internals` for how the engine integrates with
   Python tracing.
