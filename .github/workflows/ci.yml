@@ -64,7 +64,6 @@ jobs:
           import pathlib, tomllib
           data = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
           deps = list(data["project"]["optional-dependencies"]["dev"])
-          deps.extend(data["project"]["dependencies"])
           deps.extend(data["build-system"]["requires"])
           pathlib.Path("/tmp/lint-requirements.txt").write_text("\n".join(deps) + "\n", encoding="utf-8")
           '

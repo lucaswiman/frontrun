@@ -62,6 +62,8 @@ Behind that output: frontrun detected the shared-memory accesses at the bytecode
 
 > **Coverage & bounds:** By default, DPOR explores up to `preemption_bound=2` preemptions per execution — enough to catch almost all real bugs quickly. Pass `preemption_bound=None` for unbounded coverage over all modeled accesses and check `result.exhausted is True` (reported consistently as a `bool` across thread, async, marker, and cross-process modes).
 
+**Running your test suite:** Plain `pytest` and `python` work out of the box for pure-Python threading tests (emitting a once-per-process `FrontrunEnvironmentWarning`, a `UserWarning` subclass). Pass `pytest --frontrun-patch-locks` to patch `threading` and `queue` before `conftest.py` and test imports (skipping native-lock inspection overhead and covering timed lock acquires on pre-imported locks). For C-level `LD_PRELOAD` I/O interception (Postgres/libpq, SQLite, Redis C clients), run `frontrun pytest test_counter.py`. See the [pytest plugin guide](docs/installation.rst#pytest-plugin) for details.
+
 ## Use with AI Coding Agents (Skill)
 
 Frontrun ships an [Agent Skill](skills/frontrun/SKILL.md) that teaches coding agents how to hunt for race conditions, write `frontrun.explore()` harnesses, triage real bugs from false alarms, and pin deterministic regression tests.
@@ -605,9 +607,16 @@ The CLI:
 
 ## Pytest Plugin
 
-Pure-Python tests run with plain `pytest`. For C-level I/O interception, use
-`frontrun pytest`. See the [pytest plugin guide](docs/installation.rst#pytest-plugin)
-for configuration and coverage.
+Frontrun ships a pytest plugin (registered via the `pytest11` entry point) that patches `threading` and `queue` primitives before initial `conftest.py` and test imports. Startup patching is off under plain `pytest` (so unrelated tests never see patched threading internals) and on by default under the `frontrun` CLI:
+
+```bash
+pytest                                      # scoped patching during exploration (pure Python)
+pytest --frontrun-patch-locks               # startup patching before conftest imports
+frontrun pytest                             # startup patching + C-level LD_PRELOAD I/O interception
+frontrun pytest --no-frontrun-patch-locks   # scoped patching + C-level LD_PRELOAD I/O interception
+```
+
+Plain `pytest` emits a once-per-process `FrontrunEnvironmentWarning` (a `UserWarning` subclass, filterable with `ignore::frontrun.FrontrunEnvironmentWarning`). See the [pytest plugin guide](docs/installation.rst#pytest-plugin) for coverage details.
 
 ## Platform Compatibility
 

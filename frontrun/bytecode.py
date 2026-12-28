@@ -48,6 +48,7 @@ from typing import Any, TypeVar
 from frontrun._certificate import PassEvidence, certify_pass
 from frontrun._cooperative import (
     SchedulerCondition,
+    UnmodeledLockCallError,
     clear_context,
     flush_pending_raw_lock_ops,
     inspect_native_locks,
@@ -69,7 +70,6 @@ from frontrun._io_detection import (
     set_io_reporter,
     unpatch_io,
 )
-from frontrun._lock_calls import UnmodeledLockCallError, adapt_lock_calls
 from frontrun._opcode_observer import (
     OpcodeTraceHandle,
     ShadowStack,
@@ -891,8 +891,6 @@ def run_with_schedule(
 
             return thread_wrapper
 
-        if runner.inspect_native_locks:
-            threads = [adapt_lock_calls(t) for t in threads]
         funcs: list[Callable[[], None]] = [make_thread_func(i, t, state) for i, t in enumerate(threads)]
         timed_out = False
         try:
@@ -1036,10 +1034,6 @@ def explore_random(
         from frontrun._dpor_core import compute_serializable_baseline_sync
 
         serial_valid_states, serial_hash_fn = compute_serializable_baseline_sync(setup, threads, serializable_invariant)
-        # Assemble once for all attempts. run_with_schedule also accepts
-        # unprepared workers when invoked directly.
-        if inspect_native_locks():
-            threads = [adapt_lock_calls(t) for t in threads]
 
         rng = random.Random(seed)
         num_threads = len(threads)

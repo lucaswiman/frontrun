@@ -33,7 +33,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable
 from functools import partial
-from typing import Any, TypeVar
+from typing import Any, Never, TypeVar
 
 from frontrun import _real_threading as _rt
 from frontrun._deadlock import DeadlockError, SchedulerAbort, format_cycle
@@ -3221,6 +3221,24 @@ def get_raw_lock_proxy(raw_lock: Any) -> _RawLockProxy:
     proxy = _bridge_for(raw_lock, _RawLockProxy, create=True)
     assert proxy is not None
     return proxy
+
+
+class UnmodeledLockCallError(Exception):
+    """Pre-opcode interception cannot faithfully model this raw C lock call."""
+
+
+def abort_lock_call(reason: str) -> Never:
+    """Abort an execution when a raw C lock call cannot be modeled safely pre-opcode."""
+    error = UnmodeledLockCallError(
+        f"Cannot model a raw C lock call ({reason}) without startup lock patching. "
+        "Run with `pytest --frontrun-patch-locks` or `frontrun pytest ...`, "
+        "or create the lock inside setup() using threading.Lock() / threading.RLock()."
+    )
+    ctx = get_context()
+    if ctx is None:
+        raise error
+    ctx[0].report_error(error)
+    raise SchedulerAbort(str(error))
 
 
 def intercept_raw_lock_acquire(raw_lock: Any, *, blocking: bool = True, timeout: float = -1) -> None:

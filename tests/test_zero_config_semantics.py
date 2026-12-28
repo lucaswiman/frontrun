@@ -62,10 +62,13 @@ def unpacked_args(s):
         s.lock.release()
 
 
+_RAW_LOCK_TYPE = type(rt.lock())
+
+
 def unbound_literal(s):
-    if type(s.lock).acquire(s.lock, False):
+    if _RAW_LOCK_TYPE.acquire(s.lock, False):
         s.got = True
-        type(s.lock).release(s.lock)
+        _RAW_LOCK_TYPE.release(s.lock)
 
 
 def unpacked(s):

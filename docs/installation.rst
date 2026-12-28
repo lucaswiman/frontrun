@@ -94,13 +94,15 @@ Python code. Plain runs emit a once-per-process
 :class:`~frontrun.FrontrunEnvironmentWarning` (a ``UserWarning`` subclass,
 filterable with ``ignore::frontrun.FrontrunEnvironmentWarning``).
 
-For pre-existing native locks, call ``lock.acquire(...)`` directly in the
-Python worker when using a timeout or computed arguments. Frontrun adapts
-a private copy of the worker so Python evaluates the arguments once and the
-scheduler controls the wait. In a separate helper, a timed acquisition or
-one whose arguments or receiver cannot be resolved can make the search
-inconclusive. To keep the helper, create the lock in ``setup()`` with
-``threading.Lock()`` or ``threading.RLock()`` so it is cooperative from the start.
+Pre-opcode interception covers common operations on pre-existing native locks
+(``with lock:``, ``acquire()``, non-blocking ``acquire(False)`` /
+``acquire(blocking=False)``, ``release()``, and ``locked()``). If a
+pre-existing native lock is called with a positive ``timeout=`` or with
+dynamically computed arguments or a descriptor receiver that cannot be resolved
+safely pre-opcode, frontrun fails closed as inconclusive. Run with
+``pytest --frontrun-patch-locks`` or ``frontrun pytest``, or create the lock
+inside ``setup()`` with ``threading.Lock()`` / ``threading.RLock()`` so it is
+cooperative from the start.
 
 AI Coding Agent Skill
 ---------------------

@@ -413,9 +413,11 @@ intercept native lock calls in traced Python code. Plain runs emit a
 once-per-process `FrontrunEnvironmentWarning` (filterable via
 `ignore::frontrun.FrontrunEnvironmentWarning`).
 
-If a helper makes a timed or unresolved native lock call and exploration is
-inconclusive, create the lock with `threading.Lock()` or `threading.RLock()`
-in `setup()`, or move the call directly into the Python worker.
+If a pre-existing native lock makes a timed or unresolved call (e.g.
+`acquire(timeout=...)` or dynamically computed arguments) and exploration
+returns inconclusive, run with `pytest --frontrun-patch-locks` or
+`frontrun pytest ...`, or create the lock inside `setup()` with
+`threading.Lock()` / `threading.RLock()` so it is cooperative from the start.
 
 ### Pitfall 2 — Tracing installed packages
 

@@ -38,9 +38,13 @@ for pure-Python threading code:
 
    pytest test_counter.py
 
-For tests involving C-level I/O, use ``frontrun pytest test_counter.py``.
-The :ref:`pytest plugin guide <pytest-plugin>` explains when to enable startup
-patching and how to handle locks created before test collection.
+For pre-imported libraries or timed acquires on pre-existing locks, pass
+``pytest --frontrun-patch-locks`` to patch ``threading`` and ``queue`` before
+``conftest.py`` and test imports (and skip native-lock inspection overhead).
+For tests involving C-level I/O, run ``frontrun pytest test_counter.py``.
+Plain ``pytest`` emits a once-per-process
+:class:`~frontrun.FrontrunEnvironmentWarning` (a ``UserWarning`` subclass);
+see the :ref:`pytest plugin guide <pytest-plugin>` for full details.
 
 .. note::
 
