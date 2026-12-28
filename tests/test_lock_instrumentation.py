@@ -33,6 +33,7 @@ class Counter:
         self.value = 0
 
 
+@pytest.mark.usefixtures("zero_config_locks")
 def test_adapter_does_not_consume_random_schedule_entries():
     def execute(worker):
         schedule = []
@@ -71,6 +72,7 @@ def increment(s):
         s.value += 1
 
 
+@pytest.mark.usefixtures("zero_config_locks")
 @pytest.mark.parametrize("worker", [increment, explicit])
 def test_random_does_not_walk_shadow_stack_in_simple_loop(worker, monkeypatch):
     calls = 0
@@ -88,6 +90,7 @@ def test_random_does_not_walk_shadow_stack_in_simple_loop(worker, monkeypatch):
     assert calls < 20
 
 
+@pytest.mark.usefixtures("zero_config_locks")
 def test_random_still_intercepts_native_aliases_in_loops():
     import frontrun
 
@@ -104,6 +107,7 @@ def test_random_still_intercepts_native_aliases_in_loops():
     assert "timed acquisition" in result.inconclusive_reason
 
 
+@pytest.mark.usefixtures("zero_config_locks")
 def test_random_preserves_unrelated_star_calls():
     def worker(s):
         s.lock.acquire()
@@ -115,6 +119,40 @@ def test_random_preserves_unrelated_star_calls():
     s = run_with_schedule([0] * 500, CounterState, [worker], detect_io=False)
     assert s.value == 6
     assert not s.lock.locked()
+
+
+@pytest.mark.parametrize("strategy", ["random", "dpor"])
+def test_startup_patching_skips_native_lock_work_through_replay(strategy, monkeypatch):
+    import frontrun
+    from frontrun import _lock_calls, _opcode_observer, bytecode
+    from frontrun._cooperative import patch_locks, unpatch_locks
+
+    calls = set()
+
+    def track(module, name):
+        original = getattr(module, name)
+
+        def wrapper(*args, **kwargs):
+            calls.add(name)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, wrapper)
+
+    track(_lock_calls, "_adapt_code")
+    track(_opcode_observer, "_detect_raw_lock_op")
+    track(bytecode, "random_shadow_limit")
+    track(bytecode, "intercept_raw_lock_for_random")
+    track(BytecodeShuffler, "get_shadow_stack")
+    patch_locks()
+    try:
+        result = frontrun.explore(
+            Counter, [explicit], lambda s: s.value != 5, strategy=strategy, detect_io=False, reproduce_on_failure=2
+        )
+    finally:
+        unpatch_locks()
+    assert result.property_holds is False
+    assert result.reproduction_successes == 2
+    assert not calls
 
 
 def test_equal_bytecode_from_different_files_keeps_its_source():

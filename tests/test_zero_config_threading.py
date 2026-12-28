@@ -273,6 +273,7 @@ class TestPlainPythonAndPytestZeroConfig:
         assert "ENV_WARNING_FILTERABLE_OK" in strict_proc.stdout
 
 
+@pytest.mark.usefixtures("zero_config_locks")
 class TestOpcodeInterceptionOfRawCLocks:
     """Opcode-level cooperative handling of unpatched C _thread.lock and _thread.RLock."""
 

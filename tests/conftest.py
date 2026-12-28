@@ -23,6 +23,22 @@ def pytest_configure(config):
     )
 
 
+@pytest.fixture
+def zero_config_locks():
+    """Exercise the plain Python path even when the suite uses frontrun pytest."""
+    from frontrun._cooperative import is_patched, patch_locks, unpatch_locks
+
+    startup = is_patched()
+    if startup:
+        unpatch_locks()
+    try:
+        assert not is_patched()
+        yield
+    finally:
+        if startup:
+            patch_locks()
+
+
 @pytest.fixture(autouse=True)
 def _check_thread_cleanup(request):
     """Auto-used fixture that verifies all non-daemon threads are cleaned up after each test.

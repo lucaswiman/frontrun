@@ -12,6 +12,8 @@ import frontrun
 from frontrun import _real_threading as rt
 from frontrun.trace_markers import explore_marker_interleavings
 
+pytestmark = pytest.mark.usefixtures("zero_config_locks")
+
 
 class State:
     def __init__(self):

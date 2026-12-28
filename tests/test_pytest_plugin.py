@@ -1,12 +1,71 @@
 """Tests for the frontrun pytest plugin and lock-patching infrastructure."""
 
+import os
+import subprocess
+import sys
+import textwrap
 import threading
+
+import pytest
 
 from frontrun._cooperative import (
     CooperativeLock,
     patch_locks,
     unpatch_locks,
 )
+
+
+@pytest.mark.parametrize(
+    ("cli", "options", "patched", "fail_import"),
+    [
+        (False, "", False, False),
+        (False, "--frontrun-patch-locks", True, False),
+        (True, "", True, False),
+        (True, "--no-frontrun-patch-locks --frontrun-patch-locks", False, False),
+        (False, "--frontrun-patch-locks", True, True),
+    ],
+)
+def test_initial_conftest_locks_and_cleanup(tmp_path, cli, options, patched, fail_import):
+    env = os.environ.copy()
+    for key in ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "FRONTRUN_PRELOAD_LIB"):
+        env.pop(key, None)
+    env.update(FRONTRUN_ACTIVE=str(int(cli)), PYTEST_ADDOPTS=options)
+    (tmp_path / "conftest.py").write_text(
+        textwrap.dedent(f"""\
+            from threading import Lock, RLock
+            from queue import Queue
+            from frontrun._cooperative import CooperativeLock, CooperativeRLock, CooperativeQueue
+            for factory, expected in [(Lock, CooperativeLock), (RLock, CooperativeRLock), (Queue, CooperativeQueue)]:
+                assert (factory is expected) is {patched}
+            if {fail_import}:
+                raise RuntimeError("deliberate conftest failure")
+        """)
+    )
+    (tmp_path / "test_example.py").write_text(
+        textwrap.dedent(f"""\
+            import threading
+            from conftest import Lock
+            from frontrun._cooperative import _patch_count
+            assert threading.Lock is Lock
+            def test_patch_count():
+                assert _patch_count == {int(patched)}
+        """)
+    )
+    script = textwrap.dedent(f"""\
+        import _thread, pytest, threading
+        original = threading.Lock
+        allocate = _thread.allocate_lock
+        status = pytest.main(["-q"])
+        assert threading.Lock is original and _thread.allocate_lock is allocate
+        assert status == {4 if fail_import else 0}, status
+    """)
+    proc = subprocess.run(
+        [sys.executable, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=45
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    if fail_import:
+        assert "deliberate conftest failure" in proc.stderr
+
 
 # ---------------------------------------------------------------------------
 # patch_locks / unpatch_locks reference counting
@@ -70,8 +129,6 @@ class TestPytestUnconfigureTracksPatching:
     def test_env_var_change_does_not_prevent_unpatch(self):
         """If FRONTRUN_ACTIVE is cleared during a test session,
         pytest_unconfigure should still unpatch if pytest_configure patched."""
-        import os
-
         import frontrun._cooperative as _coop
         from frontrun.pytest_plugin import pytest_configure, pytest_unconfigure
 
