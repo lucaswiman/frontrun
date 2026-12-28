@@ -247,3 +247,26 @@ def test_unreached_marker_precludes_exhaustion():
     assert result.property_holds is False
     assert "Schedule incomplete" in result.explanation
     assert result.exhausted is False
+
+
+def timed_helper(s):
+    with s.lock:
+        s.got = s.lock.acquire(timeout=0.05)
+
+
+@pytest.mark.parametrize("helper", [computed, via_property, unpacked, timed_helper])
+@pytest.mark.parametrize("strategy", ["dpor", "random"])
+def test_unresolved_helper_lock_call_cannot_certify_or_invent_a_deadlock(helper, strategy):
+    """A helper outside the adapted worker may only have pre-opcode interception."""
+
+    def delegate(s):
+        helper(s)
+
+    options = {"max_attempts": 1, "seed": 0} if strategy == "random" else {"preemption_bound": None}
+    result = frontrun.explore(
+        State, [delegate], lambda s: True, strategy=strategy, detect_io=False, reproduce_on_failure=0, **options
+    )
+    assert result.property_holds is None, result
+    assert "lock" in result.inconclusive_reason
+    assert result.exhausted is False
+    assert result.counterexample is None
