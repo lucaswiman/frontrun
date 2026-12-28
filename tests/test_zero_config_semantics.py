@@ -57,7 +57,13 @@ def via_property(s):
         s.alias.release()
 
 
-@pytest.mark.parametrize("worker", [literal, computed, unpacked, via_property])
+def unbound(s):
+    if type(s.lock).acquire(s.lock, flag()):
+        s.got = True
+        type(s.lock).release(s.lock)
+
+
+@pytest.mark.parametrize("worker", [literal, computed, unpacked, via_property, unbound])
 def test_trylock_explores_both_outcomes(worker):
     s = State()
     with s.lock:
@@ -85,6 +91,22 @@ def test_trylock_explores_both_outcomes(worker):
     assert outcomes == {True, False}, result
     assert result.property_holds is False
     assert result.reproduction_successes == result.reproduction_attempts == 2
+
+
+def test_raw_method_identity_and_argument_side_effects():
+    def arguments(s):
+        s.work += 1
+        return {"blocking": False}
+
+    def worker(s):
+        s.owner = s.lock.acquire.__self__
+        if s.lock.acquire(**arguments(s)):
+            s.lock.release()
+
+    def invariant(s):
+        return s.owner is s.lock and s.work == 1
+
+    frontrun.explore(State, [worker], invariant, detect_io=False, reproduce_on_failure=0).assert_holds()
 
 
 @pytest.mark.parametrize("strategy", ["dpor", "random"])
