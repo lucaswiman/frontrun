@@ -53,7 +53,7 @@ def test_explore_sync_dpor_finds_race():
     )
     assert isinstance(result, InterleavingResult)
     # Counter with no locking has a race; DPOR must find it
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
 
 
@@ -124,7 +124,7 @@ def test_explore_sync_random_strategy():
         seed=42,
     )
     assert isinstance(result, InterleavingResult)
-    assert not result.property_holds
+    assert result.property_holds is False
 
 
 def test_explore_unknown_strategy_raises():
@@ -201,7 +201,7 @@ def test_explore_async_dpor_finds_race():
             strategy="dpor",
         )
     )
-    assert not result.property_holds
+    assert result.property_holds is False
 
 
 def test_explore_async_random_finds_race():
@@ -217,7 +217,7 @@ def test_explore_async_random_finds_race():
             seed=42,
         )
     )
-    assert not result.property_holds
+    assert result.property_holds is False
 
 
 def test_explore_routes_async_callable_instances_to_async():
@@ -245,7 +245,7 @@ def test_explore_routes_async_callable_instances_to_async():
     )
     assert inspect.iscoroutine(coro), "async callable instances must route to the async engine"
     result = asyncio.run(coro)
-    assert not result.property_holds
+    assert result.property_holds is False
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +263,7 @@ def test_count_shorthand_expands_workers():
     )
     assert isinstance(result, InterleavingResult)
     # Same as passing [Counter.increment, Counter.increment] — race exists
-    assert not result.property_holds
+    assert result.property_holds is False
 
 
 def test_count_shorthand_count_one():
@@ -348,7 +348,7 @@ def test_assertion_error_in_invariant_dpor():
         count=2,
         invariant=assert_invariant_with_message,
     )
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "AssertionError" in result.explanation
     assert "expected 2" in result.explanation
@@ -365,7 +365,7 @@ def test_assertion_error_in_invariant_random():
         max_attempts=200,
         seed=42,
     )
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "AssertionError" in result.explanation
 
@@ -386,7 +386,7 @@ def test_assertion_error_async_dpor():
             strategy="dpor",
         )
     )
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "AssertionError" in result.explanation
 
@@ -409,7 +409,7 @@ def test_assertion_error_async_random():
             seed=42,
         )
     )
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "AssertionError" in result.explanation
 
@@ -429,7 +429,7 @@ def test_explore_random_works():
         seed=42,
     )
     assert isinstance(result, InterleavingResult)
-    assert not result.property_holds
+    assert result.property_holds is False
 
 
 def test_explore_async_random_works():
@@ -444,7 +444,7 @@ def test_explore_async_random_works():
         )
     )
     assert isinstance(result, InterleavingResult)
-    assert not result.property_holds
+    assert result.property_holds is False
 
 
 # ---------------------------------------------------------------------------
@@ -690,7 +690,7 @@ def test_explore_accepts_explicitly_passed_defaults():
         detect_sql=False,
     )
     assert isinstance(result, InterleavingResult)
-    assert not result.property_holds
+    assert result.property_holds is False
 
 
 def test_explore_async_accepts_detect_sql():
@@ -737,7 +737,7 @@ def test_explore_mixed_sync_async_workers_fail_with_actionable_diagnosis():
             reproduce_on_failure=0,
         )
     )
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "mixes async and sync callables" in result.explanation
     assert "_sync_increment" in result.explanation
@@ -799,7 +799,7 @@ def test_tiny_positive_total_timeout_still_runs_one_execution() -> None:
     )
 
     assert result.num_explored == 1
-    assert not result.property_holds
+    assert result.property_holds is False
 
 
 def test_random_rejects_zero_attempts() -> None:

@@ -103,7 +103,7 @@ def main() -> None:
     socket_path = os.environ["FRONTRUN_XPROC_SOCKET"]
     worker_id = int(os.environ["FRONTRUN_XPROC_WORKER_ID"])
     target = os.environ["FRONTRUN_XPROC_TARGET"]
-    args = tuple(json.loads(os.environ.get("FRONTRUN_XPROC_ARGS", "[]")))
+    raw_args = os.environ.get("FRONTRUN_XPROC_ARGS", "[]")
     reuse = os.environ.get("FRONTRUN_XPROC_REUSE") == "1"
 
     fn: object | None = None
@@ -115,6 +115,9 @@ def main() -> None:
         # scheduler context as the target call itself.
         if fn is None:
             fn = _resolve_target(target)
+        # Re-decode JSON args per iteration so mutations in one iteration of a
+        # reused worker cannot leak into subsequent iterations.
+        args = tuple(json.loads(raw_args))
         result = fn(*args)  # type: ignore[operator]
         _reject_deferred_worker_result(result, repr(target))
 

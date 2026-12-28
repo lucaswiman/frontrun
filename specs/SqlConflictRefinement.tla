@@ -27,10 +27,9 @@
  {params_resolved, params_unresolved}.
  ***************************************************************************)
 
-EXTENDS Integers, Sequences, FiniteSets, TLC
+EXTENDS Integers, FiniteSets, TLC
 
 CONSTANTS
-    Threads,       \* e.g. {1, 2}
     Tables,        \* e.g. {"accounts", "users"}
     PKValues,      \* e.g. {1, 2}  (primary key values for row-level)
     StmtTypes      \* e.g. {"SELECT", "INSERT", "UPDATE", "DELETE"}
@@ -69,8 +68,8 @@ ValidOps == { o \in SqlOps :
 (* --------------------------------------------------------------------------
    Access Kind Classification
    --------------------------------------------------------------------------
-   Maps SQL statement type to (read_tables, write_tables) exactly as
-   Algorithm 1 in SQL_CONFLICT.md does.
+   Maps SQL statement type to (read_tables, write_tables) matching
+   frontrun/_sql_parsing.py:
    - SELECT: reads target table
    - INSERT: writes target table
    - UPDATE: reads AND writes target table (WHERE clause scans rows)
@@ -182,7 +181,7 @@ Check ==
 
 Next == Check
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Spec == Init /\ [][Next]_vars
 
 (* --------------------------------------------------------------------------
    INVARIANTS — The Properties We Verify
@@ -201,9 +200,25 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 \* This is trivially true by construction, but the model checker verifies
 \* there's no edge case in the AccessKinds logic.
 
+\* Independent ground-truth SQL semantics (distinct from ReadsTable/WritesTable
+\* under test so mutating WritesTable or RowConflict cannot pass vacuously).
+GroundTruthWrites(op) ==
+    op.stmt_type \in {"INSERT", "UPDATE", "DELETE"}
+
+GroundTruthTableConflict(op1, op2) ==
+    op1.table = op2.table /\ (GroundTruthWrites(op1) \/ GroundTruthWrites(op2))
+
+\* Ground-truth row conflict: same table, at least one real write, AND either
+\* a full-table scan (pk = 0, whether resolved or unresolved) or matching PK.
+GroundTruthRowConflict(op1, op2) ==
+    /\ GroundTruthTableConflict(op1, op2)
+    /\ (op1.pk = 0 \/ op2.pk = 0 \/ op1.pk = op2.pk)
+
 TableLevelSoundness ==
-    (SameTable(op1, op2) /\ AtLeastOneWrite(op1, op2) /\ op1.parsed /\ op2.parsed)
-    => TableConflict(op1, op2)
+    GroundTruthTableConflict(op1, op2) => TableConflict(op1, op2)
+
+RowLevelSoundness ==
+    GroundTruthRowConflict(op1, op2) => RowConflict(op1, op2)
 
 \* INVARIANT 2: Table-level is a refinement of endpoint-level.
 \*
@@ -270,13 +285,11 @@ DifferentRowsIndependent ==
 
 \* INVARIANT 10: Suppression correctness.
 \*
-\* The suppression flag (_sql_suppress) is set iff parsing succeeded AND
-\* at least one table was found.  Endpoint reports are skipped only when
-\* suppression is active.  This means: if suppression is active, SQL-level
-\* MUST have reported something (at least one table).
-\*
-\* Model this as: parsed=TRUE implies AccessKinds is non-empty for all
-\* statement types in our classification.
+\* Endpoint I/O suppression is active for parsed SQL statements (which report
+\* table/row accesses plus a __database__ read intent) and for opaque/unparsed
+\* statements (which report a conservative __database__ write; see
+\* SuppressionSafety.tla). For parsed operations in this refinement model,
+\* AccessKinds must be non-empty.
 
 SuppressionCorrectness ==
     op1.parsed => (AccessKinds(op1) /= {})
@@ -305,10 +318,14 @@ ConflictSymmetry ==
 \* where resolution fails (e.g., unsupported paramstyle) are handled
 \* conservatively — DPOR will explore the interleaving.
 
+\* INVARIANT 12: Unresolved parameters and resolved full scans (pk=0) are conservative.
+FullScanFallback ==
+    (GroundTruthTableConflict(op1, op2) /\ (op1.pk = 0 \/ op2.pk = 0))
+    => RowConflict(op1, op2)
+
 UnresolvedParamsFallback ==
-    (op1.parsed /\ op2.parsed
-     /\ (~op1.param_resolved \/ ~op2.param_resolved)
-     /\ SameTable(op1, op2) /\ AtLeastOneWrite(op1, op2))
+    (GroundTruthTableConflict(op1, op2)
+     /\ (~op1.param_resolved \/ ~op2.param_resolved))
     => RowConflict(op1, op2)
 
 \* INVARIANT 13: Resolved parameters enable row-level precision.
@@ -332,6 +349,7 @@ ResolvedParamsEnableRowLevel ==
 
 AllInvariants ==
     /\ TableLevelSoundness
+    /\ RowLevelSoundness
     /\ TableRefinesEndpoint
     /\ RowRefinesTable
     /\ RowRefinesEndpoint
@@ -342,6 +360,7 @@ AllInvariants ==
     /\ DifferentRowsIndependent
     /\ SuppressionCorrectness
     /\ ConflictSymmetry
+    /\ FullScanFallback
     /\ UnresolvedParamsFallback
     /\ ResolvedParamsEnableRowLevel
 

@@ -8,7 +8,10 @@ sent to a database.
 
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Iterator
+from decimal import Decimal
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -26,8 +29,21 @@ def _python_to_sql_literal(value: Any) -> str:
         return "NULL"
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
-    if isinstance(value, (int, float)):
+    if isinstance(value, int):
         return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite float cannot be formatted as SQL literal: {value!r}")
+        return str(value)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"non-finite Decimal cannot be formatted as SQL literal: {value!r}")
+        norm = value.normalize()
+        if norm == 0:
+            return "0"
+        if norm == norm.to_integral_value():
+            return str(int(norm))
+        return format(norm, "f")
     if isinstance(value, (bytes, bytearray, memoryview)):
         return f"X'{bytes(value).hex()}'"
     # Default: string literal (double internal quotes)
@@ -44,9 +60,10 @@ def _python_to_sql_literal(value: Any) -> str:
 _RE_QMARK = re.compile(r"\?")
 _RE_NUMERIC = re.compile(r"(?<!:):(\d+)")
 _RE_NAMED = re.compile(r"(?<!:):([A-Za-z_]\w*)")
-_RE_FORMAT = re.compile(r"(?<!%)%s")
-_RE_PYFORMAT = re.compile(r"(?<!%)%\(([^)]+)\)s")
+_RE_FORMAT = re.compile(r"%%|%s")
+_RE_PYFORMAT = re.compile(r"%%|%\(([^)]+)\)s")
 _RE_DOLLAR = re.compile(r"\$(\d+)")
+_RE_DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z_]\w*)?\$")
 
 
 # ---------------------------------------------------------------------------
@@ -55,45 +72,128 @@ _RE_DOLLAR = re.compile(r"\$(\d+)")
 
 
 def _split_literal_segments(sql: str) -> list[tuple[str, bool]]:
-    """Split *sql* into ``(text, is_literal)`` segments.
+    """Split *sql* into ``(text, is_protected)`` segments.
 
-    Single-quoted string literals (with ``''`` escape) are tagged
-    ``is_literal=True`` so that placeholder substitution can skip them: a
-    ``?`` or ``%s`` inside a string literal is data, not a placeholder
-    (finding 7).  Everything outside a literal is tagged ``is_literal=False``.
+    Segments tagged ``is_protected=True`` are skipped by placeholder
+    substitution and rewrite passes:
+    - Single-quoted string literals (handling ``''``, ``E'...'``, and MySQL ``\\'`` / ``\\\\`` escapes)
+    - Double-quoted and backtick-quoted identifiers (``""`` / ```` `` ```` escapes)
+    - SQL Server bracket-quoted identifiers (``[...]`` with ``]]`` escapes)
+    - Dollar-quoted strings (``$$...$$``, ``$tag$...$tag$``)
+    - Line comments (``-- ...\\n``) and block comments (``/* ... */``)
+
+    Everything outside those constructs is tagged ``is_protected=False``.
     """
     segments: list[tuple[str, bool]] = []
     i = 0
     n = len(sql)
     start = 0
-    in_literal = False
+
+    def _flush_plain(end: int) -> None:
+        if end > start:
+            segments.append((sql[start:end], False))
+
     while i < n:
         ch = sql[i]
-        if not in_literal:
-            if ch == "'":
-                # Flush the non-literal run, then start a literal at the quote.
-                if i > start:
-                    segments.append((sql[start:i], False))
-                start = i
-                in_literal = True
+
+        # Line comment: -- ... \n
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            _flush_plain(i)
+            seg_start = i
+            nl = sql.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            segments.append((sql[seg_start:i], True))
+            start = i
+            continue
+
+        # Block comment: /* ... */
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            _flush_plain(i)
+            seg_start = i
+            end_comment = sql.find("*/", i + 2)
+            i = n if end_comment < 0 else end_comment + 2
+            segments.append((sql[seg_start:i], True))
+            start = i
+            continue
+
+        # Single-quoted string literal (optionally PostgreSQL E'...')
+        if ch == "'":
+            _flush_plain(i)
+            seg_start = i
+            allow_backslash = (
+                i > 0 and sql[i - 1] in ("E", "e") and (i == 1 or not (sql[i - 2].isalnum() or sql[i - 2] == "_"))
+            )
             i += 1
-        else:
-            if ch == "'":
-                # ``''`` is an escaped quote inside the literal, not a close.
-                if i + 1 < n and sql[i + 1] == "'":
+            while i < n:
+                c = sql[i]
+                if c == "\\" and i + 1 < n and (allow_backslash or sql[i + 1] in ("'", "\\")):
                     i += 2
                     continue
-                # Closing quote: emit the literal (including both quotes).
+                if c == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
                 i += 1
-                segments.append((sql[start:i], True))
+            segments.append((sql[seg_start:i], True))
+            start = i
+            continue
+
+        # Double-quoted or backtick-quoted identifier
+        if ch in ('"', "`"):
+            _flush_plain(i)
+            seg_start = i
+            quote = ch
+            i += 1
+            while i < n:
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            segments.append((sql[seg_start:i], True))
+            start = i
+            continue
+
+        # SQL Server bracket-quoted identifier: [...] (]] escapes ]).
+        # Skip when immediately preceded by an identifier char or closing bracket/paren
+        # so PostgreSQL ARRAY[?, ?] and arr[?] remain eligible for parameter resolution.
+        if ch == "[" and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] in ("_", ")", "]"))):
+            _flush_plain(i)
+            seg_start = i
+            i += 1
+            while i < n:
+                if sql[i] == "]":
+                    if i + 1 < n and sql[i + 1] == "]":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            segments.append((sql[seg_start:i], True))
+            start = i
+            continue
+
+        # PostgreSQL dollar-quoted string: $$...$$ or $tag$...$tag$
+        if ch == "$":
+            m = _RE_DOLLAR_QUOTE.match(sql, i)
+            if m is not None:
+                tag = m.group(0)
+                _flush_plain(i)
+                seg_start = i
+                end_tag = sql.find(tag, m.end())
+                i = n if end_tag < 0 else end_tag + len(tag)
+                segments.append((sql[seg_start:i], True))
                 start = i
-                in_literal = False
-            else:
-                i += 1
+                continue
+
+        i += 1
+
     if start < n:
-        # Trailing run; an unterminated literal is still treated as a literal
-        # so we never substitute inside a half-open string.
-        segments.append((sql[start:n], in_literal))
+        segments.append((sql[start:n], False))
     return segments
 
 
@@ -125,7 +225,7 @@ def resolve_parameters(sql: str, parameters: Any, paramstyle: str) -> str:
     Supports all five PEP 249 paramstyles plus '$1' style.
     Returns the original SQL unchanged if resolution fails.
     """
-    if parameters is None:
+    if parameters is None or isinstance(parameters, Iterator):
         return sql
     try:
         if paramstyle == "qmark":
@@ -157,6 +257,8 @@ def _resolve_positional(sql: str, parameters: Any, pattern: re.Pattern[str]) -> 
 
     def replacer(m: re.Match[str]) -> str:
         nonlocal idx
+        if m.group(0) == "%%":
+            return "%%"
         if idx >= len(params):
             return m.group(0)  # more placeholders than params → leave as-is
         val = _python_to_sql_literal(params[idx])
@@ -184,6 +286,8 @@ def _resolve_named(sql: str, parameters: Any, pattern: re.Pattern[str] = _RE_NAM
     params = dict(parameters)
 
     def replacer(m: re.Match[str]) -> str:
+        if m.group(0) == "%%":
+            return "%%"
         return _python_to_sql_literal(params[m.group(1)])
 
     return _sub_outside_literals(pattern, replacer, sql)

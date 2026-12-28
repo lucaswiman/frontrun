@@ -43,7 +43,7 @@ def test_process_execution_finds_lost_update(tmp_path) -> None:
         invariant=invariant,
         execution="process",
     )
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.counterexample is not None
     assert result.failure_kind == "invariant"
     assert "lost update: counter is" in (result.explanation or ""), result.explanation
@@ -73,7 +73,7 @@ def test_process_execution_reuse_finds_lost_update(tmp_path) -> None:
         execution="process",
         reuse_workers=True,
     )
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.counterexample is not None
 
 
@@ -126,7 +126,7 @@ def test_process_execution_accepts_closure_workers(tmp_path) -> None:
         invariant=lambda state: xproc_demo_counter.read(state) == 2,
         execution="process",
     )
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.counterexample is not None
 
 

@@ -26,8 +26,9 @@ Example usage:
     ```
 """
 
+import inspect
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from frontrun._certificate import PassEvidence, certify_pass
@@ -166,6 +167,7 @@ class _ThreadTraceExecutor:
             timeout_message=lambda alive: (
                 "Threads did not complete within timeout: " + ", ".join(t.name for t in alive)
             ),
+            marker_registry=self.marker_registry,
         )
 
     def reset(self):
@@ -206,6 +208,7 @@ class TraceExecutor:
         self.schedule = schedule
         self.deadlock_timeout = deadlock_timeout
         self._mode: str | None = None
+        self._ran = False
         self._sync = _ThreadTraceExecutor(schedule, deadlock_timeout=deadlock_timeout)
         self._async: Any | None = None
 
@@ -227,9 +230,12 @@ class TraceExecutor:
             if not callable(fn):
                 raise TypeError(f"TraceExecutor.run(): value for {name!r} must be callable, got {type(fn).__name__!r}.")
 
+        if self._ran:
+            raise RuntimeError("TraceExecutor has already run; call reset() or create a new TraceExecutor.")
         if self._mode == "async":
             raise TypeError("TraceExecutor is already running in async mode; cannot switch to sync dict form.")
         self._mode = "sync"
+        self._ran = True
 
         for name, fn in tasks.items():
             self._sync.run(name, fn)
@@ -250,14 +256,54 @@ class TraceExecutor:
             timeout: Total wait timeout in seconds.
         """
         if any_async(tasks.values()):
+            if self._ran:
+                raise RuntimeError("TraceExecutor has already run; call reset() or create a new TraceExecutor.")
             if self._mode == "sync":
                 raise TypeError("TraceExecutor is already running in sync mode")
-            self._mode = "async"
+            for name, fn in tasks.items():
+                if not callable(fn):
+                    raise TypeError(
+                        f"TraceExecutor.run(): value for {name!r} must be callable, got {type(fn).__name__!r}."
+                    )
+            wrapped_async: dict[str, Callable[..., Any]] = {}
+            for name, fn in tasks.items():
+                if _is_async_callable(fn):
+                    wrapped_async[name] = fn
+                else:
+
+                    async def _require_coro(_fn: Callable[..., Any] = fn, _name: str = name) -> Any:
+                        res = _fn()
+                        if not inspect.isawaitable(res):
+                            raise TypeError(
+                                f"TraceExecutor.run(): task {_name!r} returned {type(res).__name__}, not an awaitable; "
+                                "cannot mix sync and async callables in the same TraceExecutor.run() call"
+                            )
+                        return await res
+
+                    wrapped_async[name] = _require_coro
             if self._async is None:
                 from frontrun.async_trace_markers import AsyncTraceExecutor
 
-                self._async = AsyncTraceExecutor(self.schedule, deadlock_timeout=self.deadlock_timeout)
-            self._async.run(tasks, timeout=_DEFAULT_ASYNC_TIMEOUT if timeout is None else timeout)
+                class _TrackedAsyncTraceExecutor(AsyncTraceExecutor):
+                    def __init__(self, schedule: Schedule, *, deadlock_timeout: float = 5.0) -> None:
+                        super().__init__(schedule, deadlock_timeout=deadlock_timeout)
+                        self.threads: list[threading.Thread] = []
+                        self._threads_lock = threading.Lock()
+
+                    def _thread_wrapper(self, execution_name: str, task_fn: Any) -> None:
+                        current = threading.current_thread()
+                        with self._threads_lock:
+                            self.threads.append(current)
+                        super()._thread_wrapper(execution_name, task_fn)
+
+                    def reset(self) -> None:
+                        super().reset()
+                        self.threads = []
+
+                self._async = _TrackedAsyncTraceExecutor(self.schedule, deadlock_timeout=self.deadlock_timeout)
+            self._mode = "async"
+            self._ran = True
+            self._async.run(wrapped_async, timeout=_DEFAULT_ASYNC_TIMEOUT if timeout is None else timeout)
             return
 
         # All values are sync callables → use the sync dict form.
@@ -270,24 +316,33 @@ class TraceExecutor:
 
     def reset(self) -> None:
         self._mode = None
+        self._ran = False
         self._sync.reset()
         if self._async is not None:
             self._async.reset()
 
     @property
     def threads(self) -> list[threading.Thread]:
+        if self._mode == "async" and self._async is not None:
+            return self._async.threads
         return self._sync.threads
 
     @property
     def thread_errors(self) -> dict[str, BaseException]:
+        if self._mode == "async" and self._async is not None:
+            return self._async.task_errors
         return self._sync.thread_errors
 
     @property
     def coordinator(self) -> ThreadCoordinator:
+        if self._mode == "async" and self._async is not None:
+            return self._async.coordinator
         return self._sync.coordinator
 
     @property
     def marker_registry(self) -> MarkerRegistry:
+        if self._mode == "async" and self._async is not None:
+            return self._async.marker_registry
         return self._sync.marker_registry
 
     @property
@@ -429,6 +484,53 @@ def marker_schedule_strategy(
     return gen()
 
 
+def _iter_marker_schedules(
+    threads: dict[str, list[str]],
+) -> Iterator[Schedule]:
+    """Lazily yield ALL valid interleavings of thread markers (iterative DFS)."""
+    thread_items = sorted(threads.items())  # deterministic order
+    names = [name for name, _ in thread_items]
+    markers_by_thread = [list(markers) for _, markers in thread_items]
+    lengths = [len(m) for m in markers_by_thread]
+    total_steps = sum(lengths)
+    if total_steps == 0:
+        yield Schedule([])
+        return
+
+    indices = [0] * len(names)
+    path: list[Step] = []
+    chosen: list[int] = []
+    stack: list[int] = [0]
+
+    while stack:
+        if len(chosen) == total_steps:
+            yield Schedule(list(path))
+            last_tid = chosen.pop()
+            path.pop()
+            indices[last_tid] -= 1
+            stack.pop()
+            continue
+
+        ti = stack[-1]
+        while ti < len(names) and indices[ti] >= lengths[ti]:
+            ti += 1
+
+        if ti >= len(names):
+            stack.pop()
+            if chosen:
+                last_tid = chosen.pop()
+                path.pop()
+                indices[last_tid] -= 1
+            continue
+
+        stack[-1] = ti + 1
+        marker = markers_by_thread[ti][indices[ti]]
+        indices[ti] += 1
+        chosen.append(ti)
+        path.append(Step(names[ti], marker))
+        stack.append(0)
+
+
 def all_marker_schedules(
     threads: dict[str, list[str]],
 ) -> list[Schedule]:
@@ -456,30 +558,7 @@ def all_marker_schedules(
         )
         assert len(schedules) == 6  # C(4,2)
     """
-    thread_items = sorted(threads.items())  # deterministic order
-    schedules: list[Schedule] = []
-
-    def _recurse(
-        remaining: dict[str, list[str]],
-        path: list[Step],
-    ) -> None:
-        available = [name for name, markers in remaining.items() if markers]
-        if not available:
-            schedules.append(Schedule(list(path)))
-            return
-
-        for name in available:
-            marker = remaining[name][0]
-            # Pop first marker, recurse, restore
-            remaining[name] = remaining[name][1:]
-            path.append(Step(name, marker))
-            _recurse(remaining, path)
-            path.pop()
-            remaining[name] = [marker, *remaining[name]]
-
-    initial = {name: list(markers) for name, markers in thread_items}
-    _recurse(initial, [])
-    return schedules
+    return list(_iter_marker_schedules(threads))
 
 
 def explore_marker_interleavings(
@@ -518,8 +597,9 @@ def explore_marker_interleavings(
         field is a :class:`Schedule` (not a list of ints) when a violation is
         found.
     """
+    if not threads:
+        raise ValueError("explore_marker_interleavings() requires at least one thread")
     marker_decl = {name: markers for name, (_, markers) in threads.items()}
-    schedules = all_marker_schedules(marker_decl)
 
     num_explored = 0
     failures: list[tuple[int, Schedule]] = []
@@ -527,7 +607,7 @@ def explore_marker_interleavings(
     # Pass-certificate evidence: each worker's body entered at least once.
     workers_entered = dict.fromkeys(threads, False)
 
-    for i, schedule in enumerate(schedules):
+    for i, schedule in enumerate(_iter_marker_schedules(marker_decl)):
         state = _call_sync_setup(setup)
         executor = TraceExecutor(schedule, deadlock_timeout=deadlock_timeout)
 
@@ -542,29 +622,48 @@ def explore_marker_interleavings(
 
         try:
             executor.run(runners, timeout=timeout)
-            if executor.coordinator.current_step < len(schedule.steps) and not executor.coordinator.completed:
-                remaining = schedule.steps[executor.coordinator.current_step :]
-                step_strs = [f"Step({s.execution_name!r}, {s.marker_name!r})" for s in remaining]
-                raise TimeoutError(
-                    f"Schedule incomplete: {len(remaining)} step(s) were never reached: {', '.join(step_strs)}"
-                )
         except TimeoutError as exc:
-            # An unexecuted schedule proves nothing. Surface it as a failing
-            # exploration instead of claiming exhaustive marker coverage.
-            num_explored += 1
+            # All workers exited cleanly but a declared marker was never reached:
+            # treat as a genuine schedule failure rather than a live-thread timeout.
+            if str(exc).startswith("Schedule incomplete:") and all(not t.is_alive() for t in executor.threads):
+                num_explored += 1
+                explanation = f"TimeoutError: {exc}"
+                if first_explanation is None:
+                    first_explanation = explanation
+                failures.append((i, schedule))
+                if stop_on_first:
+                    return InterleavingResult(
+                        property_holds=False,
+                        counterexample=schedule,
+                        num_explored=num_explored,
+                        unique_interleavings=num_explored,
+                        failures=failures,  # type: ignore[arg-type]
+                        explanation=explanation,
+                    )
+                continue
+            # A timed-out schedule proves neither a pass nor a counterexample,
+            # and surviving Python threads cannot be killed safely. Stop
+            # immediately rather than launching more schedules over live
+            # workers; preserve an earlier verified counterexample if one ran.
             explanation = f"TimeoutError: {exc}"
-            if first_explanation is None:
-                first_explanation = explanation
-            failures.append((i, schedule))
-            if stop_on_first:
+            if failures:
                 return InterleavingResult(
                     property_holds=False,
-                    counterexample=schedule,
+                    counterexample=failures[0][1],
                     num_explored=num_explored,
                     unique_interleavings=num_explored,
-                    explanation=explanation,
+                    failures=failures,  # type: ignore[arg-type]
+                    explanation=first_explanation,
+                    exhausted=False,
                 )
-            continue
+            return InterleavingResult(
+                property_holds=None,
+                num_explored=num_explored,
+                unique_interleavings=num_explored,
+                explanation=explanation,
+                exhausted=False,
+                inconclusive_reason=explanation,
+            )
         except Exception as exc:
             # Thread exceptions are violations, just like failed invariants.
             num_explored += 1
@@ -578,6 +677,29 @@ def explore_marker_interleavings(
                     counterexample=schedule,
                     num_explored=num_explored,
                     unique_interleavings=num_explored,
+                    failures=failures,  # type: ignore[arg-type]
+                    explanation=explanation,
+                )
+            continue
+
+        if executor.coordinator.current_step < len(schedule.steps) and not executor.coordinator.completed:
+            remaining = schedule.steps[executor.coordinator.current_step :]
+            step_strs = [f"Step({s.execution_name!r}, {s.marker_name!r})" for s in remaining]
+            num_explored += 1
+            explanation = (
+                f"TimeoutError: Schedule incomplete: {len(remaining)} step(s) were never reached: "
+                f"{', '.join(step_strs)}"
+            )
+            if first_explanation is None:
+                first_explanation = explanation
+            failures.append((i, schedule))
+            if stop_on_first:
+                return InterleavingResult(
+                    property_holds=False,
+                    counterexample=schedule,
+                    num_explored=num_explored,
+                    unique_interleavings=num_explored,
+                    failures=failures,  # type: ignore[arg-type]
                     explanation=explanation,
                 )
             continue
@@ -600,6 +722,7 @@ def explore_marker_interleavings(
                     counterexample=schedule,
                     num_explored=num_explored,
                     unique_interleavings=num_explored,
+                    failures=failures,  # type: ignore[arg-type]
                     explanation=explanation,
                 )
 

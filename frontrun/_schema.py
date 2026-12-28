@@ -37,23 +37,36 @@ class ForeignKey:
     table: str  # The child table (referencing)
     column: str  # The child column
     ref_table: str  # The parent table (referenced)
-    ref_column: str  # The parent column
+    ref_column: str | None  # The parent column (None if implicit PK in SQLite)
 
 
 @dataclass
 class Schema:
-    """Registry of database schema information."""
+    """Registry of database schema information (case-normalized)."""
 
-    # Map from child_table -> list[ForeignKey]
+    # Map from lowercase child_table -> list[ForeignKey]
     _fks: dict[str, list[ForeignKey]] = field(default_factory=dict)
+    # Reverse map from lowercase parent_table -> list[ForeignKey]
+    _referencing_fks: dict[str, list[ForeignKey]] = field(default_factory=dict)
 
     def add_foreign_key(self, fk: ForeignKey) -> None:
-        """Register a foreign key constraint."""
-        self._fks.setdefault(fk.table, []).append(fk)
+        """Register a foreign key constraint (normalizing identifier case)."""
+        norm = ForeignKey(
+            table=fk.table.lower(),
+            column=fk.column.lower(),
+            ref_table=fk.ref_table.lower(),
+            ref_column=fk.ref_column.lower() if fk.ref_column is not None else None,
+        )
+        self._fks.setdefault(norm.table, []).append(norm)
+        self._referencing_fks.setdefault(norm.ref_table, []).append(norm)
 
     def get_fks(self, table: str) -> list[ForeignKey]:
         """Get all foreign keys where the given table is the child."""
-        return list(self._fks.get(table, []))
+        return list(self._fks.get(table.lower(), []))
+
+    def get_referencing_fks(self, table: str) -> list[ForeignKey]:
+        """Get all foreign keys where the given table is the referenced parent."""
+        return list(self._referencing_fks.get(table.lower(), []))
 
     def get_referenced_tables(self, table: str) -> set[str]:
         """Get set of tables referenced by this table via FKs."""
@@ -109,37 +122,41 @@ def _introspect_sqlite(conn: Any) -> Schema:
     schema = Schema()
     cur = conn.cursor()
     try:
-        # Get all user tables
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        # Get all user tables (escape '_' so user tables like 'sqlitejobs' are kept)
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'")
         tables: list[str] = [row[0] for row in cur.fetchall()]
 
         for table in tables:
-            cur.execute(f"PRAGMA foreign_key_list({table})")  # noqa: S608
+            quoted = table.replace('"', '""')
+            cur.execute(f'PRAGMA foreign_key_list("{quoted}")')  # noqa: S608
             for row in cur.fetchall():
                 # PRAGMA foreign_key_list columns: id, seq, table, from, to, ...
                 ref_table: str = row[2]
                 from_col: str = row[3]
-                to_col: str = row[4]
+                to_col: str | None = row[4]
                 schema.add_foreign_key(ForeignKey(table=table, column=from_col, ref_table=ref_table, ref_column=to_col))
     finally:
         cur.close()
     return schema
 
 
+# Query pg_constraint + pg_attribute paired by ordinal position so composite
+# foreign keys produce exact 1-to-1 column mappings rather than a Cartesian product.
 _PG_FK_QUERY = """\
 SELECT
-    kcu.table_name,
-    kcu.column_name,
-    ccu.table_name  AS ref_table,
-    ccu.column_name AS ref_column
-FROM information_schema.key_column_usage kcu
-JOIN information_schema.referential_constraints rc
-    ON  kcu.constraint_name   = rc.constraint_name
-    AND kcu.constraint_schema = rc.constraint_schema
-JOIN information_schema.constraint_column_usage ccu
-    ON  rc.unique_constraint_name   = ccu.constraint_name
-    AND rc.unique_constraint_schema = ccu.constraint_schema
-WHERE kcu.table_schema = %s
+    child_cls.relname  AS table_name,
+    child_att.attname  AS column_name,
+    parent_cls.relname AS ref_table,
+    parent_att.attname AS ref_column
+FROM pg_constraint c
+JOIN pg_class child_cls      ON child_cls.oid  = c.conrelid
+JOIN pg_namespace child_ns   ON child_ns.oid   = child_cls.relnamespace
+JOIN pg_class parent_cls     ON parent_cls.oid = c.confrelid
+CROSS JOIN LATERAL unnest(c.conkey, c.confkey) AS cols(child_attnum, parent_attnum)
+JOIN pg_attribute child_att  ON child_att.attrelid  = c.conrelid  AND child_att.attnum  = cols.child_attnum
+JOIN pg_attribute parent_att ON parent_att.attrelid = c.confrelid AND parent_att.attnum = cols.parent_attnum
+WHERE c.contype = 'f'
+    AND child_ns.nspname = %s
 """
 
 _MYSQL_FK_QUERY = """\

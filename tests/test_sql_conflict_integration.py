@@ -780,4 +780,4 @@ class TestTableNameCaseFolding:
             detect_io=True,
             max_executions=200,
         )
-        assert not result.property_holds, "DPOR missed the lost update across case-variant table names"
+        assert result.property_holds is False, "DPOR missed the lost update across case-variant table names"

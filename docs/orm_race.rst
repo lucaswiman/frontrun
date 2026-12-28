@@ -332,5 +332,9 @@ Running the example yourself
    # Create the test database (if it doesn't exist)
    createdb frontrun_test
 
+   # Note: examples/orm_race.py honors DATABASE_URL when set, but refuses to
+   # drop/recreate tables unless the database name contains "test" (or
+   # FRONTRUN_ALLOW_DESTRUCTIVE_DB=1 is explicitly set).
+
    # Run via the frontrun CLI for C-level I/O interception
    frontrun .venv-3.11/bin/python examples/orm_race.py

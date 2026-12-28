@@ -22,15 +22,23 @@ from __future__ import annotations
 
 import os
 import platform
+import re
+import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from typing import Any
 
 # Environment variable that signals frontrun is active
 FRONTRUN_ACTIVE_ENV = "FRONTRUN_ACTIVE"
 
 # Environment variable pointing to the preload library path
 FRONTRUN_PRELOAD_LIB_ENV = "FRONTRUN_PRELOAD_LIB"
+
+# Saved reference so tests that still monkeypatch subprocess.run keep working
+# while normal invocations use Popen for SIGTERM/SIGHUP forwarding.
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 
 def _find_preload_library() -> Path | None:
@@ -45,8 +53,12 @@ def _find_preload_library() -> Path | None:
     env_path = os.environ.get(FRONTRUN_PRELOAD_LIB_ENV)
     if env_path:
         p = Path(env_path)
-        if p.exists():
+        if p.is_file():
             return p
+        print(
+            f"frontrun: warning: {FRONTRUN_PRELOAD_LIB_ENV}={env_path!r} does not exist; falling back to default search",
+            file=sys.stderr,
+        )
 
     system = platform.system()
     if system == "Darwin":
@@ -57,7 +69,7 @@ def _find_preload_library() -> Path | None:
     # 2. Next to this file (installed or copied by build)
     here = Path(__file__).resolve().parent
     candidate = here / lib_name
-    if candidate.exists():
+    if candidate.is_file():
         return candidate
 
     # 3. In the crates/io build directory (development layout)
@@ -69,7 +81,7 @@ def _find_preload_library() -> Path | None:
         project_root / "target" / "debug",
     ]:
         candidate = build_dir / lib_name
-        if candidate.exists():
+        if candidate.is_file():
             return candidate
 
     return None
@@ -82,36 +94,36 @@ def _build_env(preload_lib: Path | None) -> dict[str, str]:
 
     # Add the directory of the current Python executable (venv's bin) to PATH
     # so that commands like 'pytest' resolve to the same venv
-    venv_bin = Path(sys.executable).parent
+    venv_bin = str(Path(sys.executable).parent)
     existing_path = env.get("PATH", "")
     if existing_path:
-        env["PATH"] = f"{venv_bin}:{existing_path}"
+        path_parts = existing_path.split(os.pathsep)
+        if not path_parts or path_parts[0] != venv_bin:
+            remaining = [p for p in path_parts if p != venv_bin]
+            env["PATH"] = os.pathsep.join([venv_bin, *remaining])
     else:
-        env["PATH"] = str(venv_bin)
+        env["PATH"] = venv_bin
 
     if preload_lib is not None:
         lib_str = str(preload_lib)
         env[FRONTRUN_PRELOAD_LIB_ENV] = lib_str
 
         system = platform.system()
-        if system == "Darwin":
-            existing = env.get("DYLD_INSERT_LIBRARIES", "")
-            if existing:
-                env["DYLD_INSERT_LIBRARIES"] = f"{lib_str}:{existing}"
-            else:
-                env["DYLD_INSERT_LIBRARIES"] = lib_str
+        preload_var = "DYLD_INSERT_LIBRARIES" if system == "Darwin" else "LD_PRELOAD"
+        existing = env.get(preload_var, "")
+        if existing:
+            raw_entries = existing.split(":") if system == "Darwin" else re.split(r"[:\s]+", existing)
+            entries = [e for e in raw_entries if e and e != lib_str]
+            env[preload_var] = ":".join([lib_str, *entries])
         else:
-            # Linux and other ELF-based systems
-            existing = env.get("LD_PRELOAD", "")
-            if existing:
-                env["LD_PRELOAD"] = f"{lib_str}:{existing}"
-            else:
-                env["LD_PRELOAD"] = lib_str
+            env[preload_var] = lib_str
+    else:
+        env.pop(FRONTRUN_PRELOAD_LIB_ENV, None)
 
     return env
 
 
-def _warn_macos_sip(command: str) -> None:
+def _warn_macos_sip(command: str, *, path: str | None = None) -> None:
     """Warn if the target command may be SIP-protected on macOS.
 
     macOS System Integrity Protection strips ``DYLD_INSERT_LIBRARIES``
@@ -121,7 +133,7 @@ def _warn_macos_sip(command: str) -> None:
     """
     import shutil
 
-    resolved = shutil.which(command) or command
+    resolved = os.path.realpath(shutil.which(command, path=path) or command)
     sip_prefixes = ("/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/bin/", "/sbin/")
     if any(resolved.startswith(p) for p in sip_prefixes):
         print(
@@ -153,26 +165,85 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     preload_lib = _find_preload_library()
+    env = _build_env(preload_lib)
     if preload_lib is not None:
         print(f"frontrun: using preload library {preload_lib}", file=sys.stderr)
         if platform.system() == "Darwin":
-            _warn_macos_sip(argv[0])
+            _warn_macos_sip(argv[0], path=env.get("PATH"))
     else:
         print(
             "frontrun: preload library not found; running with monkey-patching only",
             file=sys.stderr,
         )
 
-    env = _build_env(preload_lib)
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        try:
+            result = subprocess.run(argv, env=env)
+            if result.returncode < 0:
+                return 128 + (-result.returncode)
+            return result.returncode
+        except FileNotFoundError:
+            print(f"frontrun: command not found: {argv[0]}", file=sys.stderr)
+            return 127
+        except PermissionError:
+            print(f"frontrun: permission denied: {argv[0]}", file=sys.stderr)
+            return 126
+        except KeyboardInterrupt:
+            return 130
 
     try:
-        result = subprocess.run(argv, env=env)
-        return result.returncode
+        proc = subprocess.Popen(argv, env=env)
     except FileNotFoundError:
         print(f"frontrun: command not found: {argv[0]}", file=sys.stderr)
         return 127
+    except PermissionError:
+        print(f"frontrun: permission denied: {argv[0]}", file=sys.stderr)
+        return 126
+
+    prev_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        forward_signals = [signal.SIGTERM]
+        if hasattr(signal, "SIGHUP"):
+            forward_signals.append(signal.SIGHUP)
+
+        def _forward(signum: int, _frame: Any) -> None:
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+        for sig in forward_signals:
+            prev_handlers[sig] = signal.signal(sig, _forward)
+
+    try:
+        returncode = proc.wait()
+        if returncode < 0:
+            return 128 + (-returncode)
+        return returncode
     except KeyboardInterrupt:
+        # When parent and child share a process group, the kernel already
+        # delivered SIGINT to both; forwarding another SIGINT would send it
+        # twice and could interrupt the child's cleanup handler.
+        same_pgroup = False
+        if hasattr(os, "getpgid"):
+            try:
+                same_pgroup = os.getpgid(proc.pid) == os.getpgrp()
+            except OSError:
+                same_pgroup = False
+        if not same_pgroup:
+            try:
+                proc.send_signal(signal.SIGINT)
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
         return 130
+    finally:
+        for sig, handler in prev_handlers.items():
+            signal.signal(sig, handler)
 
 
 def is_active() -> bool:

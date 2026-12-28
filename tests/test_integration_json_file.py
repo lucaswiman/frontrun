@@ -8,10 +8,9 @@ is not — DPOR and bytecode exploration should both find the lost update.
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 import threading
 from functools import partial
+from pathlib import Path
 
 import frontrun
 
@@ -50,25 +49,25 @@ _items1 = ["goat", "cat"]
 _items2 = ["cat", "goat"]
 
 
-def test_dpor_detects_lost_update() -> None:
+def test_dpor_detects_lost_update(tmp_path: Path) -> None:
     """DPOR should detect the lost update in the unsynchronized JSON DB."""
-    path = os.path.join(tempfile.mkdtemp(), "db.json")
+    path = str(tmp_path / "db.json")
     result = frontrun.explore(
         setup=lambda: DB(path),
         workers=[partial(_do_incrs, items=_items1), partial(_do_incrs, items=_items2)],
         invariant=lambda db: db.dict() == {"goat": 2, "cat": 2},
     )
-    assert not result.property_holds, "DPOR should find the lost-update race on the JSON file DB"
+    assert result.property_holds is False, "DPOR should find the lost-update race on the JSON file DB"
     assert result.explanation is not None
 
 
-def test_bytecode_detects_lost_update() -> None:
+def test_bytecode_detects_lost_update(tmp_path: Path) -> None:
     """Bytecode exploration should detect the lost update."""
-    path = os.path.join(tempfile.mkdtemp(), "db.json")
+    path = str(tmp_path / "db.json")
     result = frontrun.explore_random(
         setup=lambda: DB(path),
         threads=[partial(_do_incrs, items=_items1), partial(_do_incrs, items=_items2)],
         invariant=lambda db: db.dict() == {"goat": 2, "cat": 2},
     )
-    assert not result.property_holds, "Bytecode exploration should find the lost-update race on the JSON file DB"
+    assert result.property_holds is False, "Bytecode exploration should find the lost-update race on the JSON file DB"
     assert result.explanation is not None

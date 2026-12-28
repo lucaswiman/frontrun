@@ -25,9 +25,12 @@ fn checked_message_end(buf: &[u8]) -> Option<usize> {
     Some(end)
 }
 
-/// Extract SQL query text from a PostgreSQL wire protocol buffer.
-/// Returns None if the buffer doesn't contain a recognizable query message.
-pub fn extract_pg_query(buf: &[u8]) -> Option<&str> {
+/// Validate one tagged PostgreSQL frontend message starting at `buf[0]`.
+/// Returns `Some((end, Some(sql)))` for `'Q'` (Simple Query) and `'P'` (Parse),
+/// `Some((end, None))` for other valid framed PG frontend messages (`'B'`, `'D'`,
+/// `'E'`, `'S'`, `'H'`, `'C'`, `'X'`, `'F'`, `'d'`, `'c'`, `'f'`), or `None` if
+/// the buffer does not begin with a valid PostgreSQL frontend message.
+fn parse_one_pg_message(buf: &[u8]) -> Option<(usize, Option<&str>)> {
     if buf.is_empty() {
         return None;
     }
@@ -35,11 +38,15 @@ pub fn extract_pg_query(buf: &[u8]) -> Option<&str> {
         b'Q' => {
             // Simple query: 'Q' + i32 len + null-terminated SQL
             let end = checked_message_end(buf)?;
+            if buf[end - 1] != 0 {
+                return None;
+            }
             let sql_bytes = &buf[5..end - 1]; // exclude null terminator
-            std::str::from_utf8(sql_bytes).ok()
+            let sql = std::str::from_utf8(sql_bytes).ok()?;
+            Some((end, Some(sql)))
         }
         b'P' => {
-            // Parse message: 'P' + i32 len + name(str0) + query(str0) + i16 nparams
+            // Parse message: 'P' + i32 len + name(str0) + query(str0) + i16 nparams + nparams*i32 OIDs
             let end = checked_message_end(buf)?;
             let payload = &buf[5..end];
             // Skip statement name (null-terminated)
@@ -47,9 +54,77 @@ pub fn extract_pg_query(buf: &[u8]) -> Option<&str> {
             let query_start = name_end + 1;
             let remaining = &payload[query_start..];
             let query_end = remaining.iter().position(|&b| b == 0)?;
-            std::str::from_utf8(&remaining[..query_end]).ok()
+            let after_query = &remaining[query_end + 1..];
+            if after_query.len() < 2 {
+                return None;
+            }
+            let nparams = i16::from_be_bytes([after_query[0], after_query[1]]);
+            if nparams < 0 {
+                return None;
+            }
+            let expected_tail = 2usize.checked_add((nparams as usize).checked_mul(4)?)?;
+            if after_query.len() != expected_tail {
+                return None;
+            }
+            let sql = std::str::from_utf8(&remaining[..query_end]).ok()?;
+            Some((end, Some(sql)))
+        }
+        // Other standard PostgreSQL v3 frontend messages that commonly accompany
+        // pipelined Parse/Query messages (Bind, Describe, Execute, Sync, Flush,
+        // Close, Terminate, CopyData, CopyDone, CopyFail, FunctionCall).
+        b'B' | b'D' | b'E' | b'S' | b'H' | b'C' | b'X' | b'd' | b'c' | b'f' | b'F' => {
+            if buf.len() < 5 {
+                return None;
+            }
+            let len = i32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+            if len < 4 {
+                return None;
+            }
+            let end = 1usize.checked_add(len as usize)?;
+            if buf.len() < end {
+                return None;
+            }
+            Some((end, None))
         }
         _ => None,
+    }
+}
+
+/// Extract all SQL query texts from a PostgreSQL wire protocol buffer (including
+/// pipelined/coalesced buffers such as `Q("BEGIN") + Q("UPDATE ...")` or
+/// `Parse + Bind + Execute + Sync`).
+///
+/// Validates the entire buffer so non-PG binary protocols or truncated trailing
+/// messages fail closed (return empty) and fall back to coarse socket-level I/O.
+pub fn extract_pg_queries(buf: &[u8]) -> Vec<&str> {
+    if buf.is_empty() {
+        return Vec::new();
+    }
+    let mut queries = Vec::new();
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let Some((msg_len, maybe_sql)) = parse_one_pg_message(&buf[offset..]) else {
+            return Vec::new();
+        };
+        if let Some(sql) = maybe_sql {
+            queries.push(sql);
+        }
+        offset += msg_len;
+    }
+    queries
+}
+
+/// Extract SQL query text from a single-message PostgreSQL wire protocol buffer.
+/// Returns None if the buffer is malformed or contains multiple coalesced
+/// queries (use [`extract_pg_queries`] to inspect pipelined buffers without
+/// dropping trailing queries).
+#[cfg(test)]
+pub fn extract_pg_query(buf: &[u8]) -> Option<&str> {
+    let queries = extract_pg_queries(buf);
+    if queries.len() == 1 {
+        Some(queries[0])
+    } else {
+        None
     }
 }
 
@@ -240,9 +315,9 @@ mod tests {
 
     #[test]
     fn test_single_byte_buffer() {
-        assert_eq!(extract_pg_query(&[b'Q']), None);
-        assert_eq!(extract_pg_query(&[b'P']), None);
-        assert_eq!(extract_pg_query(&[b'X']), None);
+        assert_eq!(extract_pg_query(b"Q"), None);
+        assert_eq!(extract_pg_query(b"P"), None);
+        assert_eq!(extract_pg_query(b"X"), None);
     }
 
     #[test]
@@ -278,5 +353,49 @@ mod tests {
         let mut buf = vec![b'P', 0xff, 0xff, 0xff, 0xff];
         buf.extend_from_slice(&[0u8; 16]);
         assert_eq!(extract_pg_query(&buf), None);
+    }
+
+    #[test]
+    fn test_simple_query_requires_null_terminator() {
+        // 'Q' message whose last byte is NOT 0x00 is not a valid PG Simple Query.
+        let buf = b"Q\x00\x00\x00\x09SELECT";
+        assert_eq!(extract_pg_query(buf), None);
+    }
+
+    #[test]
+    fn test_parse_message_validates_nparams_length() {
+        // 'P' message missing the trailing 2-byte nparams field after query\0.
+        let mut buf = Vec::new();
+        buf.push(b'P');
+        buf.extend_from_slice(&(4u32 + 1 + 9).to_be_bytes());
+        buf.push(0x00); // empty name
+        buf.extend_from_slice(b"SELECT 1\0");
+        assert_eq!(extract_pg_query(&buf), None);
+
+        // 'P' message claiming nparams=2 (needs 8 OID bytes) but providing only 2 bytes.
+        let mut buf2 = Vec::new();
+        buf2.push(b'P');
+        buf2.extend_from_slice(&(4u32 + 1 + 9 + 2).to_be_bytes());
+        buf2.push(0x00);
+        buf2.extend_from_slice(b"SELECT 1\0");
+        buf2.extend_from_slice(&2u16.to_be_bytes());
+        assert_eq!(extract_pg_query(&buf2), None);
+    }
+
+    #[test]
+    fn test_coalesced_pg_messages_not_silently_truncated_to_first() {
+        // Coalesced buffer containing Q("BEGIN") + Q("UPDATE accounts SET balance = 0").
+        // Single-query extraction returning only "BEGIN" would silently drop the UPDATE!
+        let mut buf = make_simple_query("BEGIN");
+        buf.extend_from_slice(&make_simple_query("UPDATE accounts SET balance = 0"));
+        assert_eq!(
+            extract_pg_query(&buf),
+            None,
+            "extract_pg_query must not return only the first message of a coalesced multi-message buffer"
+        );
+        assert_eq!(
+            extract_pg_queries(&buf),
+            vec!["BEGIN", "UPDATE accounts SET balance = 0"]
+        );
     }
 }

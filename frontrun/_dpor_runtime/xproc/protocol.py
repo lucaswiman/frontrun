@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import socket
 import struct
+import time
 from typing import Any
 
 # Worker -> coordinator
@@ -50,32 +51,56 @@ MAX_FRAME_BYTES = 64 * 1024 * 1024
 def send_msg(sock: socket.socket, msg: dict[str, Any]) -> None:
     """Serialise *msg* as a length-prefixed JSON frame and send it whole."""
     payload = json.dumps(msg, separators=(",", ":")).encode("utf-8")
+    if len(payload) > MAX_FRAME_BYTES:
+        raise OSError(
+            f"cross-process frame length {len(payload)} exceeds {MAX_FRAME_BYTES} bytes; "
+            "refusing to send oversized frame"
+        )
     sock.sendall(_LEN.pack(len(payload)) + payload)
 
 
 def recv_msg(sock: socket.socket) -> dict[str, Any] | None:
     """Read one frame from *sock*. Return ``None`` if the peer closed cleanly."""
-    header = _recv_exactly(sock, _LEN.size)
-    if header is None:
-        return None
-    (length,) = _LEN.unpack(header)
-    if length > MAX_FRAME_BYTES:
-        raise OSError(
-            f"cross-process frame length {length} exceeds {MAX_FRAME_BYTES} bytes; "
-            "the coordination stream is corrupt or desynchronised"
-        )
-    body = _recv_exactly(sock, length)
+    prev_timeout = sock.gettimeout()
+    deadline = time.monotonic() + prev_timeout if prev_timeout is not None and prev_timeout > 0 else None
+    try:
+        header = _recv_exactly(sock, _LEN.size, deadline=deadline)
+        if header is None:
+            return None
+        (length,) = _LEN.unpack(header)
+        if length > MAX_FRAME_BYTES:
+            raise OSError(
+                f"cross-process frame length {length} exceeds {MAX_FRAME_BYTES} bytes; "
+                "the coordination stream is corrupt or desynchronised"
+            )
+        body = _recv_exactly(sock, length, deadline=deadline)
+    finally:
+        if deadline is not None:
+            try:
+                sock.settimeout(prev_timeout)
+            except OSError:
+                pass
     if body is None:
         return None
-    decoded: dict[str, Any] = json.loads(body.decode("utf-8"))
+    try:
+        decoded: Any = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise OSError(f"corrupt cross-process frame payload: {exc}") from exc
+    if not isinstance(decoded, dict):
+        raise OSError(f"expected JSON object frame, got {type(decoded).__name__}")
     return decoded
 
 
-def _recv_exactly(sock: socket.socket, n: int) -> bytes | None:
+def _recv_exactly(sock: socket.socket, n: int, *, deadline: float | None = None) -> bytes | None:
     """Read exactly *n* bytes, reassembling across short reads. ``None`` on EOF."""
     chunks: list[bytes] = []
     remaining = n
     while remaining:
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("timed out waiting for cross-process frame")
+            sock.settimeout(left)
         chunk = sock.recv(remaining)
         if not chunk:
             return None

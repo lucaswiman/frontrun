@@ -10,5 +10,3 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 pyo3 = { version = "0.29.3", features = ["extension-module"] }
-
-[dev-dependencies]

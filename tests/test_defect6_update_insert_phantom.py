@@ -151,7 +151,7 @@ class TestDporUpdateInsertPhantomRace:
                 preemption_bound=2,
             )
 
-            assert not result.property_holds, (
+            assert result.property_holds is False, (
                 f"DPOR should detect the UPDATE-INSERT phantom race but explored "
                 f"{result.num_explored} interleavings without finding an invariant "
                 f"violation. This indicates UPDATE is not generating :seq conflict "
@@ -175,7 +175,7 @@ except ImportError:
     _HAS_PSYCOPG2 = False
 
 _DB_NAME = os.environ.get("FRONTRUN_TEST_DB", "frontrun_test")
-_DSN = f"dbname={_DB_NAME}"
+_DSN = os.environ.get("DATABASE_URL", f"dbname={_DB_NAME}")
 
 
 def _pg_available() -> bool:
@@ -288,6 +288,7 @@ def _pg_invariant(state: _PgState) -> bool:
     return primary_count <= 1
 
 
+@pytest.mark.integration
 class TestPgAutocommitPhantomRace:
     """Baseline: autocommit mode should detect UPDATE-INSERT phantom race."""
 
@@ -310,11 +311,12 @@ class TestPgAutocommitPhantomRace:
             reproduce_on_failure=0,
         )
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"Expected DPOR to find the race with autocommit=True.\nnum_explored={result.num_explored}"
         )
 
 
+@pytest.mark.integration
 def test_postgres_retains_prior_lock_after_zero_row_update(pg_table) -> None:
     """A later missing-row UPDATE does not release an earlier PostgreSQL row lock."""
     conn1 = psycopg2.connect(_DSN)
@@ -342,6 +344,7 @@ def test_postgres_retains_prior_lock_after_zero_row_update(pg_table) -> None:
         conn2.close()
 
 
+@pytest.mark.integration
 class TestPgTransactionalPhantomRace:
     """Defect #6: transactional mode must also detect UPDATE-INSERT phantom race.
 
@@ -370,7 +373,7 @@ class TestPgTransactionalPhantomRace:
             reproduce_on_failure=0,
         )
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"DPOR should detect the transactional UPDATE-INSERT phantom race "
             f"but explored {result.num_explored} interleavings without finding "
             f"an invariant violation. Defect #6 is not fixed."

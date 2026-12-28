@@ -68,7 +68,7 @@ def test_write_then_read_back_race_is_found_by_thread_dpor(tmp_path) -> None:
         preemption_bound=None,
     )
 
-    assert not result.property_holds, (
+    assert result.property_holds is False, (
         "DPOR certified a pass without exploring the interleaving where both "
         "UPDATEs land before either read-back SELECT"
     )

@@ -160,7 +160,7 @@ class TestAsyncDporDjango:
                 )
 
         result = asyncio.run(run_test())
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"Async DPOR should detect the double-activation race. Explored {result.num_explored} interleavings."
         )
         assert result.reproduction_attempts == 10

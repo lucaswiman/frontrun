@@ -83,6 +83,7 @@ def _to_interleaving_result(result: CrossProcessResult) -> Any:
             property_holds=None,
             num_explored=result.iterations,
             unique_interleavings=result.iterations,
+            explanation=reason,
             exhausted=False,
             inconclusive_reason=reason,
         )
@@ -119,6 +120,20 @@ def _to_interleaving_result(result: CrossProcessResult) -> Any:
             f"{result.worker_labels.get(wid, f'w{wid}')}:{access}:{rid}" for wid, rid, access in result.accesses
         )
         explanation += f"\n  accesses: {trace}"
+    # Soundness invariant: property_holds=False requires a counterexample
+    # schedule. Pre-execution failures (e.g. worker serialization errors or
+    # failed connections) carry no failing_schedule and must surface as
+    # inconclusive rather than a counterexample-less failure verdict.
+    if result.failing_schedule is None:
+        return InterleavingResult(
+            property_holds=None,
+            num_explored=result.iterations,
+            unique_interleavings=result.iterations,
+            explanation=explanation,
+            exhausted=False,
+            inconclusive_reason=explanation,
+            failure_kind=result.failure_kind,
+        )
     return InterleavingResult(
         property_holds=False,
         counterexample=result.failing_schedule,

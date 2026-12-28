@@ -208,7 +208,7 @@ def test_explore_finds_counter_race():
         seed=42,
     )
 
-    assert not result.property_holds, (
+    assert result.property_holds is False, (
         f"Expected to find a race condition, but invariant held across {result.num_explored} interleavings"
     )
     assert result.counterexample is not None
@@ -228,7 +228,7 @@ def test_top_level_explore_random_dispatches_to_bytecode():
         seed=42,
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.counterexample is not None
 
 
@@ -271,7 +271,7 @@ def test_explore_bank_account_race():
         seed=42,
     )
 
-    assert not result.property_holds, (
+    assert result.property_holds is False, (
         f"Expected to find lost-update race, but invariant held across {result.num_explored} interleavings"
     )
 
@@ -291,7 +291,7 @@ def test_explore_three_threads():
         seed=42,
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
 
 
 def test_run_with_schedule_returns_state():
@@ -478,7 +478,7 @@ class TestExploreRandomDeadlockHandling:
             max_attempts=50,
             seed=42,
         )
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             "explore_random should catch DeadlockError from run_with_schedule "
             "and return InterleavingResult with property_holds=False"
         )
@@ -522,7 +522,7 @@ def test_explore_random_worker_timeout_error_is_a_crash() -> None:
         seed=1,
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "Worker crash" in result.explanation
     assert "TimeoutError: user timeout failure" in result.explanation
@@ -558,9 +558,13 @@ def test_timeout_counts_as_explored():
 def test_timeout_cannot_return_passing_proof() -> None:
     """A partial run is inconclusive and leaves unsafe worker threads alive."""
     release_worker = threading.Event()
+    worker_exited = threading.Event()
 
     def blocked_worker(_state: object) -> None:
-        release_worker.wait()
+        try:
+            release_worker.wait()
+        finally:
+            worker_exited.set()
 
     try:
         result = explore_random(
@@ -577,8 +581,9 @@ def test_timeout_cannot_return_passing_proof() -> None:
         )
     finally:
         release_worker.set()
+        worker_exited.wait(timeout=2.0)
 
-    assert not result.property_holds
+    assert result.property_holds is None
     assert result.counterexample is None
     assert result.num_explored == 1, "unsafe surviving threads must abort further exploration"
     assert result.explanation is not None
@@ -601,7 +606,7 @@ def test_explore_random_reports_worker_crash_as_counterexample() -> None:
         seed=1,
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.counterexample is not None
     assert result.explanation and "IndexError: race-shaped crash" in result.explanation
 
@@ -625,7 +630,7 @@ def test_explore_random_records_dynamic_schedule_extension(monkeypatch: pytest.M
         seed=1,
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.counterexample is not None
     assert result.counterexample[:2] == [0, 1]
     assert len(result.counterexample) > 2

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
@@ -24,8 +23,6 @@ class TestPythonToSqlLiteral:
             pytest.param(3.14, "3.14", id="float_positive"),
             pytest.param(-2.5, "-2.5", id="float_negative"),
             pytest.param(0.0, "0.0", id="float_zero"),
-            pytest.param(float("inf"), "inf", id="float_inf"),
-            pytest.param(float("-inf"), "-inf", id="float_neg_inf"),
             pytest.param(b"", "X''", id="bytes_empty"),
             pytest.param(b"\xde\xad\xbe\xef", "X'deadbeef'", id="bytes_simple"),
             pytest.param(bytearray(b"\x01\x02\x03"), "X'010203'", id="bytearray"),
@@ -41,9 +38,10 @@ class TestPythonToSqlLiteral:
     def test_literal(self, value, expected):
         assert _python_to_sql_literal(value) == expected
 
-    def test_float_nan(self):
-        result = _python_to_sql_literal(float("nan"))
-        assert math.isnan(float(result))
+    @pytest.mark.parametrize("bad_float", [float("nan"), float("inf"), float("-inf")])
+    def test_float_non_finite_rejected(self, bad_float):
+        with pytest.raises(ValueError, match="non-finite"):
+            _python_to_sql_literal(bad_float)
 
     def test_bytes_long(self):
         data = bytes(range(256))
@@ -75,8 +73,8 @@ class TestPythonToSqlLiteral:
         assert result.endswith("'")
 
     def test_decimal(self):
-        result = _python_to_sql_literal(Decimal("123.456"))
-        assert result == "'123.456'"
+        assert _python_to_sql_literal(Decimal("123.456")) == "123.456"
+        assert _python_to_sql_literal(Decimal("1.00")) == "1"
 
     def test_uuid(self):
         uid = UUID("12345678-1234-5678-1234-567812345678")

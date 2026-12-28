@@ -66,6 +66,7 @@ def _finalize_tx_end(tx: TxOp, *, release_locks: bool = True) -> None:
     store._is_autobegin = False
     store._tx_buffer = []
     store._tx_savepoints = {}
+    store._tx_savepoint_stack = []
     if hasattr(store, "_tx_connection"):
         delattr(store, "_tx_connection")
     if release_locks:
@@ -78,6 +79,7 @@ def _report_or_buffer(
     kind: str,
     *,
     force_immediate: bool = False,
+    report_immediately: bool = False,
     track_row_lock: bool = True,
 ) -> None:
     """Report a SQL access immediately, or buffer it if inside a transaction.
@@ -87,6 +89,12 @@ def _report_or_buffer(
     learn about write-intent conflicts before C-level blocking can occur).
     Transaction atomicity is preserved because the DPOR scheduler still
     skips yielding inside transactions.
+
+    When ``report_immediately=True`` the access is reported right away without
+    queuing a blocking row lock (used under DPOR for plain SELECT reads inside
+    a transaction, since Python observes the value even if the transaction
+    later rolls back, and deferring the read to ROLLBACK would make DPOR
+    interleave writers against an open SQLite read lock).
 
     When a row lock is already held, the access is still reported, but as a
     weak access. This keeps conflicts with plain readers/writers visible
@@ -110,7 +118,7 @@ def _report_or_buffer(
         report_kind = "weak_read"
     else:
         report_kind = kind
-    if in_tx and not force_immediate and not is_autobegin:
+    if in_tx and not force_immediate and not report_immediately and not is_autobegin:
         if not hasattr(store, "_tx_buffer"):
             store._tx_buffer = []
         store._tx_buffer.append((res_id, report_kind))
@@ -194,7 +202,26 @@ def _detect_autobegin(cursor: Any) -> None:
         store._is_autobegin = True
         store._tx_buffer = []
         store._tx_savepoints = {}
+        store._tx_savepoint_stack = []
         store._tx_connection = conn
+
+
+def _get_savepoint_stack(store: Any) -> list[tuple[str, int, set[str]]]:
+    """Return the per-tx savepoint stack, syncing any externally seeded dict."""
+    stack = getattr(store, "_tx_savepoint_stack", None)
+    if not isinstance(stack, list):
+        stack = []
+        legacy = getattr(store, "_tx_savepoints", None)
+        if isinstance(legacy, dict):
+            for name, idx in legacy.items():
+                stack.append((str(name).lower(), int(idx), set()))
+        store._tx_savepoint_stack = stack
+    return stack
+
+
+def _sync_savepoint_dict(store: Any, stack: list[tuple[str, int, set[str]]]) -> None:
+    """Keep the public ``_tx_savepoints`` dict view synchronized with the stack."""
+    store._tx_savepoints = {name: idx for name, idx, _ in stack}
 
 
 def _handle_tx_op(reporter: Any, tx: Any, *, release_locks: bool = True) -> None:
@@ -203,33 +230,58 @@ def _handle_tx_op(reporter: Any, tx: Any, *, release_locks: bool = True) -> None
     Updates the per-thread transaction state, flushes the buffered access
     list on COMMIT, discards it on ROLLBACK, and releases any DPOR row
     locks held by the current thread on COMMIT/ROLLBACK.  Savepoints are
-    implemented as buffer-index bookmarks.
+    maintained as a case-insensitive stack of ``(name, buf_idx, held_locks)``
+    snapshots (mirrored into ``_tx_savepoints`` as ``dict[str, int]``) so
+    ``ROLLBACK TO`` also releases post-savepoint DPOR row locks.
     """
     store = tx_store()
     if tx is TxOp.BEGIN:
+        if getattr(store, "_in_transaction", False):
+            return
         store._in_transaction = True
         store._is_autobegin = False
         store._tx_buffer = []
         store._tx_savepoints = {}
+        store._tx_savepoint_stack = []
     elif tx in (TxOp.COMMIT, TxOp.ROLLBACK):
         _prepare_tx_end(reporter, tx)
         _finalize_tx_end(tx, release_locks=release_locks)
     else:  # SavepointOp
-        savepoints = getattr(store, "_tx_savepoints", {})
+        stack = _get_savepoint_stack(store)
+        sp_name = tx.name.lower()
         if tx.op == "savepoint":
             buffer = getattr(store, "_tx_buffer", [])
-            savepoints[tx.name] = len(buffer)
-            store._tx_savepoints = savepoints
+            held = set(getattr(store, "_held_row_locks", set()))
+            stack.append((sp_name, len(buffer), held))
+            _sync_savepoint_dict(store, stack)
         elif tx.op == "rollback_to":
-            if tx.name in savepoints:
-                idx = savepoints[tx.name]
+            # Match the most recently created savepoint with this name (SQL standard).
+            match_idx = None
+            for i in range(len(stack) - 1, -1, -1):
+                if stack[i][0] == sp_name:
+                    match_idx = i
+                    break
+            if match_idx is not None:
+                _, buf_idx, held_snapshot = stack[match_idx]
                 buffer = getattr(store, "_tx_buffer", [])
-                store._tx_buffer = buffer[:idx]
-                stale = [name for name, sp_idx in savepoints.items() if sp_idx > idx]
-                for name in stale:
-                    del savepoints[name]
+                store._tx_buffer = buffer[:buf_idx]
+                # Keep the target savepoint active (SQL ROLLBACK TO does not destroy it),
+                # but discard all newer savepoints created after it.
+                del stack[match_idx + 1 :]
+                _sync_savepoint_dict(store, stack)
+                if release_locks:
+                    from frontrun._sql_sqlite_write_lock import is_sqlite_write_lock
+
+                    current_held: set[str] = getattr(store, "_held_row_locks", set())
+                    post_sp_locks = [r for r in sorted(current_held - held_snapshot) if not is_sqlite_write_lock(r)]
+                    if post_sp_locks:
+                        _release_dpor_row_locks(post_sp_locks)
         else:  # "release"
-            savepoints.pop(tx.name, None)
+            for i in range(len(stack) - 1, -1, -1):
+                if stack[i][0] == sp_name:
+                    del stack[i:]
+                    _sync_savepoint_dict(store, stack)
+                    break
 
 
 def _apply_tx_op_after_success(  # pyright: ignore[reportUnusedFunction]  # imported by SQL cursor modules
@@ -289,6 +341,8 @@ def reset_connection_state() -> None:
     transaction is active (it's a no-op in that case).
     """
     store = tx_store()
+    if hasattr(store, "_sqlite_write_locks"):
+        delattr(store, "_sqlite_write_locks")
     if getattr(store, "_held_row_locks", None):
         _release_dpor_row_locks()
     for attr in (
@@ -296,9 +350,11 @@ def reset_connection_state() -> None:
         "_is_autobegin",
         "_tx_buffer",
         "_tx_savepoints",
+        "_tx_savepoint_stack",
         "_pending_row_locks",
         "_held_row_locks",
         "_tx_connection",
+        "_sqlite_write_locks",
     ):
         if hasattr(store, attr):
             delattr(store, attr)

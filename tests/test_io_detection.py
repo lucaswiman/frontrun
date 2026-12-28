@@ -18,11 +18,9 @@ import pytest
 from frontrun._io_detection import (
     _file_resource_id,
     _real_socket_connect,
-    _real_socket_recv,
     _real_socket_sendall,
     _socket_resource_id,
     get_io_reporter,
-    make_io_profile_func,
     patch_io,
     set_io_reporter,
     unpatch_io,
@@ -406,51 +404,6 @@ def test_io_reporter_is_per_thread():
 
 
 # ---------------------------------------------------------------------------
-# Unit tests: sys.setprofile C-call detection
-# ---------------------------------------------------------------------------
-
-
-def test_profile_func_smoke_on_socket_send():
-    """Smoke test: the C-call profile function runs around socket send/recv.
-
-    Detection is best-effort. The profiler only reports a socket it can find in
-    the calling frame's ``self``/locals, and C-level socket calls made through a
-    module-level reference (as here) do not expose the socket that way, so no
-    events are recorded. This pins that behavior and verifies the profiler does
-    not crash on real C-level socket I/O.
-    """
-    log = IOLog()
-    prof = make_io_profile_func(log)
-
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("127.0.0.1", 0))
-    port = server.getsockname()[1]
-    server.listen(1)
-
-    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    _real_socket_connect(client, ("127.0.0.1", port))
-    conn, _ = server.accept()
-
-    # Install profile function and do IO
-    import sys
-
-    sys.setprofile(prof)
-    try:
-        _real_socket_sendall(client, b"hello")
-        _real_socket_recv(conn, 1024)
-    finally:
-        sys.setprofile(None)
-
-    # Best-effort: the socket is not exposed to the profiler here, so no events.
-    assert log.events == []
-
-    client.close()
-    conn.close()
-    server.close()
-
-
-# ---------------------------------------------------------------------------
 # Integration tests: BytecodeShuffler with IO detection
 # ---------------------------------------------------------------------------
 
@@ -585,3 +538,69 @@ def test_different_endpoints_different_resource_ids():
     conn2.close()
     server1.close()
     server2.close()
+
+
+def test_patch_io_is_reference_counted(tmp_path):
+    """Nested patch_io()/unpatch_io() must keep I/O patching active until outer unpatch."""
+    import builtins
+
+    from frontrun._io_detection import _real_open
+
+    patch_io()
+    try:
+        patch_io()
+        unpatch_io()
+        assert builtins.open is not _real_open
+    finally:
+        unpatch_io()
+    assert builtins.open is _real_open
+
+
+def test_pathlib_io_open_detected(tmp_path):
+    """pathlib.Path.write_text/read_text (via io.open) must report file I/O."""
+    log = IOLog()
+    target = tmp_path / "pathlib_target.txt"
+    patch_io()
+    set_io_reporter(log)
+    try:
+        target.write_text("hello")
+        assert target.read_text() == "hello"
+    finally:
+        set_io_reporter(None)
+        unpatch_io()
+
+    writes = [r for r, k in log.events if k == "write" and str(target) in r]
+    reads = [r for r, k in log.events if k == "read" and str(target) in r]
+    assert writes, f"pathlib write_text not detected: {log.events}"
+    assert reads, f"pathlib read_text not detected: {log.events}"
+
+
+def test_socket_resource_id_formatting_matches_rust_canonical_format():
+    """IPv6, IPv4-mapped IPv6, and Unix peer formatting must match crates/io."""
+    from frontrun._io_detection import _address_resource_id
+    from frontrun._sql_endpoint_suppression import _socket_resource_id_from_peer
+
+    cases = [
+        (("127.0.0.1", 5432), "socket:127.0.0.1:5432"),
+        (("::1", 5432, 0, 0), "socket:[0000:0000:0000:0000:0000:0000:0000:0001]:5432"),
+        (("::ffff:127.0.0.1", 5432, 0, 0), "socket:[0000:0000:0000:0000:0000:ffff:7f00:0001]:5432"),
+        ("/var/run/postgresql/.s.PGSQL.5432", "socket:unix:/var/run/postgresql/.s.PGSQL.5432"),
+        (b"\x00my_abstract", "socket:unix:abstract:my_abstract"),
+    ]
+    for peer, expected in cases:
+        assert _address_resource_id(peer) == expected
+        assert _socket_resource_id_from_peer(peer) == expected
+
+
+def test_socket_resource_id_from_fd_returns_none_for_non_socket():
+    """Non-socket fds (pipes, regular files) must return None, not raise OSError."""
+    import os
+
+    from frontrun._sql_endpoint_suppression import _socket_resource_id_from_fd
+
+    r_fd, w_fd = os.pipe()
+    try:
+        assert _socket_resource_id_from_fd(r_fd) is None
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)

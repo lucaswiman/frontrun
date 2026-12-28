@@ -29,39 +29,28 @@ queue_ = queue.Queue
 lifo_queue = queue.LifoQueue
 priority_queue = queue.PriorityQueue
 
-_factory_lock = lock()
+_bypass_tls = threading.local()
 
-# Attribute names on ``threading`` we swap to the real factories while
-# constructing primitives.  Keeping this in one place avoids repeating
-# the save/restore block across every ``make_*`` helper.
-_PATCHED_ATTRS: tuple[tuple[str, Any], ...] = (
-    ("Lock", lock),
-    ("RLock", rlock),
-    ("Semaphore", semaphore),
-    ("BoundedSemaphore", bounded_semaphore),
-    ("Event", event),
-    ("Condition", condition),
-)
+
+def is_bypassing_cooperative_primitives() -> bool:
+    """Return True if the current thread is constructing internal real primitives."""
+    return bool(getattr(_bypass_tls, "depth", 0))
 
 
 @contextlib.contextmanager
 def _with_real_threading_primitives() -> Generator[None]:
-    """Temporarily restore the real threading factories on ``threading``.
+    """Thread-locally bypass cooperative threading wrappers while building real primitives.
 
-    Yields with ``threading.Lock`` / ``Event`` / etc. pointing at the
-    originals captured at import time; restores the previous values on
-    exit.  Serialised on ``_factory_lock`` so concurrent callers don't
-    race on the module-level attributes.
+    Unlike mutating ``threading.Lock``/``Event`` process-wide, a thread-local
+    flag never leaks real locks to concurrent threads (critical on free-threaded
+    builds like 3.14t/3.15t) and needs no global factory lock.
     """
-    with _factory_lock:
-        saved = [(name, getattr(threading, name)) for name, _ in _PATCHED_ATTRS]
-        for name, real in _PATCHED_ATTRS:
-            setattr(threading, name, real)
-        try:
-            yield
-        finally:
-            for name, prev in saved:
-                setattr(threading, name, prev)
+    prev = getattr(_bypass_tls, "depth", 0)
+    _bypass_tls.depth = prev + 1
+    try:
+        yield
+    finally:
+        _bypass_tls.depth = prev
 
 
 def make_event() -> threading.Event:

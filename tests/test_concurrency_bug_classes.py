@@ -97,7 +97,7 @@ def test_atomicity_violation_exploration():
     )
 
     # Should find a counterexample where value != 2
-    assert not result.property_holds, "Should find atomicity violation"
+    assert result.property_holds is False, "Should find atomicity violation"
     assert result.counterexample is not None, "Should have counterexample schedule"
 
 
@@ -180,7 +180,7 @@ def test_order_violation_exploration():
     )
 
     # Should find a counterexample where resource is used before init
-    assert not result.property_holds, "Should find order violation"
+    assert result.property_holds is False, "Should find order violation"
     assert result.counterexample is not None, "Should have counterexample schedule"
 
 
@@ -241,19 +241,15 @@ def test_deadlock_exact_schedule():
     )
 
     executor = TraceExecutor(schedule)
-    # Run with a short timeout - threads won't complete due to deadlock
-    try:
+    # Run with a short timeout - threads won't complete due to deadlock.
+    with pytest.raises(TimeoutError):
         executor.run(
             {"thread1": lambda: bank.transfer_a_to_b(10), "thread2": lambda: bank.transfer_b_to_a(10)}, timeout=1.0
         )
-        raise AssertionError("Should have timed out due to deadlock")
-    except TimeoutError:
-        # Expected - deadlock occurred
-        pass
 
-    # Verify that threads are still alive (deadlocked)
-    alive_count = sum(1 for t in executor.threads if t.is_alive())
-    assert alive_count > 0, "At least one thread should be deadlocked"
+    # Deadlock stalled execution before step 4 (acquire_lock_a_reverse) could run.
+    assert executor.coordinator.current_step < len(schedule.steps)
+    assert isinstance(executor.coordinator.error, TimeoutError)
 
 
 # ============================================================================
@@ -312,7 +308,7 @@ def test_async_suspension_point_race_exploration():
         )
 
         # Should find a counterexample where value != 2
-        assert not result.property_holds, "Should find async race condition"
+        assert result.property_holds is False, "Should find async race condition"
         assert result.counterexample is not None, "Should have counterexample schedule"
 
     asyncio.run(run_exploration())
@@ -400,7 +396,7 @@ def test_async_order_violation_exploration():
         )
 
         # Should find a counterexample where resource is used before init
-        assert not result.property_holds, "Should find async order violation"
+        assert result.property_holds is False, "Should find async order violation"
         assert result.counterexample is not None, "Should have counterexample schedule"
 
     asyncio.run(run_exploration())

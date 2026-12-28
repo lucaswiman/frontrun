@@ -1,18 +1,19 @@
 ---- MODULE DporSqlScheduling ----
 (***************************************************************************
- Models DPOR scheduling decisions with SQL conflict detection.
+ Models pairwise SQL conflict predicates used by frontrun's DPOR scheduler.
 
- Two threads each execute a sequence of SQL operations against a shared
- database.  A DPOR scheduler interleaves them.  We verify:
+ We verify pairwise conflict SOUNDNESS and REFINEMENT across all initial
+ database states and operation pairs (this specification verifies pairwise
+ commutativity and conflict refinement, not DPOR scheduling/wakeup state):
 
-   1. If SQL-level says two operations are INDEPENDENT, then swapping
-      their execution order produces the same final database state.
-      This is the SOUNDNESS of the pruning: DPOR won't miss any
-      distinct outcome.
+   1. SOUNDNESS: if a conflict predicate says two operations are INDEPENDENT,
+      then swapping their execution order from ANY initial database state
+      produces the same final database state AND the same read observations.
+      Therefore pruning that swap cannot miss any distinct outcome.
 
-   2. If SQL-level says two operations CONFLICT, there exists at least
-      one scenario where swapping them produces a different outcome.
-      This is COMPLETENESS: DPOR doesn't skip interleavings it needs.
+   2. REFINEMENT: RowConflicts => TableConflicts => EndpointConflicts.
+      (Conflict completeness is intentionally NOT claimed: table-level
+      conflicts conservatively over-approximate e.g. writes to distinct rows.)
 
  The "database" is modeled as a map from (table, pk) → value.
  Operations are: read(table, pk) and write(table, pk, val).
@@ -25,7 +26,7 @@
  conservative (assume conflict) in this case.
  ***************************************************************************)
 
-EXTENDS Integers, Sequences, FiniteSets, TLC
+EXTENDS Integers, TLC
 
 CONSTANTS
     Tables,      \* e.g. {"accounts", "users"}
@@ -53,7 +54,7 @@ AllOps == { ReadOp(t, k, r) : t \in Tables, k \in PKs, r \in BOOLEAN }
     \union { WriteOp(t, k, v, r) : t \in Tables, k \in PKs, v \in Values, r \in BOOLEAN }
 
 (* --------------------------------------------------------------------------
-   Conflict Predicates (matching Algorithm 1 from SQL_CONFLICT.md)
+   Conflict Predicates (matching _sql_parsing.py / _sql_predicates.py)
    -------------------------------------------------------------------------- *)
 
 \* Endpoint-level: all ops conflict (same socket)
@@ -77,9 +78,14 @@ RowConflicts(a, b) ==
 (* --------------------------------------------------------------------------
    Database Semantics
    --------------------------------------------------------------------------
-   Apply an operation to a database state (map from Cells → Values).
-   - Read: no effect on DB state (returns a value, but we model state only)
-   - Write: updates the cell
+   Apply an operation to a database state (map from Cells -> Values) AND
+   capture the observable value returned by reads:
+   - Read: leaves DB unchanged, observes current value of (table, pk)
+   - Write: updates (table, pk), returns 0 (no read result)
+
+   Modeling read return values is essential: without them, Read(t,k);Write(t,k,v)
+   and Write(t,k,v);Read(t,k) produce the same final DB state, leaving RW/WR
+   conflict rules completely unchecked!
    -------------------------------------------------------------------------- *)
 
 ApplyOp(db, op) ==
@@ -87,55 +93,57 @@ ApplyOp(db, op) ==
     THEN [db EXCEPT ![<<op.table, op.pk>>] = op.val]
     ELSE db
 
-\* Apply a sequence of operations left-to-right.
-RECURSIVE ApplySeq(_, _)
-ApplySeq(db, ops) ==
-    IF ops = <<>>
-    THEN db
-    ELSE ApplySeq(ApplyOp(db, Head(ops)), Tail(ops))
+ReadVal(db, op) ==
+    IF op.type = "read"
+    THEN db[<<op.table, op.pk>>]
+    ELSE 0
 
 (* --------------------------------------------------------------------------
    State Machine: Check all pairs of operations
    --------------------------------------------------------------------------
    For each pair (opA, opB), apply them in both orders (A;B and B;A)
    to an initial DB state and check:
-     - If conflict predicate says FALSE → both orders give same result
-     - If conflict predicate says TRUE  → (no constraint; may or may not differ)
+     - If conflict predicate says FALSE -> both orders give the same final DB
+       state AND each operation observes the same read return value
+     - If conflict predicate says TRUE  -> (no constraint; may or may not differ)
    -------------------------------------------------------------------------- *)
 
-VARIABLES opA, opB, db0, checked
+VARIABLES opA, opB, db0
 
-vars == <<opA, opB, db0, checked>>
+vars == <<opA, opB, db0>>
 
-InitDB == [c \in Cells |-> 0]  \* All cells start at 0
-
+\* Quantify over ALL initial database states (not only the all-zero state) so
+\* writes of 0 cannot falsely appear to commute with reads of an already-0 cell.
 Init ==
     /\ opA \in AllOps
     /\ opB \in AllOps
-    /\ db0 = InitDB
-    /\ checked = FALSE
+    /\ db0 \in [Cells -> Values]
 
-Check ==
-    /\ checked = FALSE
-    /\ checked' = TRUE
-    /\ UNCHANGED <<opA, opB, db0>>
-
-Next == Check
+Next == UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars
 
 (* --------------------------------------------------------------------------
-   Derived: apply operations in both orders
+   Derived: apply operations in both orders (DB state + per-op read results)
    -------------------------------------------------------------------------- *)
 
-\* Database after executing A then B
-DB_AB == ApplySeq(db0, <<opA, opB>>)
+\* Execute A then B
+DB_after_A == ApplyOp(db0, opA)
+DB_AB      == ApplyOp(DB_after_A, opB)
+ResA_in_AB == ReadVal(db0, opA)
+ResB_in_AB == ReadVal(DB_after_A, opB)
 
-\* Database after executing B then A
-DB_BA == ApplySeq(db0, <<opB, opA>>)
+\* Execute B then A
+DB_after_B == ApplyOp(db0, opB)
+DB_BA      == ApplyOp(DB_after_B, opA)
+ResB_in_BA == ReadVal(db0, opB)
+ResA_in_BA == ReadVal(DB_after_B, opA)
 
-\* Do both orders produce the same final state?
-OrderIndependent == DB_AB = DB_BA
+\* Do both orders produce the same final DB state AND the same read observations?
+OrderIndependent ==
+    /\ DB_AB = DB_BA
+    /\ ResA_in_AB = ResA_in_BA
+    /\ ResB_in_AB = ResB_in_BA
 
 (* --------------------------------------------------------------------------
    INVARIANTS
@@ -158,17 +166,7 @@ TableSoundness ==
 RowSoundness ==
     (~RowConflicts(opA, opB)) => OrderIndependent
 
-\* INVARIANT 3: TABLE-LEVEL COMPLETENESS (BEST-EFFORT)
-\*
-\* NOT a hard invariant — we use TLC to SEARCH for a witness.
-\* If table-level says CONFLICTING, there SHOULD exist some initial
-\* state and operations where the two orders differ.
-\*
-\* We express this as: table-conflict ∧ same-outcome is ALLOWED
-\* (no invariant violation).  We then manually inspect whether
-\* there exist conflict=TRUE, different-outcome states.
-
-\* INVARIANT 4: REFINEMENT CHAIN
+\* INVARIANT 3: REFINEMENT CHAIN
 \*
 \* Row conflicts ⊆ Table conflicts ⊆ Endpoint conflicts.
 \* Every row-level conflict must also be a table-level conflict.
@@ -177,46 +175,14 @@ RefinementChain ==
     /\ (RowConflicts(opA, opB) => TableConflicts(opA, opB))
     /\ (TableConflicts(opA, opB) => EndpointConflicts(opA, opB))
 
-\* INVARIANT 5: TABLE-LEVEL CATCHES ALL STATE-CHANGING CONFLICTS
-\*
-\* If the two operations produce different database states when
-\* executed in different orders, then table-level MUST report conflict.
-\* This is the "no missed bugs" guarantee.
-
-NoMissedBugs_Table ==
-    (~OrderIndependent) => TableConflicts(opA, opB)
-
-\* INVARIANT 6: ROW-LEVEL CATCHES ALL STATE-CHANGING CONFLICTS
-
-NoMissedBugs_Row ==
-    (~OrderIndependent) => RowConflicts(opA, opB)
-
-\* INVARIANT 7: UNRESOLVED PARAMETERS ARE SOUND
+\* INVARIANT 4: UNRESOLVED PARAMETERS FALL BACK TO TABLE CONFLICTS
 \*
 \* When parameter resolution fails for either operation, RowConflicts
-\* falls back to TableConflicts (same table + write → always conflict).
-\* Since TableSoundness already guarantees that table-level is sound,
-\* unresolved parameters cannot cause missed bugs.
-\*
-\* Stated directly: if RowConflicts says "independent" despite one
-\* operation having unresolved params, the orders must still commute.
-\* (In practice, RowConflicts never says "independent" when params are
-\* unresolved — this invariant verifies that.)
+\* agrees with TableConflicts (never claiming row-level independence).
 
-UnresolvedParamsSoundness ==
-    ((~opA.resolved \/ ~opB.resolved) /\ ~RowConflicts(opA, opB))
-    => OrderIndependent
-
-\* INVARIANT 8: RESOLVED PARAMS DON'T WEAKEN SOUNDNESS
-\*
-\* Even with resolved parameters, row-level is still sound: if it says
-\* "independent" (different PKs), the operations genuinely commute
-\* in the database.  This is the core payoff — resolution enables
-\* finer-grained independence without sacrificing correctness.
-
-ResolvedParamsSoundness ==
-    (opA.resolved /\ opB.resolved /\ ~RowConflicts(opA, opB))
-    => OrderIndependent
+UnresolvedParamsFallback ==
+    (~opA.resolved \/ ~opB.resolved)
+    => (RowConflicts(opA, opB) = TableConflicts(opA, opB))
 
 \* Combined
 
@@ -224,9 +190,6 @@ AllInvariants ==
     /\ TableSoundness
     /\ RowSoundness
     /\ RefinementChain
-    /\ NoMissedBugs_Table
-    /\ NoMissedBugs_Row
-    /\ UnresolvedParamsSoundness
-    /\ ResolvedParamsSoundness
+    /\ UnresolvedParamsFallback
 
 ====

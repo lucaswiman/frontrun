@@ -131,7 +131,7 @@ class TestMultiLockRaces:
             deadlock_timeout=10.0,
         )
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"DPOR should detect the multi-lock race but missed it.  "
             f"Explored {result.num_explored} interleavings.  "
             f"The race exists: a reader can see count=1, total=0 when it "
@@ -187,7 +187,7 @@ class TestMultiLockRaces:
             deadlock_timeout=10.0,
         )
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"DPOR should detect the transfer atomicity violation but missed "
             f"it.  Explored {result.num_explored} interleavings.  "
             f"The auditor can observe balance_a=50, balance_b=100 (total=150) "

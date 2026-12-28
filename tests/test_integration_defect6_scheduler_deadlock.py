@@ -172,7 +172,7 @@ def test_workaround_with_lock_timeout(_pg_available) -> None:
         timeout_per_run=15.0,
     )
 
-    assert not result.property_holds, (
+    assert result.property_holds is False, (
         f"Expected race to be detected (invariant violated by PG error).\n"
         f"num_explored={result.num_explored}\n{result.explanation}"
     )
@@ -258,7 +258,7 @@ def test_counterexample_replay_uses_dpor_row_lock_arbitration(_pg_available) -> 
         preemption_bound=2,
     )
 
-    assert not result.property_holds, "Expected DPOR to detect the insert race"
+    assert result.property_holds is False, "Expected DPOR to detect the insert race"
     assert result.reproduction_attempts == 3
     assert result.reproduction_successes > 0, (
         f"Expected DPOR-native replay to reproduce at least once, got "

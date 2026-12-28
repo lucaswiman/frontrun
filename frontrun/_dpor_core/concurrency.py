@@ -27,13 +27,13 @@ This module exposes both pieces:
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from frontrun._dpor_core.utils import reset_execution_state
+from frontrun._virtual_clock import real_monotonic
 
 if TYPE_CHECKING:
     from frontrun._opcode_observer import StableObjectIds
@@ -158,7 +158,7 @@ def dpor_exploration_iter(
         # positive budget elapsed before it began.  Check only after its body
         # (and after every subsequent body), before asking the engine to plan a
         # schedule that the caller can no longer run.
-        if total_deadline is not None and time.monotonic() > total_deadline:
+        if total_deadline is not None and real_monotonic() > total_deadline:
             return
         with engine_lock:
             if not engine.next_execution():
@@ -166,7 +166,7 @@ def dpor_exploration_iter(
         # Planning can itself consume a meaningful share of the total budget.
         # Do not start the schedule it produced if the deadline elapsed while
         # next_execution() was building that path.
-        if total_deadline is not None and time.monotonic() > total_deadline:
+        if total_deadline is not None and real_monotonic() > total_deadline:
             return
 
 

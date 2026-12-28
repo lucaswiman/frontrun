@@ -9,10 +9,11 @@ interpretability, coverage, and the kinds of bugs they can find.
 DPOR (Systematic Exploration)
 ------------------------------
 
-DPOR (Dynamic Partial Order Reduction) *systematically* explores every
-meaningfully different thread interleaving. Where the bytecode explorer
-samples randomly, DPOR guarantees completeness: every distinct interleaving
-is tried exactly once and redundant orderings are never re-run.
+DPOR (Dynamic Partial Order Reduction) *systematically* explores meaningfully
+different thread interleavings without re-running redundant orderings. By
+default it bounds exploration to ``preemption_bound=2``; for completeness over
+the entire modeled space, pass ``preemption_bound=None`` and verify
+``result.exhausted is True``.
 
 Like the bytecode explorer, DPOR instruments at the opcode level and needs no
 manual markers. It automatically detects attribute reads/writes, subscript

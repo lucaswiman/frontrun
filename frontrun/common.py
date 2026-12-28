@@ -285,7 +285,7 @@ def compute_serializable_states(
     for perm in permutations(range(len(thread_funcs))):
         s = _call_sync_setup(setup)
         for i in perm:
-            thread_funcs[i](s)
+            _reject_deferred_sync_result(thread_funcs[i](s), thread_funcs[i])
         valid.add(state_hash(s))
     return valid
 

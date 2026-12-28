@@ -7,20 +7,17 @@ Transport mechanism:
 
 **Pipe transport:**  :class:`IOEventDispatcher` creates an
 ``os.pipe()``, passes the write-end fd to the preload library via
-``FRONTRUN_IO_FD``, and reads events from the read end in a background
-thread.  Registered listener callbacks are invoked for each event as it
-arrives.  The pipe's FIFO ordering provides a natural total order without
-timestamps — events are delivered in the exact order the C library
-produced them.  Since the DPOR scheduler controls which thread runs at
-any given moment, the ``tid`` field on each event is sufficient to
-attribute it to the correct schedule step (no timestamp-based merging
-required).
+``frontrun_io_set_pipe_fd`` (and exports a PID-scoped ``FRONTRUN_IO_FD``
+of the form ``<pid>:<fd>`` so child processes ignore inherited ``O_CLOEXEC``
+descriptors), and reads events from the read end in a background thread.
+Registered listener callbacks are invoked for each event as it arrives.
+The pipe's FIFO ordering provides a natural total order without timestamps.
 
 Event format (tab-separated)::
 
     <kind>\\t<resource_id>\\t<fd>\\t<pid>\\t<tid>
 
-Where *kind* is one of: ``connect``, ``read``, ``write``, ``close``.
+Where *kind* is one of: ``connect``, ``read``, ``write``, ``sql_write``, ``close``.
 """
 
 from __future__ import annotations
@@ -28,23 +25,25 @@ from __future__ import annotations
 import ctypes
 import fcntl
 import os
-import select as _select_mod
+import selectors
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
-from frontrun._cooperative import real_lock
+from frontrun._real_threading import lock as real_lock
 
 
 @dataclass
 class PreloadIOEvent:
     """A single I/O event captured by the preload library."""
 
-    kind: str  # "connect", "read", "write", "close"
+    kind: str  # "connect", "read", "write", "sql_write", "close"
     resource_id: str  # e.g. "socket:127.0.0.1:5432", "file:/tmp/data.db"
     fd: int
     pid: int
     tid: int
+    syscall_tid_checked: bool = field(default=False, compare=False)
 
 
 # Callback type for I/O event listeners.
@@ -93,7 +92,7 @@ def _parse_event_line(line: str) -> PreloadIOEvent | None:
     if not line:
         return None
     parts = line.split("\t")
-    if len(parts) < 5:
+    if len(parts) != 5:
         return None
     try:
         return PreloadIOEvent(
@@ -102,55 +101,101 @@ def _parse_event_line(line: str) -> PreloadIOEvent | None:
             fd=int(parts[2]),
             pid=int(parts[3]),
             tid=int(parts[4]),
+            syscall_tid_checked=is_preload_socket_suppress_active(),
         )
     except ValueError:
         return None
 
 
 # ---------------------------------------------------------------------------
-# Direct pipe-fd setter via ctypes (bypasses cached env-var lookup)
+# Direct preload C API helpers via ctypes
 # ---------------------------------------------------------------------------
+
+_symbol_lock = real_lock()
+_symbols_resolved = False
+_fn_set_pipe_fd: Any = None
+_fn_set_pipe_read_fd: Any = None
+_fn_set_thread_bypass: Any = None
+_fn_set_socket_suppress: Any = None
+
+
+def _resolve_preload_symbols() -> None:
+    """Resolve exported ``libfrontrun_io`` C functions once."""
+    global _symbols_resolved, _fn_set_pipe_fd, _fn_set_pipe_read_fd
+    global _fn_set_thread_bypass, _fn_set_socket_suppress
+    if _symbols_resolved:
+        return
+    with _symbol_lock:
+        if _symbols_resolved:
+            return
+        try:
+            lib = ctypes.CDLL(None)
+        except OSError:
+            _symbols_resolved = True
+            return
+        for name in (
+            "frontrun_io_set_pipe_fd",
+            "frontrun_io_set_pipe_read_fd",
+            "frontrun_io_set_thread_bypass",
+            "frontrun_io_set_socket_suppress",
+        ):
+            try:
+                func = getattr(lib, name)
+                func.argtypes = [ctypes.c_int]
+                func.restype = None
+            except (OSError, AttributeError):
+                func = None
+            if name == "frontrun_io_set_pipe_fd":
+                _fn_set_pipe_fd = func
+            elif name == "frontrun_io_set_pipe_read_fd":
+                _fn_set_pipe_read_fd = func
+            elif name == "frontrun_io_set_thread_bypass":
+                _fn_set_thread_bypass = func
+            elif name == "frontrun_io_set_socket_suppress":
+                _fn_set_socket_suppress = func
+        _symbols_resolved = True
 
 
 def _set_preload_pipe_fd(fd: int) -> bool:
-    """Directly set the pipe fd in the LD_PRELOAD library.
-
-    The Rust preload library caches ``FRONTRUN_IO_FD`` on first use, so
-    setting the env var after any I/O has occurred (e.g. during Python
-    startup) has no effect.  This function calls the exported
-    ``frontrun_io_set_pipe_fd`` symbol to update the cached value directly.
-
-    Returns ``True`` if the call succeeded, ``False`` if the library
-    is not loaded or the symbol is unavailable.
-    """
-    try:
-        lib = ctypes.CDLL(None)
-        func = lib.frontrun_io_set_pipe_fd
-        func.argtypes = [ctypes.c_int]
-        func.restype = None
-        func(fd)
-        return True
-    except (OSError, AttributeError):
+    """Directly set the pipe write fd in the LD_PRELOAD library."""
+    _resolve_preload_symbols()
+    if _fn_set_pipe_fd is None:
         return False
+    _fn_set_pipe_fd(fd)
+    return True
 
 
 def _set_preload_pipe_read_fd(fd: int) -> bool:
-    """Tell the LD_PRELOAD library which fd is the pipe read end.
-
-    Reads on this fd bypass interception entirely — no ``ensure_fd_mapped``
-    overhead, no ``FD_MAP`` contention.  This prevents deadlocks where the
-    pipe reader thread blocks on FD_MAP inside LD_PRELOAD's ``read()`` hook
-    while holding ``_pipe_lock``.
-    """
-    try:
-        lib = ctypes.CDLL(None)
-        func = lib.frontrun_io_set_pipe_read_fd
-        func.argtypes = [ctypes.c_int]
-        func.restype = None
-        func(fd)
-        return True
-    except (OSError, AttributeError):
+    """Tell the LD_PRELOAD library which fd is the pipe read end."""
+    _resolve_preload_symbols()
+    if _fn_set_pipe_read_fd is None:
         return False
+    _fn_set_pipe_read_fd(fd)
+    return True
+
+
+def _set_preload_thread_bypass(enabled: bool) -> bool:
+    """Toggle per-thread interception bypass in the LD_PRELOAD library."""
+    _resolve_preload_symbols()
+    if _fn_set_thread_bypass is None:
+        return False
+    _fn_set_thread_bypass(1 if enabled else 0)
+    return True
+
+
+def set_preload_socket_suppress(delta: int) -> bool:
+    """Adjust the current thread's synchronous socket suppression depth."""
+    _resolve_preload_symbols()
+    if _fn_set_socket_suppress is None:
+        return False
+    _fn_set_socket_suppress(delta)
+    return True
+
+
+def is_preload_socket_suppress_active() -> bool:
+    """Return True when ``frontrun_io_set_socket_suppress`` is loaded and available."""
+    _resolve_preload_symbols()
+    return _fn_set_socket_suppress is not None
 
 
 # ---------------------------------------------------------------------------
@@ -161,27 +206,17 @@ def _set_preload_pipe_read_fd(fd: int) -> bool:
 class IOEventDispatcher:
     """Stream I/O events from the preload library via a pipe.
 
-    Creates an ``os.pipe()`` and sets ``FRONTRUN_IO_FD`` to the write-end
-    fd so the Rust preload library writes events there instead of to a
-    log file.  A daemon thread reads the pipe and dispatches events to
-    registered listeners.
+    Creates an ``os.pipe()`` and configures the Rust preload library to write
+    events to the write end.  A daemon thread reads the pipe using
+    :mod:`selectors` (avoiding ``select.select``'s 1024 fd limit) and
+    dispatches events to registered listeners.
 
-    Usage::
-
-        dispatcher = IOEventDispatcher()
-        dispatcher.add_listener(lambda ev: print(ev))
-        dispatcher.start()
-        # ... run code under LD_PRELOAD / DYLD_INSERT_LIBRARIES ...
-        dispatcher.stop()
-
-    Or as a context manager::
-
-        with IOEventDispatcher() as dispatcher:
-            dispatcher.add_listener(my_callback)
-            # ... run code ...
+    Pass ``record_events=False`` when listeners consume events directly (such
+    as DPOR exploration) so :attr:`events` does not accumulate every event for
+    the lifetime of the run.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, record_events: bool = True) -> None:
         self._read_fd: int | None = None
         self._write_fd: int | None = None
         self._reader_thread: threading.Thread | None = None
@@ -189,19 +224,18 @@ class IOEventDispatcher:
         # Use real (non-cooperative) locks so the background reader thread
         # is never affected by frontrun's cooperative lock patching.
         self._lock = real_lock()
-        self._pipe_lock = real_lock()  # serialises pipe reads between reader thread and poll()
+        self._dispatch_lock = real_lock()  # establishes FIFO order + delivery barrier for poll()
+        self._pipe_lock = real_lock()  # serialises pipe reads/close between reader thread and poll()
         self._buf = b""  # partial-line buffer, protected by _pipe_lock
         self._started = False
         self._stopped = False
+        self._record_events = record_events
         self._events: list[PreloadIOEvent] = []
+        self._errors: list[str] = []
+        self._env_token: str | None = None
 
     def add_listener(self, listener: IOEventListener) -> None:
-        """Register a callback invoked for each arriving I/O event.
-
-        Listeners are called from the reader thread in the order events
-        arrive through the pipe.  Keep listener work minimal to avoid
-        back-pressure on the pipe.
-        """
+        """Register a callback invoked for each arriving I/O event."""
         with self._lock:
             self._listeners.append(listener)
 
@@ -216,8 +250,24 @@ class IOEventDispatcher:
         with self._lock:
             return list(self._events)
 
+    @property
+    def error_count(self) -> int:
+        """Number of listener or transport errors encountered so far."""
+        with self._lock:
+            return len(self._errors)
+
+    @property
+    def errors(self) -> tuple[str, ...]:
+        """Immutable snapshot of listener/transport error descriptions."""
+        with self._lock:
+            return tuple(self._errors)
+
+    def _record_error(self, message: str) -> None:
+        with self._lock:
+            self._errors.append(message)
+
     def start(self) -> None:
-        """Create the pipe, set the env var, and start the reader thread."""
+        """Create the pipe, activate the preload transport, and start the reader thread."""
         if self._started:
             return
         r, w = os.pipe()
@@ -228,17 +278,14 @@ class IOEventDispatcher:
 
         self._read_fd = r
         self._write_fd = w
-        os.environ["FRONTRUN_IO_FD"] = str(w)
-        # Also clear FRONTRUN_IO_LOG so the Rust side prefers the pipe.
-        os.environ.pop("FRONTRUN_IO_LOG", None)
-        # Directly update the cached pipe fd in the LD_PRELOAD library.
-        # The Rust side caches FRONTRUN_IO_FD on first use, so setting the
-        # env var alone is not enough if any I/O occurred during startup.
-        _set_preload_pipe_fd(w)
-        # Tell the LD_PRELOAD library which fd is the pipe read end so it
-        # skips interception on reads from it (avoids ensure_fd_mapped
-        # overhead and FD_MAP contention that can deadlock the reader thread).
+        # PID-scope the env var so any subprocess spawned while the dispatcher
+        # is active ignores this O_CLOEXEC fd number in its own address space.
+        self._env_token = f"{os.getpid()}:{w}"
+        os.environ["FRONTRUN_IO_FD"] = self._env_token
+        # Tell the LD_PRELOAD library which fd is the pipe read end BEFORE
+        # enabling writes, so reads on `r` always bypass interception.
         _set_preload_pipe_read_fd(r)
+        _set_preload_pipe_fd(w)
 
         self._reader_thread = threading.Thread(
             target=self._reader_loop,
@@ -250,14 +297,13 @@ class IOEventDispatcher:
 
     def stop(self) -> None:
         """Close the write end and wait for the reader thread to drain."""
-        if self._stopped:
+        if not self._started or self._stopped:
             return
         self._stopped = True
 
-        # Reset the cached pipe fds in the LD_PRELOAD library before closing,
-        # so the Rust side stops writing to the about-to-be-closed fd.
+        # Disable writes and wait for in-flight Rust writers to finish BEFORE
+        # closing self._write_fd (prevents TOCTOU write-into-reused-fd).
         _set_preload_pipe_fd(-1)
-        _set_preload_pipe_read_fd(-1)
 
         # Close write end so the reader sees EOF.
         if self._write_fd is not None:
@@ -267,116 +313,144 @@ class IOEventDispatcher:
                 pass
             self._write_fd = None
 
-        os.environ.pop("FRONTRUN_IO_FD", None)
+        if self._env_token is not None and os.environ.get("FRONTRUN_IO_FD") == self._env_token:
+            os.environ.pop("FRONTRUN_IO_FD", None)
+        self._env_token = None
 
+        reader_exited = True
         if self._reader_thread is not None:
             self._reader_thread.join(timeout=5.0)
+            reader_exited = not self._reader_thread.is_alive()
 
-        # Close read end after reader exits.
-        if self._read_fd is not None:
-            try:
-                os.close(self._read_fd)
-            except OSError:
-                pass
-            self._read_fd = None
+        # Clear PIPE_READ_FD and close read_fd only AFTER the reader thread has
+        # drained and exited, and guard _read_fd closure under _pipe_lock so a
+        # concurrent poll() never reads a closed or reused fd.
+        if reader_exited:
+            _set_preload_pipe_read_fd(-1)
+            with self._pipe_lock:
+                if self._read_fd is not None:
+                    try:
+                        os.close(self._read_fd)
+                    except OSError:
+                        pass
+                    self._read_fd = None
 
     def _read_parse_dispatch(self) -> tuple[list[PreloadIOEvent], bool, bool]:
-        """Read pipe data, parse events, and dispatch to listeners — all under ``_pipe_lock``.
+        """Read pipe data, parse events, and dispatch to listeners in strict FIFO order.
 
-        Holding ``_pipe_lock`` across the entire read→parse→dispatch cycle
-        ensures there is no window where an event has been read from the pipe
-        but not yet delivered to listeners.  Without this, ``poll()`` (called
-        from the DPOR scheduling path) could see an empty pipe while the
-        reader thread is mid-dispatch, causing I/O events to be attributed
-        to a later scheduling step and triggering exponential DPOR path
-        explosion on free-threaded Python.
+        Holding ``_dispatch_lock`` across both reading and listener delivery
+        guarantees that ``poll()`` acts as a true delivery barrier: when
+        ``poll()`` returns, every event already in the pipe (including any
+        batch being dispatched by the background reader) has been delivered to
+        all registered listeners.
 
-        Returns ``(events, got_data, eof)`` where *got_data* is True when at
-        least one byte was read from the pipe, and *eof* is True only on a
-        genuine end-of-file (an empty ``os.read`` because the write end was
-        closed) or an unrecoverable read error.  A ``BlockingIOError`` — the
-        pipe was emptied by a concurrent ``poll()`` drain while the write end
-        is still open — is NOT EOF, so the reader must keep running.
+        Returns ``(events, got_data, eof)``.
         """
-        with self._pipe_lock:
-            assert self._read_fd is not None
-            got_data = False
-            eof = False
-            while True:
-                try:
-                    chunk = os.read(self._read_fd, 65536)
-                except BlockingIOError:
-                    # Pipe currently empty (e.g. a concurrent poll() already
-                    # drained it).  The write end is still open — not EOF.
-                    break
-                except OSError:
-                    # Hard read error (e.g. the fd was closed) — the reader
-                    # cannot continue.
-                    eof = True
-                    break
-                if not chunk:
-                    eof = True  # write end closed → genuine EOF
-                    break
-                got_data = True
-                self._buf += chunk
-            events: list[PreloadIOEvent] = []
-            while b"\n" in self._buf:
-                line_bytes, self._buf = self._buf.split(b"\n", 1)
-                line = line_bytes.decode("utf-8", errors="replace")
-                event = _parse_event_line(line)
-                if event is not None:
-                    events.append(event)
-            # Dispatch while still holding _pipe_lock so that poll() callers
-            # are guaranteed to see all dispatched events in listener buffers
-            # by the time they acquire _pipe_lock themselves.
+        with self._dispatch_lock:
+            with self._pipe_lock:
+                read_fd = self._read_fd
+                if read_fd is None:
+                    return [], False, True
+                got_data = False
+                eof = False
+                chunks: list[bytes] = []
+                while True:
+                    try:
+                        chunk = os.read(read_fd, 65536)
+                    except BlockingIOError:
+                        break
+                    except OSError as exc:
+                        if not self._stopped:
+                            self._record_error(f"pipe read error: {type(exc).__name__}: {exc}")
+                        eof = True
+                        break
+                    if not chunk:
+                        eof = True
+                        break
+                    got_data = True
+                    chunks.append(chunk)
+                if not chunks:
+                    return [], got_data, eof
+
+                buf = self._buf + (chunks[0] if len(chunks) == 1 else b"".join(chunks))
+                if b"\n" not in buf:
+                    self._buf = buf
+                    return [], got_data, eof
+
+                lines = buf.split(b"\n")
+                self._buf = lines.pop()
+                events: list[PreloadIOEvent] = []
+                for line_bytes in lines:
+                    line = line_bytes.decode("utf-8", errors="replace")
+                    event = _parse_event_line(line)
+                    if event is not None:
+                        events.append(event)
+
+                if events:
+                    with self._lock:
+                        if self._record_events:
+                            self._events.extend(events)
+                        listeners = list(self._listeners)
+                else:
+                    listeners = []
             for event in events:
-                with self._lock:
-                    self._events.append(event)
-                    listeners = list(self._listeners)
                 for listener in listeners:
-                    listener(event)
-        return events, got_data, eof
+                    try:
+                        listener(event)
+                    except Exception as exc:
+                        # Record the failure so exploration certification fails
+                        # closed, without killing the daemon reader thread.
+                        self._record_error(f"listener error: {type(exc).__name__}: {exc}")
+            return events, got_data, eof
 
     def _reader_loop(self) -> None:
-        """Background thread: wait for pipe data via select, then read and dispatch."""
-        assert self._read_fd is not None
-        read_fd = self._read_fd
-        while True:
+        """Background thread: wait for pipe data via selectors, then read and dispatch."""
+        _set_preload_thread_bypass(True)
+        selector: selectors.BaseSelector | None = None
+        try:
+            read_fd = self._read_fd
+            if read_fd is None:
+                return
             try:
-                ready, _, _ = _select_mod.select([read_fd], [], [], 0.05)
-            except (OSError, ValueError):
-                break
-            if not ready:
-                continue
-            _events, _got_data, eof = self._read_parse_dispatch()
-            if eof:
-                # Genuine EOF (write end closed) or an unrecoverable read
-                # error.  A concurrent poll() draining the pipe first yields
-                # BlockingIOError (eof=False), which must NOT stop the reader.
-                break
+                selector = selectors.DefaultSelector()
+                selector.register(read_fd, selectors.EVENT_READ)
+            except (OSError, ValueError) as exc:
+                if not self._stopped:
+                    self._record_error(f"selector init error: {type(exc).__name__}: {exc}")
+                return
+            while True:
+                try:
+                    ready = selector.select(timeout=0.05)
+                except (OSError, ValueError) as exc:
+                    if not self._stopped:
+                        self._record_error(f"selector poll error: {type(exc).__name__}: {exc}")
+                    break
+                if not ready:
+                    if self._stopped and self._write_fd is None:
+                        _events, _got_data, eof = self._read_parse_dispatch()
+                        if eof:
+                            break
+                    continue
+                _events, _got_data, eof = self._read_parse_dispatch()
+                if eof:
+                    break
+        except Exception as exc:
+            if not self._stopped:
+                self._record_error(f"reader loop error: {type(exc).__name__}: {exc}")
+        finally:
+            if selector is not None:
+                try:
+                    selector.close()
+                except Exception:
+                    pass
+            _set_preload_thread_bypass(False)
 
     def poll(self) -> None:
-        """Synchronously flush pipe data and dispatch events.
-
-        The background reader thread may have consumed bytes from the pipe
-        but not yet dispatched them to listeners (it holds ``_pipe_lock``
-        across the entire read→parse→dispatch cycle).  A ``select(0)``
-        guard would see an empty pipe and return early, missing events
-        that are mid-dispatch.
-
-        Instead, we always call ``_read_parse_dispatch()`` which acquires
-        ``_pipe_lock``.  This synchronises with any in-progress reader
-        dispatch *and* reads any remaining data from the pipe (the read
-        end is non-blocking, so this is cheap when the pipe is empty).
-        The pipe read fd is excluded from LD_PRELOAD interception via
-        ``is_pipe_fd()``, so calling ``os.read`` on it incurs no extra
-        syscall overhead.
-        """
-        if self._read_fd is None or self._stopped:
+        """Synchronously flush pipe data and dispatch events."""
+        if self._stopped or self._read_fd is None:
             return
         self._read_parse_dispatch()
 
-    # Context manager support
     def __enter__(self) -> IOEventDispatcher:
         self.start()
         return self

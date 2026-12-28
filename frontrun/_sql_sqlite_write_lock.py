@@ -17,7 +17,7 @@ _RESOURCE_PREFIX = "sqlite:write-lock:"
 _KEYWORD = re.compile(r"(?:[\s;\ufeff]|--[^\n]*|/\*.*?(?:\*/|$))*+([A-Z_][\w$]*)", re.I | re.S)
 
 
-def _sqlite_statement_needs_write_lock(operation: str) -> bool:
+def _single_sqlite_statement_needs_write_lock(operation: str) -> bool:
     first = _KEYWORD.match(operation)
     if first is None:
         return True
@@ -36,6 +36,32 @@ def _sqlite_statement_needs_write_lock(operation: str) -> bool:
 
             return not isinstance(access.ast, exp.Query) or bool(access.write_tables)
     return keyword not in {"SELECT", "VALUES", "EXPLAIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"}
+
+
+def _split_sqlite_statements(operation: str) -> list[str]:
+    """Split *operation* on top-level semicolons outside literals and comments."""
+    from frontrun._sql_params import _split_literal_segments
+
+    stmts: list[str] = []
+    current: list[str] = []
+    for text, is_protected in _split_literal_segments(operation):
+        if is_protected:
+            current.append(text)
+            continue
+        parts = text.split(";")
+        current.append(parts[0])
+        for part in parts[1:]:
+            stmts.append("".join(current))
+            current = [part]
+    stmts.append("".join(current))
+    return stmts
+
+
+def _sqlite_statement_needs_write_lock(operation: str) -> bool:
+    stmts = [s for s in _split_sqlite_statements(operation) if _KEYWORD.match(s) is not None]
+    if not stmts:
+        return True
+    return any(_single_sqlite_statement_needs_write_lock(stmt) for stmt in stmts)
 
 
 def is_sqlite_write_lock(resource_id: str) -> bool:

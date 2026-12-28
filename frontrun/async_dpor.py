@@ -77,13 +77,14 @@ from frontrun._async_cooperative import (
     _patch_asyncio_event,
     _patch_asyncio_lock,
     _patch_asyncio_queue_condition,
-    _real_asyncio_condition,
+    _patch_asyncio_semaphore_barrier,
     _real_asyncio_sleep,
     _release_task_async_locks,
     _reset_async_lock_state,
     _unpatch_asyncio_event,
     _unpatch_asyncio_lock,
     _unpatch_asyncio_queue_condition,
+    _unpatch_asyncio_semaphore_barrier,
     _wake_parked_async_primitive_waiters,
 )
 from frontrun._async_dpor_replay import _ReplayAsyncScheduler
@@ -116,6 +117,7 @@ from frontrun._dpor_core import (
     sync_clock_actor,
     wake_sync_id,
 )
+from frontrun._dpor_core.utils import stable_str_key
 from frontrun._opcode_observer import (
     OpcodeTraceHandle,
     ShadowStack,
@@ -126,6 +128,7 @@ from frontrun._opcode_observer import (
     start_opcode_trace,
     stop_opcode_trace,
     uninstall_thread_opcode_trace,
+    unwind_shadow_stack_for_exception,
 )
 from frontrun._redis_client_async import patch_redis_async, unpatch_redis_async
 from frontrun._sql_cursor import clear_sql_metadata, get_lock_timeout, patch_sql, set_lock_timeout, unpatch_sql
@@ -176,7 +179,7 @@ _in_trace_processing: contextvars.ContextVar[bool] = contextvars.ContextVar("_in
 
 
 # ---------------------------------------------------------------------------
-# Object key helper (shared with sync dpor.py)
+# Object key helper (shared with sync _dpor_runtime)
 # ---------------------------------------------------------------------------
 
 
@@ -241,12 +244,15 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         clock_actor_id: int | None = None,
         user_timers_pending: Callable[[], bool] | None = None,
         clock_diagnostics: bool = False,
+        baseline_threads: list[threading.Thread] | None = None,
     ) -> None:
         super().__init__(deadlock_timeout=deadlock_timeout)
-        self._condition = _real_asyncio_condition()
         self.engine: Any = engine
+        self._pinned_engine = _PathPinnedEngine(engine, 0)
         self.execution = execution
         self._num_engine_tasks = num_tasks
+        self._truncated = False
+        self._row_lock_redirected = False
         # Exact deadlock detection (virtual clock only): a pending confirm
         # task re-checks a "nobody engine-runnable, no deadline pending"
         # observation after the loop's in-flight wake callbacks have drained.
@@ -258,15 +264,11 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         self._autojump_seq_at_arm = 0
         self._schedule_seq = 0
         self._deadlock_confirm_progress: int | None = None
-        # Baseline OS threads alive at scheduler construction (weak refs so a
-        # baseline thread that exits and is GC'd drops out, and a new external
-        # thread reusing its id() cannot be misclassified as baseline).  A live
-        # non-baseline thread — e.g. one the explored code spawned — may still
-        # wake a parked task via loop.call_soon_threadsafe, so exact-deadlock
-        # detection must decline while any such thread is alive (mirrors the
-        # sync DporScheduler._has_live_external_threads guard).
+        # Baseline OS threads alive before the exploration began (passed in
+        # from _explore_async_dpor so a helper thread spawned during execution
+        # 1 stays classified as an external thread in execution 2+).
         self._baseline_thread_keys: weakref.WeakSet[threading.Thread] = weakref.WeakSet(
-            t for t in threading.enumerate() if t.is_alive()
+            baseline_threads if baseline_threads is not None else (t for t in threading.enumerate() if t.is_alive())
         )
         # Free-threaded CPython inherits contextvars into new Thread objects by
         # default.  A worker-spawned external thread can therefore inherit this
@@ -286,6 +288,8 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         self._clock_diagnostics = clock_diagnostics
         self._deadlines = DeadlineCoordinator()
         self._naturally_blocked: set[int] = set()
+        self._kick_tasks: set[asyncio.Task[None]] = set()
+        self._registered_groups: set[tuple[int, int]] = set()
         self._last_scheduled_path_id: int | None = None
         self._current_path_id: int | None = None
         self._current_task_consumed = False
@@ -294,6 +298,7 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         # Non-sleep async timeouts live only in _deadlines because their
         # tokens own the cancellation/expiry state.
         self._sleepers: dict[int, float] = {}
+        self._timeout_cancel_pending: set[int] = set()
         self._current_task: int | None = None
         self._detect_sql = detect_sql
         self._detect_redis = detect_redis
@@ -323,7 +328,6 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         self._row_lock_registry = RowLockRegistry()
         self._active_row_locks: dict[str, int] = self._row_lock_registry._active_row_locks
         self._task_row_locks: dict[int, set[str]] = self._row_lock_registry._task_row_locks
-        self._row_lock_ids: dict[str, int] = self._row_lock_registry._row_lock_ids
         self._row_lock_protocol = AsyncRowLockProtocol(self, self._row_lock_registry)
 
         # The clock actor starts blocked; it becomes runnable only when a
@@ -348,7 +352,8 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
 
     def _sync_clock_actor(self) -> None:
         """Keep the clock actor's enabledness in step with pending deadlines."""
-        sync_clock_actor(self.execution, self._clock_actor_id, self._clock_mode, self._has_pending_deadlines())
+        has_pending = self._has_pending_deadlines() and not self._timeout_cancel_pending
+        sync_clock_actor(self.execution, self._clock_actor_id, self._clock_mode, has_pending)
 
     def _prefer_clock_actor(self) -> None:
         """Prioritize a newly armed explored timeout at the next new branch."""
@@ -367,11 +372,20 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
             # it to tell whether the jump it was armed for is still owed.
             self._schedule_seq += 1
 
-    def on_task_suspended(self, task_id: int) -> None:
+    async def _kick_suspended_task(self, task_id: int) -> None:
+        if task_id not in self._naturally_blocked:
+            return
+        await self.kick_stalled_schedule(task_id)
+
+    def on_task_suspended(self, task_id: int, yielded: Any = None) -> None:
+        if yielded is None or (isinstance(yielded, asyncio.Future) and yielded.done()):
+            return
         if self._deadlines.in_timed_wait(task_id) or self._bridge_sync_io:
             self._naturally_blocked.add(task_id)
             self.execution.block_thread(task_id)
-            asyncio.get_running_loop().create_task(self.kick_stalled_schedule(task_id))
+            kick_task = asyncio.get_running_loop().create_task(self._kick_suspended_task(task_id))
+            self._kick_tasks.add(kick_task)
+            kick_task.add_done_callback(self._kick_tasks.discard)
 
     def on_task_resumed(self, task_id: int) -> None:
         if task_id in self._naturally_blocked:
@@ -391,6 +405,8 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
             if next_task is not None:
                 self._set_current_task(next_task)
             else:
+                self._current_task = None
+                self._current_path_id = None
                 self._current_task_consumed = False
             self._notify_waiters_soon()
 
@@ -411,6 +427,11 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         fire = getattr(event.token, "fire", None)
         if fire is not None:
             fire()
+        if tid in self._sleepers:
+            # Keep the clock actor blocked until the sleeping task processes
+            # its pending CancelledError, preventing consecutive synchronous
+            # clock advances from jumping past the expired deadline.
+            self._timeout_cancel_pending.add(tid)
         self._naturally_blocked.discard(tid)
         self._lock_blocked.pop(tid, None)
         self._event_blocked.discard(tid)
@@ -449,6 +470,8 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         deadline, block in the engine, release the turn, then wait for the
         clock-actor advance and for the engine to schedule us again.
         """
+        task = asyncio.current_task()
+        cancelling_before = task.cancelling() if task is not None else 0
         depth = _in_scheduler_pause.get()
         _in_scheduler_pause.set(depth + 1)
         try:
@@ -484,32 +507,41 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
                     while task_id in self._sleepers:
                         if self._finished or self._error:
                             self._sleepers.pop(task_id, None)
+                            self._timeout_cancel_pending.discard(task_id)
                             self._deadlines.cancel_sleep(task_id)
                             self.execution.unblock_thread(task_id)
                             self._sync_clock_actor()
                             return
+                        if task is not None and task.cancelling() > cancelling_before:
+                            await _real_asyncio_sleep(0)
+                            continue
                         try:
                             await frontrun_wait_for(self._condition.wait(), timeout=self.deadlock_timeout)
                         except TimeoutError:
-                            self._error = SchedulerTimeoutError(
-                                f"Deadlock: task {task_id} sleeping until t={deadline} was never woken"
-                            )
+                            if self._error is None:
+                                self._error = SchedulerTimeoutError(
+                                    f"Deadlock: task {task_id} sleeping until t={deadline} was never woken"
+                                )
+                                self._on_error_set()
                             self._condition.notify_all()
                             self._sleepers.pop(task_id, None)
+                            self._timeout_cancel_pending.discard(task_id)
                             self._deadlines.cancel_sleep(task_id)
                             self.execution.unblock_thread(task_id)
-                            self._on_error_set()
                             return
+                    if task is not None and task.cancelling() > cancelling_before:
+                        await _real_asyncio_sleep(0)
                     # Phase 2: woken — wait until the engine schedules us again.
                     while not (self._finished or self._error) and self._current_task != task_id:
                         try:
                             await frontrun_wait_for(self._condition.wait(), timeout=self.deadlock_timeout)
                         except TimeoutError:
-                            self._error = SchedulerTimeoutError(
-                                f"Deadlock: task {task_id} woke at t={deadline} but was never rescheduled"
-                            )
+                            if self._error is None:
+                                self._error = SchedulerTimeoutError(
+                                    f"Deadlock: task {task_id} woke at t={deadline} but was never rescheduled"
+                                )
+                                self._on_error_set()
                             self._condition.notify_all()
-                            self._on_error_set()
                             return
                 except BaseException:
                     # A virtual timeout (asyncio.wait_for / timeout) cancelling
@@ -518,6 +550,7 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
                     # later genuine deadlock look like a pending timer (and be
                     # misreported as an inconclusive scheduler timeout).
                     self._sleepers.pop(task_id, None)
+                    self._timeout_cancel_pending.discard(task_id)
                     self._deadlines.cancel_sleep(task_id)
                     self.execution.unblock_thread(task_id)
                     self._sync_clock_actor()
@@ -625,12 +658,13 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
                             sleepers=sorted(self._sleepers),
                             done=sorted(self._tasks_done),
                         )
-                        self._error = DeadlockError(f"Deadlock detected by virtual clock: {desc}", desc)
-                        # Wake tasks parked on cooperative events so they
-                        # free-run to completion and run_all can raise the
-                        # DeadlockError (tasks parked on cooperative locks
-                        # unstick when their holders finish and force-release).
-                        self._on_error_set()
+                        if self._error is None:
+                            self._error = DeadlockError(f"Deadlock detected by virtual clock: {desc}", desc)
+                            # Wake tasks parked on cooperative events so they
+                            # free-run to completion and run_all can raise the
+                            # DeadlockError (tasks parked on cooperative locks
+                            # unstick when their holders finish and force-release).
+                            self._on_error_set()
                         self._condition.notify_all()
                         return
                 await _real_asyncio_sleep(min(0.01, max(0.001, self.deadlock_timeout / 10.0)))
@@ -776,23 +810,44 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
                 self._last_scheduled_path_id = None
                 return None
             scheduled = self.engine.schedule(self.execution)
+            if scheduled is None and (
+                getattr(self.execution, "truncated", False) or getattr(self.execution, "aborted", False)
+            ):
+                if getattr(self.execution, "truncated", False):
+                    self._truncated = True
+                self._finished = True
+                self._last_scheduled_path_id = None
+                return None
             path_position = getattr(self.engine, "path_position", None)
             self._last_scheduled_path_id = path_position - 1 if path_position is not None else None
             if scheduled is not None and scheduled == self._clock_actor_id:
                 if not self._advance_virtual_clock():
-                    self.execution.discard_last_schedule_step(scheduled)
+                    if hasattr(self.engine, "discard_last_schedule_step"):
+                        self.engine.discard_last_schedule_step(self.execution, scheduled)
+                    else:
+                        self.execution.discard_last_schedule_step(scheduled)
                 continue
             # Shared with the sync scheduler: redirect to the lock holder when the
             # engine picks a lock-blocked task, or drop a stale entry whose holder
             # has finished.
-            return apply_lock_blocked_override(scheduled, self._lock_blocked, self._tasks_done)
+            overridden = apply_lock_blocked_override(scheduled, self._lock_blocked, self._tasks_done)
+            if overridden != scheduled and scheduled is not None:
+                self._row_lock_redirected = True
+            return overridden
 
     # -- InterleavedLoop policy -----------------------------------------
 
     def should_proceed(self, task_id: Any, marker: Any = None) -> bool:
         if self._current_task is None:
-            self._finished = True
-            return True
+            if len(self._tasks_done) >= self._num_engine_tasks:
+                self._finished = True
+                return True
+            next_task = self._schedule_next()
+            if next_task is not None:
+                self._set_current_task(next_task)
+                self._condition.notify_all()
+            else:
+                return False
         if self._current_task == task_id:
             return True
         # If the currently-scheduled task is blocked on a lock held by
@@ -825,7 +880,7 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
             # instead of 2 for two tasks with a single lock).
             already_holds_lock = isinstance(task_id, int) and bool(_async_task_held_locks.get(task_id))
             if self._detect_sql or self._detect_redis or already_holds_lock:
-                self.report_task_access(task_id, _SHARED_SYNC_ACQUIRE_KEY, "write")
+                self.report_task_first_access(task_id, _SHARED_SYNC_ACQUIRE_KEY, "write")
 
         self._current_task_consumed = True
 
@@ -837,17 +892,21 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         # _wait_watching_progress, sleep_until, and the exact-deadlock confirm —
         # goes through one mechanism.
         _wake_parked_async_primitive_waiters()
+        if isinstance(self._error, (DeadlockError, SchedulerTimeoutError)):
+            for tid in list(self._tasks_done):
+                _release_task_async_locks(tid)
         protocol = getattr(self, "_row_lock_protocol", None)
         if protocol is not None:
             protocol.wake_all()
 
     def _handle_timeout(self, task_id: Any, marker: Any = None) -> bool:
-        self._error = SchedulerTimeoutError(
-            f"Deadlock: DPOR async scheduler wants task {self._current_task} "
-            f"but task {task_id} is waiting at marker {marker!r}"
-        )
+        if self._error is None:
+            self._error = SchedulerTimeoutError(
+                f"Deadlock: DPOR async scheduler wants task {self._current_task} "
+                f"but task {task_id} is waiting at marker {marker!r}"
+            )
+            self._on_error_set()
         self._condition.notify_all()
-        self._on_error_set()
         return True
 
     def _setup_task_context(self, task_id: Any) -> None:
@@ -857,16 +916,9 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         # Async DPOR runs all tasks on one event-loop thread, so the DPOR
         # scheduler/thread-id and transaction state must be task-aware
         # (contextvar-backed) rather than per-thread.
-        from frontrun._io_detection import (
-            set_dpor_scheduler_task,
-            set_dpor_thread_id_task,
-            set_io_reporter_task,
-            set_tx_store_task,
-        )
+        from frontrun._io_detection import _UNSET, push_task_dpor_context
 
-        set_dpor_scheduler_task(self)
-        set_dpor_thread_id_task(task_id)
-
+        io_reporter: Any = _UNSET
         if self._detect_sql or self._detect_redis:
 
             def _io_reporter(resource_id: str, kind: str) -> None:
@@ -875,14 +927,30 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
                 current_task = _task_id_var.get()
                 if current_task is None:
                     current_task = task_id
-                object_key = _make_object_key(hash(resource_id), resource_id)
+                object_key = _make_object_key(stable_str_key(resource_id), resource_id)
                 with self._pending_io_lock:
                     self._pending_io.setdefault(current_task, []).append((object_key, kind))
+                if resource_id.startswith("sql:") and threading.get_ident() == self._event_loop_thread_id:
+                    parts = resource_id.split(":")
+                    if len(parts) >= 2:
+                        table_name = parts[1]
+                        group_str = f"sql_group:{table_name}"
+                        group_id = _make_object_key(stable_str_key(group_str), group_str)
+                        pair = (object_key, group_id)
+                        if pair not in self._registered_groups:
+                            self._registered_groups.add(pair)
+                            self.engine.register_resource_group(object_key, group_id)
 
-            set_io_reporter_task(_io_reporter)
+            io_reporter = _io_reporter
 
         # Reset transaction state for this task in a fresh per-task store.
-        store = set_tx_store_task()
+        tokens, store = push_task_dpor_context(
+            scheduler=self,
+            thread_id=task_id,
+            io_reporter=io_reporter,
+            tx_store=True,
+        )
+        self._task_ctx_tokens[task_id] = tokens
         store._in_transaction = False
         store._is_autobegin = False
         store._tx_buffer = []
@@ -910,6 +978,8 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         try:
             await super().run_all(wrapped, timeout=timeout, detect_external_deadlock=detect_external_deadlock)
         except Exception:
+            if self._internal_error is not None:
+                raise self._internal_error from None
             # A scheduler abort makes the remaining tasks free-run to completion
             # under false pretenses (for example, parked event waits return on an
             # unset event). The base run_all surfaces resulting task errors before
@@ -918,13 +988,17 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
                 raise self._error from None
             raise
         finally:
-            for background in (self._deadlock_confirm_task, self._autojump_task):
-                if background is not None and not background.done():
-                    background.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await background
-            self._stop_opcode_trace()
-            self._shadow_stacks.clear()
+            try:
+                pending_kicks = list(self._kick_tasks)
+                self._kick_tasks.clear()
+                for background in (self._deadlock_confirm_task, self._autojump_task, *pending_kicks):
+                    if background is not None and not background.done():
+                        background.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await background
+            finally:
+                self._stop_opcode_trace()
+                self._shadow_stacks.clear()
 
     async def _mark_done(self, task_id: Any) -> None:
         """Mark a task as finished in both InterleavedLoop and the DPOR engine."""
@@ -935,18 +1009,21 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         # If this was the current task, schedule the next one
         async with self._condition:
             self._tasks_done.add(task_id)
+            if isinstance(task_id, int):
+                self._naturally_blocked.discard(task_id)
             # Drop stale virtual-clock deadlines (safety net) and retire the
             # clock actor once every real task finished.
             if self.virtual_clock is not None:
                 self._sleepers.pop(task_id, None)
+                self._timeout_cancel_pending.discard(task_id)
                 self._deadlines.cancel(task_id)
                 self._sync_clock_actor()
             retire_actor_if_done(self.execution, self._clock_actor_id, len(self._tasks_done), self._num_engine_tasks)
             if self._current_task == task_id:
                 next_task = self._schedule_next()
                 self._set_current_task(next_task)
-                if next_task is None and len(self._tasks_done) >= self._num_engine_tasks:
-                    self._finished = True
+            if len(self._tasks_done) >= self._num_engine_tasks:
+                self._finished = True
             self._condition.notify_all()
 
     def _cleanup_task_context(self, task_id: Any) -> None:
@@ -958,23 +1035,19 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         # Release any row locks still held (task finished without COMMIT)
         self.release_row_locks(task_id)
 
-        # Release any asyncio.Lock objects still held (task crashed without release())
-        _release_task_async_locks(task_id)
+        # Release any asyncio.Lock objects still held when a task crashed, was
+        # cancelled, or the scheduler aborted.  On normal completion leave them
+        # locked so leaked locks remain observable and fail invariants.
+        if self._error is not None or task_id in self._tasks_failed:
+            _release_task_async_locks(task_id)
 
         _scheduler_var.set(None)
         _task_id_var.set(None)
-        from frontrun._io_detection import (
-            set_dpor_scheduler_task,
-            set_dpor_thread_id_task,
-            set_io_reporter_task,
-        )
+        from frontrun._io_detection import pop_task_dpor_context
 
-        # Clear this task's task-aware DPOR context.  These contextvars are
-        # per-task (they die with the task), but clearing keeps any further
-        # interception in this context from resolving a stale scheduler.
-        set_dpor_scheduler_task(None)
-        set_dpor_thread_id_task(None)
-        set_io_reporter_task(None)
+        # Restore this task's prior task-aware DPOR contextvars so cleanup
+        # neither leaves stale None overrides nor unmasks an outer None mask.
+        pop_task_dpor_context(self._task_ctx_tokens.pop(task_id, None))
 
     def get_shadow_stack(self, frame_id: int) -> ShadowStack:
         stack = self._shadow_stacks.get(frame_id)
@@ -987,11 +1060,7 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         self._shadow_stacks.pop(frame_id, None)
 
     def _get_task_id(self) -> int | None:
-        if (
-            threading.get_ident() == self._event_loop_thread_id
-            and _task_id_var.get() is not None
-            and _scheduler_var.get() is self
-        ):
+        if threading.get_ident() == self._event_loop_thread_id and _scheduler_var.get() is self:
             return _task_id_var.get()
         return None
 
@@ -999,6 +1068,8 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         return self._active_path_ids.get(task_id)
 
     def report_task_access(self, task_id: int, object_id: int, kind: str) -> None:
+        if self._finished:
+            return
         path_id = self._path_id_for_task(task_id)
         if path_id is not None:
             report_at = getattr(self.engine, "report_access_at", None)
@@ -1007,7 +1078,21 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
                 return
         self.engine.report_access(self.execution, task_id, object_id, kind)
 
+    def report_task_first_access(self, task_id: int, object_id: int, kind: str) -> None:
+        if self._finished:
+            return
+        path_id = self._path_id_for_task(task_id)
+        if path_id is not None:
+            report_at = getattr(self.engine, "report_first_access_at", None)
+            if report_at is not None:
+                report_at(self.execution, task_id, object_id, kind, path_id)
+                return
+        self.engine.report_first_access(self.execution, task_id, object_id, kind)
+
     def report_task_sync(self, task_id: int, event_type: str, sync_id: int) -> None:
+        if self._finished:
+            return
+        self._turn_had_sync.add(task_id)
         self.engine.report_sync(self.execution, task_id, event_type, sync_id, self._path_id_for_task(task_id))
 
     def _on_opcode(self, code: Any, offset: int, frame: Any, task_id: int) -> bool:
@@ -1017,20 +1102,25 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
             warn_if_captured_time_reference(frame)
         token = _in_trace_processing.set(True)
         try:
-            with self._engine_lock:
-                path_id = self._path_id_for_task(task_id)
-                if path_id is None:
+            path_id = self._path_id_for_task(task_id)
+            if path_id is None:
+                _process_opcode(frame, self, task_id)  # type: ignore[arg-type]
+            else:
+                engine = self.engine
+                pinned = self._pinned_engine
+                pinned._engine = engine
+                pinned._path_id = path_id
+                self.engine = pinned
+                try:
                     _process_opcode(frame, self, task_id)  # type: ignore[arg-type]
-                else:
-                    engine = self.engine
-                    self.engine = _PathPinnedEngine(engine, path_id)
-                    try:
-                        _process_opcode(frame, self, task_id)  # type: ignore[arg-type]
-                    finally:
-                        self.engine = engine
+                finally:
+                    self.engine = engine
         finally:
             _in_trace_processing.reset(token)
         return False  # async never yields at opcode level
+
+    def _on_exception_handled(self, code: Any, offset: int, frame: Any, _task_id: int) -> None:
+        unwind_shadow_stack_for_exception(code, offset, frame, self)
 
     def _start_opcode_trace(self) -> None:
         """Install the opcode tracer and activate it for the event-loop thread.
@@ -1043,6 +1133,9 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
             get_thread_id=self._get_task_id,
             on_opcode=self._on_opcode,
             remove_shadow_stack=self.remove_shadow_stack,
+            on_exception_handled=self._on_exception_handled,
+            detect_io=self._detect_sql or self._detect_redis,
+            is_active=lambda: not (self._finished or self._error),
             tool_name="frontrun.async_dpor",
         )
         install_thread_opcode_trace(self._opcode_handle)
@@ -1070,12 +1163,9 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
           the lock, raising DeadlockError so frontrun.explore reports it.
         """
         graph = _async_cooperative._async_wait_graph
-        self.engine.report_access(
-            self.execution,
-            thread_id,
-            _SHARED_SYNC_ACQUIRE_KEY,
-            "write",
-        )
+        on_loop_thread = threading.get_ident() == self._event_loop_thread_id
+        if on_loop_thread:
+            self.report_task_first_access(thread_id, _SHARED_SYNC_ACQUIRE_KEY, "write")
         for res_id in resource_ids:
             lock_int_id = self._row_lock_int_id(res_id)
             holder = self._active_row_locks.get(res_id)
@@ -1086,7 +1176,11 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
                     if cycle is not None:
                         graph.remove_waiting(thread_id, lock_int_id, kind="row_lock")
                         desc = format_cycle(cycle, self._row_lock_registry.id_to_resource())
-                        raise DeadlockError(f"Row-lock deadlock detected: {desc}", desc)
+                        error = DeadlockError(f"Row-lock deadlock detected: {desc}", desc)
+                        if self._error is None:
+                            self._error = error
+                            self._on_error_set()
+                        raise error
                     # No cycle but contention — remove waiting edge (we can't
                     # actually block in async), let the SQL proceed.  The DB
                     # will handle the actual blocking and lock_timeout safety
@@ -1096,6 +1190,8 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
                 # that the DPOR engine can explore alternative interleavings.
             # Record ownership and notify graph — shared logic via registry.
             self._row_lock_registry.record_acquire(thread_id, res_id, graph)
+            if on_loop_thread and self._error is None:
+                self.report_task_sync(thread_id, "lock_acquire", lock_int_id)
 
     async def acquire_row_locks_async(self, task_id: int, resource_ids: list[str]) -> list[str]:
         """Park on contended modeled row locks without entering the real DB call.
@@ -1106,7 +1202,7 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         optimistically transferred ownership before awaiting the driver, which
         hid that future cycle and let SQLite/PostgreSQL block outside the model.
         """
-        self.engine.report_access(self.execution, task_id, _SHARED_SYNC_ACQUIRE_KEY, "write")
+        self.report_task_first_access(task_id, _SHARED_SYNC_ACQUIRE_KEY, "write")
         return await self._row_lock_protocol.acquire(task_id, resource_ids)
 
     def release_row_locks(self, thread_id: int, resources: list[str] | None = None) -> None:
@@ -1118,8 +1214,13 @@ class AsyncDporScheduler(_AsyncSchedulerBase):
         with self._pending_io_lock:
             pending = self._pending_io.get(task_id, [])
             self._pending_io[task_id] = []
+        path_id = self._path_id_for_task(task_id)
+        report_at = getattr(self.engine, "report_synced_io_access_at", None) if path_id is not None else None
         for obj_key, kind in pending:
-            self.engine.report_synced_io_access(self.execution, task_id, obj_key, kind)
+            if report_at is not None and path_id is not None:
+                report_at(self.execution, task_id, obj_key, kind, path_id)
+            else:
+                self.engine.report_synced_io_access(self.execution, task_id, obj_key, kind)
 
     def report_and_wait(self, frame: Any, thread_id: int) -> bool:
         """Compatibility method for SQL cursor interception.
@@ -1225,7 +1326,7 @@ async def _reproduce_async_counterexample(
                 await scheduler.run_all(task_funcs, timeout=timeout_per_run)
             except DeadlockError:
                 deadlocked = True
-            except TimeoutError:
+            except SchedulerTimeoutError:
                 # Run didn't complete within the budget — a failed reproduction.
                 continue
             except Exception as exc:
@@ -1376,8 +1477,13 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
     workers_entered = [False] * num_tasks
     decisive_executions = 0
     inconclusive_timeouts = 0
+    degradation_events: list[str] = []
     stable_ids = StableObjectIds()
     total_deadline = make_deadline(total_timeout)
+    # Snapshot baseline OS threads ONCE for the whole exploration (mirroring
+    # sync explore.py) so a helper thread spawned during execution 1 stays
+    # classified as a live external thread in execution 2+.
+    baseline_threads = [t for t in threading.enumerate() if t.is_alive()]
 
     clear_sql_metadata()
 
@@ -1392,6 +1498,8 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
         task_error: Exception | None = None,
     ) -> None:
         if reproduce_on_failure <= 0 or result.reproduction_attempts != 0:
+            return
+        if result.counterexample is not schedule_list:
             return
         attempts, successes = await _reproduce_async_counterexample(
             schedule_list=schedule_list,
@@ -1446,6 +1554,7 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
             patch_scope.add(_patch_asyncio_lock, _unpatch_asyncio_lock)
             patch_scope.add(_patch_asyncio_event, _unpatch_asyncio_event)
             patch_scope.add(_patch_asyncio_queue_condition, _unpatch_asyncio_queue_condition)
+            patch_scope.add(_patch_asyncio_semaphore_barrier, _unpatch_asyncio_semaphore_barrier)
             patch_scope.add(_patch_asyncio_sleep, _unpatch_asyncio_sleep, enabled=patch_sleep)
             patch_scope.add(_patch_asyncio_timeouts, _unpatch_asyncio_timeouts, enabled=clock != "real")
             patch_scope.add(patch_time, unpatch_time, enabled=clock != "real")
@@ -1478,6 +1587,7 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
                     clock_actor_id=clock_actor_id,
                     user_timers_pending=_user_timers_check,
                     clock_diagnostics=clock_diagnostics,
+                    baseline_threads=baseline_threads,
                 )
 
                 # One clock_context owns the time.* patch for this execution
@@ -1514,6 +1624,11 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
                     except SchedulerTimeoutError:
                         timed_out = True
                     except Exception as e:
+                        # Internal errors in frontrun's own scheduler plumbing
+                        # must propagate rather than being disguised as a user
+                        # task counterexample.
+                        if scheduler._internal_error is not None and e is scheduler._internal_error:
+                            raise
                         # Task raised an exception (not deadlock/timeout).
                         # This is a valid exploration outcome — the cleanup already
                         # happened in _run's finally block, so lock state is clean.
@@ -1526,6 +1641,20 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
                         scheduler.finish_task(i)
 
                     result.num_explored += 1
+                    result.unique_interleavings = result.num_explored
+
+                    if scheduler._row_lock_redirected:
+                        result.exhausted = False
+
+                    if scheduler._truncated:
+                        result.exhausted = False
+                        trunc_msg = (
+                            f"Async DPOR execution {result.num_explored} was truncated at max_branches={max_branches} "
+                            "(inconclusive); increase max_branches to explore the full execution."
+                        )
+                        if not degradation_events:
+                            degradation_events.append(trunc_msg)
+                        break
 
                     # Check for deadlock: explicit DeadlockError from wait-for
                     # graph cycle detection / exact virtual-clock detection.  A
@@ -1540,6 +1669,7 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
                         deadlock_explanation = f"Deadlock detected: {deadlock_error.cycle_description}"
 
                     if timed_out and not is_deadlock:
+                        result.exhausted = False
                         inconclusive_timeouts += 1
                         continue
                     decisive_executions += 1
@@ -1617,7 +1747,7 @@ async def _explore_async_dpor(  # pyright: ignore[reportUnusedFunction]  # calle
         # Failures recorded with stop_on_first=False fall through to here.
         return result
     # No failure found: certify (or honestly refuse to certify) the pass.
-    degradation: list[str] = []
+    degradation = list(degradation_events)
     if inconclusive_timeouts > 0 and decisive_executions > 0:
         degradation.append(
             f"Async DPOR completed {decisive_executions} interleaving(s), but {inconclusive_timeouts} additional "

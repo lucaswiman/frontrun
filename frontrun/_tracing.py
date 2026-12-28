@@ -1,6 +1,6 @@
 """Shared file-filtering logic for bytecode tracing.
 
-Both ``bytecode.py`` (random exploration) and ``dpor.py`` (systematic DPOR)
+Both ``bytecode.py`` (random exploration) and ``_dpor_runtime`` (systematic DPOR)
 need to distinguish user code from library/stdlib code.  This module
 provides a single implementation so the filtering rules stay in sync.
 
@@ -21,8 +21,32 @@ import threading
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 
-# Directories to never trace into (stdlib, site-packages)
-_SKIP_DIRS: frozenset[str] = frozenset(p for p in sys.path if "lib/python" in p or "site-packages" in p)
+from frontrun._real_threading import lock as real_lock
+
+
+def _is_skip_sys_path(entry: str) -> bool:
+    if not entry:
+        return False
+    norm = entry.replace("\\", "/")
+    return (
+        "lib/python" in norm
+        or "lib64/python" in norm
+        or "site-packages" in norm
+        or "/Lib" in norm
+        or norm.endswith("/Lib")
+    )
+
+
+def _normalize_dir_prefix(entry: str) -> str:
+    return entry if entry.endswith(os.sep) else entry + os.sep
+
+
+# Directories to never trace into (stdlib, site-packages), pre-sorted longest-first
+# with trailing os.sep so prefix checks cannot match sibling directories
+# (e.g. ".../site-packages_extra").
+_SKIP_DIRS: tuple[str, ...] = tuple(
+    sorted({_normalize_dir_prefix(p) for p in sys.path if _is_skip_sys_path(p)}, key=len, reverse=True)
+)
 
 _THREADING_FILE = threading.__file__
 
@@ -34,6 +58,13 @@ _FRONTRUN_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
 _CPYTHON_ABI_RE = re.compile(r"\.cpython-\d+[^.]*")
 
 
+def _dir_prefix_matches(filename: str, skip_dir: str) -> bool:
+    """Return True if *filename* is *skip_dir* or a path inside *skip_dir*."""
+    if not filename.startswith(skip_dir):
+        return False
+    return skip_dir.endswith(os.sep) or len(filename) == len(skip_dir) or filename[len(skip_dir)] == os.sep
+
+
 def _filename_to_module(filename: str) -> str | None:
     """Convert a filename to a dotted module name, or None if not determinable.
 
@@ -41,29 +72,30 @@ def _filename_to_module(filename: str) -> str | None:
     path separators to dots.  Returns ``None`` for non-``.py`` files or
     files outside site-packages.
     """
-    # Longest prefix wins: on stock layouts a stdlib dir and its site-packages
-    # child are both in _SKIP_DIRS, so a file can match two prefixes.  Sorting
-    # by length (descending) makes the mapping deterministic and picks the most
-    # specific package name — iterating the frozenset directly would depend on
-    # PYTHONHASHSEED and silently break trace_packages filtering run-to-run.
-    for skip_dir in sorted(_SKIP_DIRS, key=len, reverse=True):
-        if filename.startswith(skip_dir):
-            rel = filename[len(skip_dir) :]
-            if rel.startswith(os.sep):
-                rel = rel[1:]
-            if rel.endswith(os.sep + "__init__.py"):
-                rel = rel[: -(len(os.sep) + len("__init__.py"))]
-            elif rel.endswith(".py"):
-                rel = rel[:-3]
-            else:
-                # C extension: strip ABI tag + final extension
-                # e.g. "_sqlite3.cpython-314-x86_64-linux-gnu.so" -> "_sqlite3"
-                rel = _CPYTHON_ABI_RE.sub("", rel)
-                dot = rel.rfind(".")
-                if dot != -1:
-                    rel = rel[:dot]
-            return rel.replace(os.sep, ".")
-    return None
+    # Always select the longest matching skip_dir (even if _SKIP_DIRS is
+    # monkeypatched in unsorted order) so a site-packages child beats its
+    # parent stdlib directory deterministically.
+    best_dir: str | None = None
+    for skip_dir in _SKIP_DIRS:
+        if _dir_prefix_matches(filename, skip_dir) and (best_dir is None or len(skip_dir) > len(best_dir)):
+            best_dir = skip_dir
+    if best_dir is None:
+        return None
+    rel = filename[len(best_dir) :]
+    if rel.startswith(os.sep):
+        rel = rel[1:]
+    if rel.endswith(os.sep + "__init__.py"):
+        rel = rel[: -(len(os.sep) + len("__init__.py"))]
+    elif rel.endswith(".py"):
+        rel = rel[:-3]
+    else:
+        # C extension: strip ABI tag + final extension
+        # e.g. "_sqlite3.cpython-314-x86_64-linux-gnu.so" -> "_sqlite3"
+        rel = _CPYTHON_ABI_RE.sub("", rel)
+        dot = rel.rfind(".")
+        if dot != -1:
+            rel = rel[:dot]
+    return rel.replace(os.sep, ".")
 
 
 class TraceFilter:
@@ -94,9 +126,18 @@ class TraceFilter:
             self._pattern: re.Pattern[str] | None = re.compile(combined)
         else:
             self._pattern = None
+        self._cache: dict[str, bool] = {}
 
     def should_trace_file(self, filename: str) -> bool:
         """Check whether *filename* should be traced."""
+        cached = self._cache.get(filename)
+        if cached is not None:
+            return cached
+        result = self._should_trace_file_uncached(filename)
+        self._cache[filename] = result
+        return result
+
+    def _should_trace_file_uncached(self, filename: str) -> bool:
         if filename == _THREADING_FILE:
             return False
         if filename.startswith("<frozen"):
@@ -105,11 +146,7 @@ class TraceFilter:
             return False
 
         # Check against skip dirs (stdlib / site-packages)
-        in_skip_dir = False
-        for skip_dir in _SKIP_DIRS:
-            if filename.startswith(skip_dir):
-                in_skip_dir = True
-                break
+        in_skip_dir = any(_dir_prefix_matches(filename, skip_dir) for skip_dir in _SKIP_DIRS)
 
         if not in_skip_dir:
             return True  # user code — always trace
@@ -134,8 +171,9 @@ _DEFAULT_FILTER = TraceFilter()
 # always sets and clears the filter outside the worker-thread window, so
 # there is no concurrent mutation.
 
-_active_filter_lock = threading.Lock()
+_active_filter_lock = real_lock()
 _active_filter: TraceFilter | None = None
+_active_filter_stack: list[tuple[object, TraceFilter]] = []
 
 
 def set_active_trace_filter(filt: TraceFilter | None) -> None:
@@ -150,19 +188,29 @@ def set_active_trace_filter(filt: TraceFilter | None) -> None:
 
 def get_active_trace_filter() -> TraceFilter:
     """Return the currently active trace filter."""
+    if _active_filter_stack:
+        return _active_filter_stack[-1][1]
     return _active_filter or _DEFAULT_FILTER
 
 
 @contextmanager
 def trace_filter_scope(trace_packages: Sequence[str] | None) -> Generator[None, None, None]:
-    """Temporarily override the process-wide filter, preserving its caller's filter."""
-    previous = get_active_trace_filter()
-    if trace_packages is not None:
-        set_active_trace_filter(TraceFilter(trace_packages))
+    """Temporarily override the process-wide filter without leaking on overlapping exit."""
+    if trace_packages is None:
+        yield
+        return
+    token = object()
+    filt = TraceFilter(trace_packages)
+    with _active_filter_lock:
+        _active_filter_stack.append((token, filt))
     try:
         yield
     finally:
-        set_active_trace_filter(previous)
+        with _active_filter_lock:
+            for idx in range(len(_active_filter_stack) - 1, -1, -1):
+                if _active_filter_stack[idx][0] is token:
+                    _active_filter_stack.pop(idx)
+                    break
 
 
 def should_trace_file(filename: str) -> bool:

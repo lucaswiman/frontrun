@@ -227,7 +227,7 @@ class TestAsyncDporBasic:
             )
         )
 
-        assert not result.property_holds, "Async DPOR should find the lost update"
+        assert result.property_holds is False, "Async DPOR should find the lost update"
         assert result.num_explored >= 1
 
     def test_no_race_when_atomic(self) -> None:
@@ -329,7 +329,7 @@ class TestAsyncDporBasic:
             )
         )
 
-        assert not result.property_holds, "DPOR should explore the producer order that drains [1, 0]"
+        assert result.property_holds is False, "DPOR should explore the producer order that drains [1, 0]"
 
     @pytest.mark.parametrize(
         ("queue_name", "items", "initial_order"),
@@ -383,7 +383,7 @@ class TestAsyncDporBasic:
             )
         )
 
-        assert not result.property_holds, f"DPOR should explore both {queue_name} producer orders"
+        assert result.property_holds is False, f"DPOR should explore both {queue_name} producer orders"
 
     @pytest.mark.parametrize(("observation", "producer_first"), [("qsize", 1), ("empty", False), ("full", True)])
     def test_finds_queue_observation_race(self, observation: str, producer_first: object) -> None:
@@ -413,7 +413,7 @@ class TestAsyncDporBasic:
             )
         )
 
-        assert not result.property_holds, f"DPOR should explore {observation} before and after put"
+        assert result.property_holds is False, f"DPOR should explore {observation} before and after put"
 
     @pytest.mark.skipif(not hasattr(asyncio, "QueueShutDown"), reason="asyncio.Queue.shutdown requires Python 3.13+")
     def test_queue_shutdown_wakes_engine_parked_getter(self) -> None:
@@ -491,7 +491,7 @@ class TestAsyncDporBasic:
         )
 
         assert result.num_explored >= 2
-        assert not result.property_holds
+        assert result.property_holds is None
         assert result.explanation is not None
         assert "inconclusive" in result.explanation.lower()
 
@@ -535,7 +535,7 @@ class TestAsyncDporBasic:
             )
         )
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"reachable torn read must be found, got property_holds=True "
             f"in {result.num_explored} executions (under-exploration bug)"
         )
@@ -567,7 +567,7 @@ class TestAsyncDporBasic:
             )
         )
 
-        assert not result.property_holds, "Async DPOR should find the stale-read lost update"
+        assert result.property_holds is False, "Async DPOR should find the stale-read lost update"
         assert result.num_explored >= 1
 
     def test_independent_objects_collapse_to_one_execution(self) -> None:
@@ -629,7 +629,7 @@ class TestAsyncDporBasic:
             )
         )
 
-        assert not result.property_holds, "Async DPOR should find the global lost update"
+        assert result.property_holds is False, "Async DPOR should find the global lost update"
 
     def test_detects_augmented_global_race(self) -> None:
         """Async DPOR should trace global += via LOAD_GLOBAL/STORE_GLOBAL."""
@@ -657,7 +657,7 @@ class TestAsyncDporBasic:
             )
         )
 
-        assert not result.property_holds, "Async DPOR should find the global += lost update"
+        assert result.property_holds is False, "Async DPOR should find the global += lost update"
 
     def test_detects_closure_cell_race(self) -> None:
         """Async DPOR should trace LOAD_DEREF/STORE_DEREF conflicts."""
@@ -688,7 +688,7 @@ class TestAsyncDporBasic:
             )
         )
 
-        assert not result.property_holds, "Async DPOR should find the closure-cell lost update"
+        assert result.property_holds is False, "Async DPOR should find the closure-cell lost update"
 
     def test_traces_sync_helper_inside_coroutine(self) -> None:
         """Tracing should continue through synchronous helper frames."""
@@ -716,7 +716,7 @@ class TestAsyncDporBasic:
             )
         )
 
-        assert not result.property_holds, "Async DPOR should trace helper-frame writes after an await"
+        assert result.property_holds is False, "Async DPOR should trace helper-frame writes after an await"
 
     def test_detects_container_method_conflict(self) -> None:
         """Passthrough builtin reads should conflict with C-level container writes."""
@@ -808,7 +808,7 @@ class TestAsyncDporBasic:
             )
         )
 
-        assert not result.property_holds, "Should find lost update with 3 tasks"
+        assert result.property_holds is False, "Should find lost update with 3 tasks"
 
     def test_multiple_await_points(self) -> None:
         """DPOR should explore interleavings with multiple await points per task."""
@@ -868,7 +868,7 @@ class TestAsyncDporBasic:
             )
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert len(result.failures) == 1
 
 
@@ -920,7 +920,7 @@ class TestAsyncDporDeadlock:
             )
         )
 
-        assert not result.property_holds, "Deadlock should set property_holds=False"
+        assert result.property_holds is False, "Deadlock should set property_holds=False"
         assert result.explanation is not None
         assert "deadlock" in result.explanation.lower()
 
@@ -973,7 +973,7 @@ class TestAsyncDporDeadlock:
             )
         )
 
-        assert not result.property_holds, "3-way deadlock should set property_holds=False"
+        assert result.property_holds is False, "3-way deadlock should set property_holds=False"
         assert result.explanation is not None
         assert "deadlock" in result.explanation.lower()
 
@@ -1058,7 +1058,7 @@ class TestAsyncDporDeadlock:
         finally:
             os.unlink(db_path)
 
-        assert not result.property_holds, "Cross-resource deadlock should set property_holds=False"
+        assert result.property_holds is False, "Cross-resource deadlock should set property_holds=False"
         assert result.explanation is not None
         assert "deadlock" in result.explanation.lower()
 
@@ -1106,7 +1106,7 @@ class TestAsyncDporDeadlock:
             )
         )
 
-        assert not result.property_holds, "Partial deadlock should still be detected"
+        assert result.property_holds is False, "Partial deadlock should still be detected"
 
     def test_no_deadlock_consistent_lock_order(self) -> None:
         """Consistent lock ordering should not be reported as a deadlock.
@@ -1184,7 +1184,7 @@ class TestAsyncDporDeadlock:
             )
         )
 
-        assert not result.property_holds, "Self-deadlock should set property_holds=False"
+        assert result.property_holds is False, "Self-deadlock should set property_holds=False"
 
     def test_asymmetric_await_points_before_deadlock(self) -> None:
         """Coroutines have different numbers of await points before the
@@ -1238,7 +1238,7 @@ class TestAsyncDporDeadlock:
             )
         )
 
-        assert not result.property_holds, "Asymmetric deadlock should be found"
+        assert result.property_holds is False, "Asymmetric deadlock should be found"
 
     def test_data_dependent_lock_order_deadlock(self) -> None:
         """Lock acquisition order depends on runtime state.
@@ -1296,7 +1296,7 @@ class TestAsyncDporDeadlock:
             )
         )
 
-        assert not result.property_holds, "Data-dependent deadlock should be found"
+        assert result.property_holds is False, "Data-dependent deadlock should be found"
 
     def test_dining_philosophers_three(self) -> None:
         """Three dining philosophers: each acquires fork[i] then fork[(i+1)%3].
@@ -1338,7 +1338,7 @@ class TestAsyncDporDeadlock:
             )
         )
 
-        assert not result.property_holds, "Dining philosophers deadlock should be found"
+        assert result.property_holds is False, "Dining philosophers deadlock should be found"
 
 
 class TestAsyncDporCleanup:
@@ -1429,7 +1429,7 @@ class TestAsyncDporCleanup:
         )
 
         # Task 0 crashes, so "does not crash" meta-invariant should trigger.
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             "Task crash should be treated as a property violation, "
             f"but got: property_holds={result.property_holds}, explanation={result.explanation}"
         )
@@ -1469,7 +1469,7 @@ class TestAsyncDporExplanation:
             )
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.explanation is not None, (
             "result.explanation should be set for invariant violations, but it is None"
         )
@@ -1501,7 +1501,7 @@ class TestAsyncDporExplanation:
             )
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.explanation is not None
         # Explanation should mention tasks/schedule
         explanation_lower = result.explanation.lower()
@@ -1536,7 +1536,7 @@ class TestAsyncDporReproduceOnFailure:
             )
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.reproduction_attempts == 10, (
             f"Expected 10 reproduction attempts, got {result.reproduction_attempts}"
         )
@@ -1568,7 +1568,7 @@ class TestAsyncDporReproduceOnFailure:
             )
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.reproduction_attempts == 0
         assert result.reproduction_successes == 0
 
@@ -1596,7 +1596,7 @@ class TestAsyncDporReproduceOnFailure:
             )
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.reproduction_attempts == 3, (
             f"Expected 3 reproduction attempts, got {result.reproduction_attempts}"
         )

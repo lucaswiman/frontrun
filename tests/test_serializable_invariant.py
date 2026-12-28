@@ -94,7 +94,7 @@ class TestSerializableInvariantDpor:
             reproduce_on_failure=0,
             strategy="dpor",
         )
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             "serializable_invariant should detect lost update (counter=1 is not serializable)"
         )
 
@@ -122,7 +122,7 @@ class TestSerializableInvariantDpor:
             reproduce_on_failure=0,
             strategy="dpor",
         )
-        assert not result.property_holds, "serializable_invariant with custom hash should detect lost update"
+        assert result.property_holds is False, "serializable_invariant with custom hash should detect lost update"
 
     def test_two_counters_atomicity(self):
         """Two counters incremented non-atomically — interleaving can desync them."""
@@ -137,7 +137,7 @@ class TestSerializableInvariantDpor:
         )
         # Sequential: both counters always end at 2.
         # Interleaved: can end with a=2, b=1 (not serializable).
-        assert not result.property_holds, "serializable_invariant should detect non-atomic two-counter update"
+        assert result.property_holds is False, "serializable_invariant should detect non-atomic two-counter update"
 
 
 class TestSerializableInvariantBytecode:
@@ -153,7 +153,7 @@ class TestSerializableInvariantBytecode:
             seed=42,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "serializable_invariant should detect lost update in bytecode shuffler"
+        assert result.property_holds is False, "serializable_invariant should detect lost update in bytecode shuffler"
 
 
 class TestSerializableInvariantAsyncDpor:
@@ -184,7 +184,7 @@ class TestSerializableInvariantAsyncDpor:
             )
 
         result = asyncio.run(run())
-        assert not result.property_holds, "serializable_invariant should detect lost update in async DPOR"
+        assert result.property_holds is False, "serializable_invariant should detect lost update in async DPOR"
 
 
 class TestSerializableInvariantAsyncShuffler:
@@ -214,7 +214,7 @@ class TestSerializableInvariantAsyncShuffler:
             )
 
         result = asyncio.run(run())
-        assert not result.property_holds, "serializable_invariant should detect lost update in async shuffler"
+        assert result.property_holds is False, "serializable_invariant should detect lost update in async shuffler"
 
 
 # ---------------------------------------------------------------------------
@@ -240,7 +240,7 @@ class TestErrorOnAnyRaceDpor:
             reproduce_on_failure=0,
             strategy="dpor",
         )
-        assert not result.property_holds, "error_on_any_race should flag unsynchronized write-write race"
+        assert result.property_holds is False, "error_on_any_race should flag unsynchronized write-write race"
 
     def test_locked_counter_no_race(self):
         """Properly locked counter has no races."""
@@ -277,7 +277,7 @@ class TestErrorOnAnyRaceDpor:
             reproduce_on_failure=0,
             strategy="dpor",
         )
-        assert not result.property_holds, "error_on_any_race should flag unsynchronized read-write race"
+        assert result.property_holds is False, "error_on_any_race should flag unsynchronized read-write race"
 
 
 class TestErrorOnAnyRaceAsyncDpor:
@@ -305,7 +305,7 @@ class TestErrorOnAnyRaceAsyncDpor:
             )
 
         result = asyncio.run(run())
-        assert not result.property_holds, "error_on_any_race should flag unsynchronized write in async DPOR"
+        assert result.property_holds is False, "error_on_any_race should flag unsynchronized write in async DPOR"
 
 
 class TestErrorOnAnyRaceBytecode:
@@ -371,7 +371,7 @@ class TestCombinedOptions:
             reproduce_on_failure=0,
             strategy="dpor",
         )
-        assert not result.property_holds
+        assert result.property_holds is False
 
 
 # ---------------------------------------------------------------------------
@@ -434,7 +434,7 @@ class TestSerializableInvariantDeadlockInteraction:
             reproduce_on_failure=0,
             strategy="dpor",
         )
-        assert not result.property_holds, "Deadlock should be detected"
+        assert result.property_holds is False, "Deadlock should be detected"
         assert "deadlock" in (result.explanation or "").lower(), (
             f"Explanation should mention deadlock, got: {result.explanation}"
         )
@@ -466,7 +466,7 @@ class TestErrorOnAnyRaceDeadlockInteraction:
             reproduce_on_failure=0,
             strategy="dpor",
         )
-        assert not result.property_holds, "Deadlock should be detected"
+        assert result.property_holds is False, "Deadlock should be detected"
         # Each execution number should appear at most once in failures
         exec_nums = [num for num, _ in result.failures]
         assert len(exec_nums) == len(set(exec_nums)), f"Duplicate execution numbers in failures: {exec_nums}"

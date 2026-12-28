@@ -18,6 +18,7 @@ in :mod:`dpor_coordinator` and shares the worker protocol and launch layer.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import socket
 import tempfile
@@ -26,6 +27,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any
 
+from frontrun._certificate import FrontrunInternalError
 from frontrun._dpor_core import LivenessProbe, RowLockRegistry, WorkerSet, WorkerTarget
 
 from . import protocol as proto
@@ -68,6 +70,28 @@ def _connection_failure(exc: Exception, iterations: int) -> CrossProcessResult:
     )
 
 
+_WORKER_DIAG_RE = re.compile(r"\bworker (\d+):")
+
+
+def _first_failed_worker_id(detail: str | None) -> int:
+    if detail:
+        m = _WORKER_DIAG_RE.search(detail)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def cleanup_socket_path(socket_path: str, own_dir: str | None, *, unlink_socket: bool = True) -> None:
+    """Remove a coordination socket file and its owned temporary directory."""
+    if unlink_socket:
+        try:
+            os.unlink(socket_path)
+        except OSError:
+            pass
+    if own_dir is not None:
+        shutil.rmtree(own_dir, ignore_errors=True)
+
+
 def bind_coordination_listener(
     socket_path: str,
     num_workers: int,
@@ -84,19 +108,25 @@ def bind_coordination_listener(
     call, and must say which path failed and what to do about it.
     """
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    bound = False
     try:
         listener.bind(socket_path)
+        bound = True
         listener.listen(num_workers)
         listener.settimeout(timeout)
     except OSError as exc:
         listener.close()
-        on_error()
+        if bound:
+            on_error()
         raise OSError(
             f"cannot bind cross-process coordination socket {socket_path!r}: {exc} "
             "(AF_UNIX socket paths are limited to ~108 bytes on Linux; set a shorter "
             "$TMPDIR or pass an explicit short socket_path=)"
         ) from exc
     return listener
+
+
+_VALID_ACCESS_KINDS = frozenset({"read", "write", "weak_write", "weak_read"})
 
 
 def accept_hello(listener: socket.socket, timeout: float) -> tuple[socket.socket, int]:
@@ -111,7 +141,6 @@ def accept_hello(listener: socket.socket, timeout: float) -> tuple[socket.socket
     if remaining <= 0:
         sock.close()
         raise TimeoutError("worker connected after the HELLO deadline")
-    sock.settimeout(remaining)
     # A worker can connect and then die (crash/OOM/os._exit) or send garbage
     # before its HELLO.  Treat that as a *connection* failure (OSError, which
     # accept_hello_live and the coordinators already catch and route through
@@ -119,6 +148,7 @@ def accept_hello(listener: socket.socket, timeout: float) -> tuple[socket.socket
     # explore().  Always close the accepted socket on the error path so the fd
     # is not leaked.
     try:
+        sock.settimeout(remaining)
         hello = proto.recv_msg(sock)
     except BaseException:
         sock.close()
@@ -126,19 +156,23 @@ def accept_hello(listener: socket.socket, timeout: float) -> tuple[socket.socket
     if hello is None or hello.get("t") != proto.HELLO or "w" not in hello:
         sock.close()
         raise OSError(f"expected HELLO frame, got {hello!r}")
-    try:
-        worker_id = int(hello["w"])
-    except (TypeError, ValueError):
-        # A non-integer id must be a connection failure (OSError, which the
-        # coordinators catch and structure), not a bare ValueError escaping
-        # explore() with the accepted socket leaked.
+    raw_w = hello["w"]
+    if not isinstance(raw_w, int) or isinstance(raw_w, bool):
+        # A non-integer (or bool/float) id must be a connection failure
+        # (OSError, which the coordinators catch and structure), not a silently
+        # truncated int or bare ValueError escaping explore() with the socket leaked.
         sock.close()
-        raise OSError(f"HELLO frame carries a non-integer worker id: {hello!r}") from None
+        raise OSError(f"HELLO frame carries a non-integer worker id: {hello!r}")
+    worker_id = raw_w
     # ``remaining`` is only the shared accept + HELLO handshake budget.  Once
     # the handshake succeeds, later protocol frames get the caller's full
     # per-frame silence budget; otherwise a slow connect permanently shortens
     # every statement's effective deadlock timeout on the exhaustive path.
-    sock.settimeout(timeout)
+    try:
+        sock.settimeout(timeout)
+    except BaseException:
+        sock.close()
+        raise
     return sock, worker_id
 
 
@@ -194,8 +228,11 @@ def accept_hello_live(
                     sock.close()
                     raise
                 return sock, worker_id
-            except (TimeoutError, OSError):
+            except TimeoutError:
                 # accept() or the remaining shared HELLO budget timed out.
+                # Non-timeout OSErrors (malformed/oversized/non-HELLO frames)
+                # propagate immediately so they fail with their descriptive
+                # error instead of spinning for the full connect budget.
                 # any_exited / all_exited are non-destructive; the stderr-reading
                 # diagnose() is left for the failure path so it is not consumed
                 # here.
@@ -277,6 +314,9 @@ class _Conn:
         # recv timed out with the socket still open: the worker is alive but
         # silent past deadlock_timeout (distinct from a disconnect/EOF).
         self.timed_out = False
+        # Pre-declared ACCESS frames awaiting the worker's next grant so the
+        # recorded trace reflects grant order rather than receipt order.
+        self.pending_accesses: list[tuple[int, str, str]] = []
 
 
 @dataclass
@@ -319,6 +359,7 @@ class CrossProcessCoordinator:
         # spirit); raise it if a workload genuinely has more scheduling points.
         self.max_steps_per_run = max_steps_per_run
         self._own_dir: str | None = None
+        self._socket_bound = False
         if socket_path is None:
             self._own_dir = tempfile.mkdtemp(prefix="frontrun-xproc-")
             socket_path = os.path.join(self._own_dir, "s")
@@ -332,9 +373,14 @@ class CrossProcessCoordinator:
         invariant: Callable[[], bool],
         max_iterations: int = 4096,
     ) -> CrossProcessResult:
-        listener = bind_coordination_listener(
-            self.socket_path, self.num_workers, self.deadlock_timeout, self._cleanup_socket
-        )
+        try:
+            listener = bind_coordination_listener(
+                self.socket_path, self.num_workers, self.deadlock_timeout, self._cleanup_socket
+            )
+            self._socket_bound = True
+        except BaseException:
+            self._cleanup_socket()
+            raise
         try:
             return self._explore(listener, worker_set, setup, invariant, max_iterations)
         finally:
@@ -431,6 +477,18 @@ class CrossProcessCoordinator:
                     failures=[(iterations, list(outcome.schedule))],
                 )
 
+            # Avoid allocating quadratic prefix copies once max_iterations is hit.
+            if iterations >= max_iterations:
+                has_more = bool(stack) or any(
+                    alt != outcome.schedule[i]
+                    for i in range(len(prefix), len(outcome.schedule))
+                    for alt in outcome.branch_points[i]
+                )
+                if has_more:
+                    exhausted = False
+                    truncation = f"max_iterations={max_iterations} reached before the search space was covered"
+                break
+
             # Push a fresh prefix for every unexplored alternative at each
             # decision point at or beyond this run's divergence depth. Each
             # pushed prefix diverges from the greedy continuation at its last
@@ -439,8 +497,13 @@ class CrossProcessCoordinator:
                 chosen = outcome.schedule[i]
                 stack.extend([*outcome.schedule[:i], alt] for alt in outcome.branch_points[i] if alt != chosen)
 
+        if iterations > 0 and not all(workers_ran):
+            raise FrontrunInternalError(
+                f"CrossProcessCoordinator claimed {iterations} completed iteration(s) without observing DONE from "
+                f"every worker (workers_executed={workers_ran!r})"
+            )
         return CrossProcessResult(
-            ok=True,
+            ok=True if iterations > 0 else None,
             iterations=iterations,
             exhausted=exhausted,
             workers_executed=workers_ran,
@@ -454,6 +517,7 @@ class CrossProcessCoordinator:
         registry = RowLockRegistry()
         conns: dict[int, _Conn] = {}
         accesses: list[tuple[int, str, str]] = []
+        reaped = False
         try:
             try:
                 for _ in range(self.num_workers):
@@ -463,10 +527,17 @@ class CrossProcessCoordinator:
                     conns[wid] = conn
                     self._advance(conn, accesses, registry)
             except (TimeoutError, OSError) as exc:
-                # Reap dead children so the WorkerSet can read their exit/stderr,
-                # then surface the real cause instead of a bare connect timeout
-                # (mirrors the DPOR coordinator's _run_spawned).
+                # Close already-accepted sockets before joining so connected
+                # peers see EOF and unwind immediately instead of waiting for
+                # deadlock_timeout; mark reaped so finally does not double-join.
+                for c in conns.values():
+                    try:
+                        c.sock.close()
+                    except OSError:
+                        pass
+                conns.clear()
                 worker_set.join(handles, self.deadlock_timeout)
+                reaped = True
                 raise _launch_error(worker_set, handles, exc) from exc
             schedule, branch_points, stop = self._drive(conns, prefix, accesses, registry)
             errors = {wid: c.error for wid, c in conns.items() if c.error is not None}
@@ -497,6 +568,29 @@ class CrossProcessCoordinator:
                     "ran longer than deadlock_timeout; raise deadlock_timeout if the workload is just slow"
                 )
             completed = {wid for wid, c in conns.items() if c.completed}
+            # Close sockets before joining so clean peers exit promptly, and
+            # inspect the join outcome + exit codes before certifying DONE.
+            for c in conns.values():
+                try:
+                    c.sock.close()
+                except OSError:
+                    pass
+            conns.clear()
+            reaped = True
+            alive = worker_set.join(handles, self.deadlock_timeout)
+            if not errors and not timeouts and isinstance(worker_set, LivenessProbe):
+                if alive:
+                    detail = worker_set.diagnose(handles) or "still alive after join timeout and forcibly terminated"
+                    errors.setdefault(
+                        _first_failed_worker_id(detail),
+                        f"worker process did not exit cleanly after DONE ({detail})",
+                    )
+                elif worker_set.any_exited(handles):
+                    detail = worker_set.diagnose(handles) or "nonzero exit"
+                    errors.setdefault(
+                        _first_failed_worker_id(detail),
+                        f"worker process exited abnormally after DONE ({detail})",
+                    )
             return _Outcome(schedule, branch_points, accesses, stop, errors, timeouts, completed)
         finally:
             for c in conns.values():
@@ -504,7 +598,8 @@ class CrossProcessCoordinator:
                     c.sock.close()
                 except OSError:
                     pass
-            worker_set.join(handles, self.deadlock_timeout)
+            if not reaped:
+                worker_set.join(handles, self.deadlock_timeout)
 
     def _drive(
         self,
@@ -517,9 +612,13 @@ class CrossProcessCoordinator:
         branch_points: list[list[int]] = []
         step = 0
         while True:
+            if any(c.timed_out for c in conns.values()):
+                return schedule, branch_points, "timeout"
             grantable = self._grantable(conns, registry)
             if not grantable:
                 if all(c.done for c in conns.values()):
+                    if step < len(prefix):
+                        return schedule, branch_points, "nondeterministic"
                     return schedule, branch_points, None
                 return schedule, branch_points, "deadlock"  # some worker stuck: deadlock
             if step >= self.max_steps_per_run:
@@ -557,6 +656,9 @@ class CrossProcessCoordinator:
 
     def _grant(self, conn: _Conn, accesses: list[tuple[int, str, str]], registry: RowLockRegistry) -> None:
         assert conn.pending is not None
+        if conn.pending_accesses:
+            accesses.extend(conn.pending_accesses)
+            conn.pending_accesses.clear()
         if conn.pending["t"] == proto.ACQUIRE_LOCKS:
             for res in conn.pending["res"]:
                 registry.record_acquire(conn.worker_id, res, None)
@@ -577,13 +679,14 @@ class CrossProcessCoordinator:
             except TimeoutError:
                 # The socket is still open but silent past deadlock_timeout:
                 # the worker is alive but slow/blocked, NOT disconnected.
-                # Record that distinctly so _run_once can diagnose
-                # failure_kind="timeout" (with raise-deadlock_timeout advice)
-                # instead of a misleading "worker disconnected" worker_error.
+                # Record that distinctly so _run_once returns an inconclusive
+                # result (ok=None, with raise-deadlock_timeout advice) instead
+                # of a misleading "worker disconnected" worker_error.
+                # Do NOT release modeled locks: the timed-out worker is still
+                # physically running and may still hold them.
                 conn.done = True
                 conn.pending = None
                 conn.timed_out = True
-                registry.pop_all(conn.worker_id, None)
                 return
             except OSError:
                 msg = None
@@ -598,14 +701,23 @@ class CrossProcessCoordinator:
             if kind == proto.ACCESS:
                 rid = msg.get("rid")
                 access_kind = msg.get("kind")
-                if not isinstance(rid, str) or not isinstance(access_kind, str):
+                if (
+                    not isinstance(rid, str)
+                    or not isinstance(access_kind, str)
+                    or access_kind not in _VALID_ACCESS_KINDS
+                ):
                     self._fail_malformed(conn, msg, registry)
                     return
-                accesses.append((conn.worker_id, rid, access_kind))
+                conn.pending_accesses.append((conn.worker_id, rid, access_kind))
             elif kind == proto.RELEASE_LOCKS:
-                registry.pop(conn.worker_id, None, msg.get("res"))
+                res = msg.get("res")
+                if res is not None and not (isinstance(res, list) and all(isinstance(r, str) for r in res)):
+                    self._fail_malformed(conn, msg, registry)
+                    return
+                registry.pop(conn.worker_id, None, res)
             elif kind == proto.ACQUIRE_LOCKS:
-                if not isinstance(msg.get("res"), list):
+                res = msg.get("res")
+                if not (isinstance(res, list) and all(isinstance(r, str) for r in res)):
                     self._fail_malformed(conn, msg, registry)
                     return
                 conn.pending = msg
@@ -658,9 +770,6 @@ class CrossProcessCoordinator:
         registry.pop_all(conn.worker_id, None)
 
     def _cleanup_socket(self) -> None:
-        try:
-            os.unlink(self.socket_path)
-        except OSError:
-            pass
-        if self._own_dir is not None:
-            shutil.rmtree(self._own_dir, ignore_errors=True)
+        unlink_socket = self._socket_bound
+        self._socket_bound = False
+        cleanup_socket_path(self.socket_path, self._own_dir, unlink_socket=unlink_socket)

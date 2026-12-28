@@ -59,7 +59,7 @@ def test_task_crash_counterexample_reproduces_same_exception() -> None:
         )
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "RuntimeError: deterministic worker crash" in result.explanation
     assert result.reproduction_attempts == 3
@@ -95,7 +95,7 @@ def test_task_crash_replay_wakes_peer_parked_on_event() -> None:
         )
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "RuntimeError: boom beside parked peer" in result.explanation
     assert result.reproduction_attempts == 2
@@ -134,7 +134,7 @@ def test_task_crash_survives_peer_suppressing_cleanup_cancellation() -> None:
         )
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "RuntimeError: boom before stubborn cleanup" in result.explanation
 
@@ -166,7 +166,7 @@ def test_cooperative_event_deadlock_replays() -> None:
         )
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "Deadlock" in result.explanation
     assert result.reproduction_attempts == 2
@@ -206,7 +206,7 @@ def test_mixed_event_and_lock_deadlock_replays() -> None:
         )
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.explanation is not None
     assert "Deadlock" in result.explanation
     assert result.reproduction_attempts == 2
@@ -250,7 +250,7 @@ def test_lock_counterexample_reproduces() -> None:
         )
     )
 
-    assert not result.property_holds, "lost update should be found"
+    assert result.property_holds is False, "lost update should be found"
     assert result.reproduction_attempts == 10, result.reproduction_attempts
     # The core F3 bug: replay crashed in lock plumbing → 0 successes.
     assert result.reproduction_successes > 0, (
@@ -307,7 +307,7 @@ def test_lock_blocked_holder_counterexample_reproduces() -> None:
         )
     )
 
-    assert not result.property_holds, "lock-held-across-await violation should be found"
+    assert result.property_holds is False, "lock-held-across-await violation should be found"
     assert result.reproduction_attempts == 5, result.reproduction_attempts
     # The bug: replay of the recorded schedule deadlocks because
     # _ReplayAsyncScheduler.should_proceed lacks the _lock_blocked holder
@@ -447,7 +447,7 @@ def test_condition_notify_counterexample_replays_exactly(clock: str) -> None:
         )
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.num_explored == 2
     assert result.reproduction_attempts == 10
     assert result.reproduction_successes == 10
@@ -489,7 +489,7 @@ def test_queue_wake_does_not_hide_post_put_race(clock: str) -> None:
         )
     )
 
-    assert not result.property_holds
+    assert result.property_holds is False
     assert result.reproduction_attempts == 10
     assert result.reproduction_successes == 10
 

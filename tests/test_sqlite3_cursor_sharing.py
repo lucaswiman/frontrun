@@ -91,7 +91,7 @@ class TestSqlite3SharedCursorRace:
         finally:
             shared_conn.close()
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             "DPOR should have found a schedule where the shared cursor "
             f"returns wrong results, but explored {result.num_explored} "
             "interleavings without finding a violation."

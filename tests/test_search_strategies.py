@@ -260,7 +260,7 @@ def test_search_strategy_accepted(strategy: str) -> None:
         detect_io=False,
     )
     # Must find the bug regardless of strategy
-    assert not result.property_holds, f"strategy={strategy} should find lost update bug"
+    assert result.property_holds is False, f"strategy={strategy} should find lost update bug"
     assert result.num_explored >= 1
 
 
@@ -277,7 +277,7 @@ def test_all_strategies_find_bank_transfer_bug(strategy: str) -> None:
         search=strategy,
         detect_io=False,
     )
-    assert not result.property_holds, f"strategy={strategy} should find bank transfer bug"
+    assert result.property_holds is False, f"strategy={strategy} should find bank transfer bug"
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
@@ -293,7 +293,7 @@ def test_all_strategies_find_three_thread_bug(strategy: str) -> None:
         search=strategy,
         detect_io=False,
     )
-    assert not result.property_holds, f"strategy={strategy} should find three-thread counter bug"
+    assert result.property_holds is False, f"strategy={strategy} should find three-thread counter bug"
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
@@ -311,7 +311,7 @@ def test_all_strategies_find_dining_deadlock(strategy: str) -> None:
         detect_io=False,
         deadlock_timeout=2.0,
     )
-    assert not result.property_holds, f"strategy={strategy} should find dining philosophers deadlock"
+    assert result.property_holds is False, f"strategy={strategy} should find dining philosophers deadlock"
 
 
 def test_invalid_strategy_rejected() -> None:
@@ -336,7 +336,7 @@ def test_invalid_strategy_rejected() -> None:
 def test_search_strategy_benchmark(capsys: pytest.CaptureFixture[str]) -> None:
     """Benchmark: how many executions does each strategy need to find the first bug?
 
-    This test always passes but prints a comparison table.
+    Prints a comparison table and asserts every strategy finds the bug in every scenario.
     """
     results: dict[str, dict[str, int | str]] = {}
 
@@ -361,10 +361,12 @@ def test_search_strategy_benchmark(capsys: pytest.CaptureFixture[str]) -> None:
             result = frontrun.explore(**kwargs)  # type: ignore[arg-type]
 
             key = f"{name}/{strategy}"
-            if result.property_holds:
+            if result.property_holds is True:
                 results[key] = {"explorations": result.num_explored, "found": "NO"}
-            else:
+            elif result.property_holds is False:
                 results[key] = {"explorations": result.num_explored, "found": "YES"}
+            else:
+                results[key] = {"explorations": result.num_explored, "found": "INCONCLUSIVE"}
 
     # Print table
     with capsys.disabled():
@@ -389,9 +391,14 @@ def test_search_strategy_benchmark(capsys: pytest.CaptureFixture[str]) -> None:
                 val = str(info["explorations"])
                 if info["found"] == "NO":
                     val = f"{val}*"
+                elif info["found"] == "INCONCLUSIVE":
+                    val = f"{val}?"
                 row += f"{val:>{col_width}}"
             print(row)
 
         print("-" * len(header))
-        print("* = bug not found within max_executions")
+        print("* = bug not found within max_executions, ? = inconclusive")
         print("=" * len(header))
+
+    missing = [key for key, info in results.items() if info["found"] != "YES"]
+    assert not missing, f"Strategies failed to find bugs: {missing}"

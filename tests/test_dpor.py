@@ -636,7 +636,7 @@ class TestExploreDpor:
             preemption_bound=2,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert len(result.failures) > 0
         assert result.counterexample is not None
 
@@ -725,7 +725,7 @@ class TestExploreDpor:
             preemption_bound=2,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert len(result.failures) > 0
         assert result.counterexample is not None
 
@@ -778,7 +778,7 @@ class TestExploreDpor:
             preemption_bound=2,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
 
     def test_lock_protected_counter(self) -> None:
         """Counter protected by a lock should always be correct."""
@@ -844,12 +844,12 @@ class TestExploreDpor:
         )
 
         assert isinstance(result, InterleavingResult)
-        assert isinstance(result.property_holds, bool)
+        assert result.property_holds is False
         assert isinstance(result.num_explored, int)
         assert result.num_explored >= 1
-        if not result.property_holds:
-            assert result.counterexample is not None
-            assert isinstance(result.failures, list)
+        assert result.counterexample is not None
+        assert isinstance(result.failures, list)
+        assert len(result.failures) >= 1
 
     def test_augmented_assignment_bug(self) -> None:
         """The += pattern should be detected by the shadow stack."""
@@ -869,7 +869,7 @@ class TestExploreDpor:
             preemption_bound=2,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
 
     def test_preemption_bound_none_unbounded(self) -> None:
         """preemption_bound=None should do full (unbounded) DPOR."""
@@ -890,7 +890,7 @@ class TestExploreDpor:
             max_executions=500,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
 
     def test_three_threads_counter(self) -> None:
         """Three threads incrementing a shared counter."""
@@ -915,7 +915,7 @@ class TestExploreDpor:
             preemption_bound=2,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.num_explored >= 2
 
 
@@ -1046,7 +1046,7 @@ class TestGlobalVariableRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds, "DPOR should detect the global-variable lost-update race"
+        assert result.property_holds is False, "DPOR should detect the global-variable lost-update race"
 
     def test_dpor_detects_augmented_global_assignment(self) -> None:
         """``global_var += 1`` compiles to LOAD_GLOBAL + BINARY_OP + STORE_GLOBAL."""
@@ -1057,7 +1057,7 @@ class TestGlobalVariableRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds, "DPOR should detect the global += lost-update race"
+        assert result.property_holds is False, "DPOR should detect the global += lost-update race"
 
     def test_dpor_detects_torn_reread_of_a_global(self) -> None:
         """Every read of a global is a backtrack anchor, not just the first.
@@ -1075,7 +1075,7 @@ class TestGlobalVariableRace:
             preemption_bound=None,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds, "DPOR should schedule the writer between the reader's two reads"
+        assert result.property_holds is False, "DPOR should schedule the writer between the reader's two reads"
 
     def test_barrier_proves_global_race_is_real(self) -> None:
         """Barrier-forced interleaving proves the lost update is real."""
@@ -1171,7 +1171,7 @@ class TestContainerMethodRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds, "DPOR should detect the list.append check-then-act race"
+        assert result.property_holds is False, "DPOR should detect the list.append check-then-act race"
 
     def test_dpor_detects_set_add_race(self) -> None:
         """set.add() executes in C but the CALL handler reports the write."""
@@ -1182,7 +1182,7 @@ class TestContainerMethodRace:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds, "DPOR should detect the set.add check-then-act race"
+        assert result.property_holds is False, "DPOR should detect the set.add check-then-act race"
 
     def test_barrier_proves_list_append_race_is_real(self) -> None:
         barrier = threading.Barrier(2)
@@ -1355,7 +1355,7 @@ class TestSyncPrimitiveCorrectness:
             detect_io=False,
             deadlock_timeout=5.0,
         )
-        assert not result.property_holds, "DPOR should detect this via STORE_SUBSCR tracking"
+        assert result.property_holds is False, "DPOR should detect this via STORE_SUBSCR tracking"
 
 
 # ---------------------------------------------------------------------------
@@ -1404,7 +1404,7 @@ class TestDeadlockAsInvariantViolation:
             stop_on_first=True,
         )
 
-        assert not result.property_holds, "Deadlock should set property_holds=False"
+        assert result.property_holds is False, "Deadlock should set property_holds=False"
         assert result.explanation is not None
         assert "deadlock" in result.explanation.lower()
         assert result.counterexample is not None
@@ -1491,7 +1491,7 @@ class TestDeadlockAsInvariantViolation:
             stop_on_first=True,
         )
 
-        assert not result.property_holds, "3-way deadlock should set property_holds=False"
+        assert result.property_holds is False, "3-way deadlock should set property_holds=False"
         assert result.explanation is not None
         assert "deadlock" in result.explanation.lower()
         # Deadlock reproduction should be deterministic: 100% reproduction rate
@@ -1541,7 +1541,7 @@ class TestDeadlockAsInvariantViolation:
             stop_on_first=True,
         )
 
-        assert not result.property_holds, "Partial deadlock should still be detected"
+        assert result.property_holds is False, "Partial deadlock should still be detected"
         # Deadlock reproduction should be deterministic: 100% reproduction rate
         assert result.reproduction_attempts == 10, (
             f"Expected 10 reproduction attempts, got {result.reproduction_attempts}"
@@ -1597,7 +1597,7 @@ class TestDeadlockAsInvariantViolation:
             stop_on_first=True,
         )
 
-        assert not result.property_holds, "Data-dependent deadlock should be found"
+        assert result.property_holds is False, "Data-dependent deadlock should be found"
         assert result.explanation is not None
         assert "deadlock" in result.explanation.lower()
         # Deadlock reproduction should be deterministic: 100% reproduction rate
@@ -1636,7 +1636,7 @@ class TestDeadlockAsInvariantViolation:
             stop_on_first=False,
         )
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             "DPOR should find the invariant violation (x==1) that occurs when "
             "thread 1 executes first. This requires exploring an interleaving "
             f"where thread 1 goes before thread 0. num_explored={result.num_explored}"
@@ -1681,7 +1681,7 @@ class TestDeadlockAsInvariantViolation:
             stop_on_first=False,
         )
 
-        assert not result.property_holds, "Dining philosophers deadlock should be found"
+        assert result.property_holds is False, "Dining philosophers deadlock should be found"
         assert result.explanation is not None
         assert "deadlock" in result.explanation.lower()
 
@@ -1719,7 +1719,7 @@ class TestDeadlockAsInvariantViolation:
             stop_on_first=False,
         )
 
-        assert not result.property_holds, "Dining philosophers deadlock should be found"
+        assert result.property_holds is False, "Dining philosophers deadlock should be found"
         assert result.explanation is not None
         assert "deadlock" in result.explanation.lower()
 
@@ -1761,7 +1761,7 @@ class TestDeadlockAsInvariantViolation:
             stop_on_first=True,
         )
 
-        assert not result.property_holds, "Dining philosophers deadlock should be found"
+        assert result.property_holds is False, "Dining philosophers deadlock should be found"
         assert result.explanation is not None
         assert "deadlock" in result.explanation.lower()
 
@@ -1880,14 +1880,11 @@ class TestLoadSpecialNameMapping:
         if sys.version_info < (3, 14):
             pytest.skip("LOAD_SPECIAL only exists on Python 3.14+")
 
-        import inspect
+        from frontrun._opcode_observer import _SPECIAL_NAMES
 
-        from frontrun._opcode_observer import _process_opcode
-
-        src = inspect.getsource(_process_opcode)
-        # Find the LOAD_SPECIAL handler and verify it maps args 2 and 3
-        assert "__aenter__" in src, "_process_opcode's LOAD_SPECIAL handler should map arg 2 to '__aenter__'"
-        assert "__aexit__" in src, "_process_opcode's LOAD_SPECIAL handler should map arg 3 to '__aexit__'"
+        # Verify LOAD_SPECIAL arg mapping covers async context managers (args 2 and 3)
+        assert _SPECIAL_NAMES[2] == "__aenter__", "LOAD_SPECIAL should map arg 2 to '__aenter__'"
+        assert _SPECIAL_NAMES[3] == "__aexit__", "LOAD_SPECIAL should map arg 3 to '__aexit__'"
 
     def test_async_context_manager_dpor_finds_race(self) -> None:
         """DPOR should find races in async context managers using __aenter__/__aexit__.
@@ -1932,4 +1929,4 @@ class TestLoadSpecialNameMapping:
             )
         )
         # The race on s.value should still be found even with async context manager
-        assert not result.property_holds, "DPOR should find the lost-update race through async with"
+        assert result.property_holds is False, "DPOR should find the lost-update race through async with"

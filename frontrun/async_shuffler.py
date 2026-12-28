@@ -57,6 +57,8 @@ from frontrun._async_autopause import (
 )
 from frontrun._async_cooperative import _guard_async_exploration, _real_asyncio_sleep
 from frontrun._certificate import PassEvidence, certify_pass
+from frontrun._deadlock import DeadlockError
+from frontrun._dpor_core.utils import stable_str_key
 from frontrun._random_schedules import burst_round, fair_schedule_strategy, random_round_robin_schedule
 from frontrun._sql_cursor_async import patch_sql_async, unpatch_sql_async
 from frontrun._threaded_runner import PatchScope
@@ -120,7 +122,9 @@ class AwaitScheduler(InterleavedLoop):
         self._index = 0
         self._extend_enabled = max_ops > 0
         self._max_ops = max_ops if max_ops > 0 else len(schedule) * 10 + 10_000
-        seed = extension_seed if extension_seed is not None else hash(tuple(schedule)) & 0xFFFFFFFF
+        seed = (
+            extension_seed if extension_seed is not None else stable_str_key(",".join(map(str, schedule))) & 0xFFFFFFFF
+        )
         self._extend_rng = random.Random(seed)
         self._max_ops_exhausted = False
         self._detect_sql = detect_sql
@@ -272,9 +276,11 @@ class AwaitScheduler(InterleavedLoop):
                     # earlier due deadlines in order) instead of returning
                     # with the clock frozen (a silently truncated sleep).
                     if deadline == math.inf:
-                        self._error = SchedulerTimeoutError(
-                            f"Deadlock: task {task_id} is blocked on a perpetual virtual sleep"
-                        )
+                        if self._error is None:
+                            self._error = SchedulerTimeoutError(
+                                f"Deadlock: task {task_id} is blocked on a perpetual virtual sleep"
+                            )
+                            self._on_error_set()
                         self._condition.notify_all()
                         return
                     self._advance_clock_to(deadline)
@@ -292,9 +298,11 @@ class AwaitScheduler(InterleavedLoop):
                             # See the pre-registration check above.
                             sleep_deadline = self._deadlines.sleep_deadline(task_id)
                             if sleep_deadline is None:
-                                self._error = SchedulerTimeoutError(
-                                    f"Deadlock: task {task_id} is blocked on a perpetual virtual sleep"
-                                )
+                                if self._error is None:
+                                    self._error = SchedulerTimeoutError(
+                                        f"Deadlock: task {task_id} is blocked on a perpetual virtual sleep"
+                                    )
+                                    self._on_error_set()
                                 self._condition.notify_all()
                                 return
                             self._advance_clock_to(sleep_deadline)
@@ -336,9 +344,11 @@ class AwaitScheduler(InterleavedLoop):
                                     self._condition.notify_all()
                                     continue
                             if _real_monotonic() - wait_started > self.deadlock_timeout:
-                                self._error = SchedulerTimeoutError(
-                                    f"Deadlock: task {task_id} sleeping until t={deadline} was never woken"
-                                )
+                                if self._error is None:
+                                    self._error = SchedulerTimeoutError(
+                                        f"Deadlock: task {task_id} sleeping until t={deadline} was never woken"
+                                    )
+                                    self._on_error_set()
                                 self._condition.notify_all()
                                 return
                 finally:
@@ -415,9 +425,11 @@ class AwaitScheduler(InterleavedLoop):
             # _wait_watching_progress and avoiding a fabricated counterexample.
             return False
         needed = self.schedule[self._index] if self._index < len(self.schedule) else "?"
-        self._error = SchedulerTimeoutError(
-            f"Deadlock: schedule wants task {needed} at index {self._index}/{len(self.schedule)}"
-        )
+        if self._error is None:
+            self._error = SchedulerTimeoutError(
+                f"Deadlock: schedule wants task {needed} at index {self._index}/{len(self.schedule)}"
+            )
+            self._on_error_set()
         self._condition.notify_all()
         return True
 
@@ -446,30 +458,25 @@ class AwaitScheduler(InterleavedLoop):
         # cursors report table/row accesses.  The random shuffler has no DPOR
         # engine, so report_and_wait / row-lock methods are no-ops; scheduling
         # already happens at await points.
-        from frontrun._io_detection import (
-            set_dpor_scheduler_task,
-            set_dpor_thread_id_task,
-            set_io_reporter_task,
-            set_tx_store_task,
-        )
-
-        set_dpor_scheduler_task(self)
-        set_dpor_thread_id_task(task_id)
-        set_tx_store_task()
+        from frontrun._io_detection import push_task_dpor_context
 
         def _io_reporter(resource_id: str, kind: str) -> None:
             current = _task_id_var.get()
             self.sql_accesses.append((current if current is not None else task_id, resource_id, kind))
 
-        set_io_reporter_task(_io_reporter)
+        tokens, _ = push_task_dpor_context(
+            scheduler=self,
+            thread_id=task_id,
+            io_reporter=_io_reporter,
+            tx_store=True,
+        )
+        self._task_ctx_tokens[task_id] = tokens
 
     def _cleanup_task_context(self, task_id: Any) -> None:
         if self._detect_sql:
-            from frontrun._io_detection import set_dpor_scheduler_task, set_dpor_thread_id_task, set_io_reporter_task
+            from frontrun._io_detection import pop_task_dpor_context
 
-            set_dpor_scheduler_task(None)
-            set_dpor_thread_id_task(None)
-            set_io_reporter_task(None)
+            pop_task_dpor_context(self._task_ctx_tokens.pop(task_id, None))
         _scheduler_var.set(None)
         _task_id_var.set(None)
 
@@ -493,15 +500,10 @@ class AwaitScheduler(InterleavedLoop):
         depth = _in_scheduler_pause.get()
         _in_scheduler_pause.set(depth + 1)
         try:
-            await asyncio.sleep(0)
+            await _real_asyncio_sleep(0)
             await super().pause(task_id, marker)
         finally:
             _in_scheduler_pause.set(depth)
-
-    @property
-    def had_error(self) -> bool:
-        """Check if an error occurred during execution."""
-        return self._error is not None
 
 
 class AsyncShuffler:
@@ -514,7 +516,6 @@ class AsyncShuffler:
 
     def __init__(self, scheduler: AwaitScheduler):
         self.scheduler = scheduler
-        self.errors: dict[int, Exception] = {}
         # Whether the most recent run was cut short by a timeout/deadlock.
         # When True the resulting state is partial/cancelled and must NOT be
         # evaluated as a normal completion.
@@ -626,6 +627,7 @@ async def run_with_schedule(
     timeout: float = 5.0,
     deadlock_timeout: float = 5.0,
     detect_sql: bool = False,
+    patch_sleep: bool = False,
 ) -> Any:
     """Run one async interleaving and return the state object.
 
@@ -640,11 +642,13 @@ async def run_with_schedule(
         detect_sql: If ``True``, patch async DBAPI drivers (aiosqlite,
             psycopg AsyncCursor, aiomysql, asyncpg) to intercept SQL
             and report table-level conflicts.
+        patch_sleep: If ``True``, replace ``asyncio.sleep`` with a cooperative
+            zero-delay yield to match ``explore_async_random(patch_sleep=True)``.
 
     Returns:
         The state object after execution.
     """
-    with _patch_async_runtime(detect_sql=detect_sql):
+    with _patch_async_runtime(detect_sql=detect_sql, patch_sleep=patch_sleep):
         state, runner = await _run_with_schedule_status(
             schedule, setup, tasks, timeout=timeout, deadlock_timeout=deadlock_timeout, detect_sql=detect_sql
         )
@@ -786,22 +790,20 @@ async def explore_async_random(
         virtual_time=clock != "real",
         pin_loop_time=asyncio.get_running_loop() if clock != "real" else None,
     ):
-        import time
-
         rng = random.Random(seed)
         num_tasks = len(tasks)
         # Verdict-less accumulator: the pass verdict is only stamped by
         # certify_pass() at the end, from evidence gathered below.
         result = InterleavingResult(property_holds=None, num_explored=0)
         workers_entered = [False] * num_tasks
-        seen_schedule_hashes: set[int] = set()
+        seen_schedules: set[tuple[int, ...]] = set()
         decisive_executions = 0
         inconclusive_timeouts = 0
         max_ops_truncations = 0
-        total_deadline = time.monotonic() + total_timeout if total_timeout is not None else None
+        total_deadline = _real_monotonic() + total_timeout if total_timeout is not None else None
 
         for _attempt in range(max_attempts):
-            if total_deadline is not None and time.monotonic() > total_deadline:
+            if total_deadline is not None and _real_monotonic() > total_deadline:
                 # A pre-expired budget explores nothing: the final result is
                 # then inconclusive, never a vacuous pass.
                 break
@@ -844,10 +846,21 @@ async def explore_async_random(
 
                 try:
                     await runner.run(funcs, timeout=timeout_per_run, detect_external_deadlock=False)
+                except DeadlockError as deadlock_err:
+                    result.num_explored += 1
+                    seen_schedules.add(tuple(schedule))
+                    result.property_holds = False
+                    result.counterexample = schedule
+                    result.unique_interleavings = len(seen_schedules)
+                    detail = deadlock_err.cycle_description or str(deadlock_err)
+                    result.explanation = f"Deadlock detected after {result.num_explored} interleaving(s).\n\n{detail}"
+                    return result
                 except Exception as task_err:  # noqa: BLE001
+                    if scheduler._internal_error is not None and task_err is scheduler._internal_error:
+                        raise
                     if scheduler._max_ops_exhausted:
                         result.num_explored += 1
-                        seen_schedule_hashes.add(hash(tuple(schedule)))
+                        seen_schedules.add(tuple(schedule))
                         max_ops_truncations += 1
                         continue
                     # A task raised under this interleaving.  That is a legitimate
@@ -856,16 +869,16 @@ async def explore_async_random(
                     # should abort exploration.  Surface it the same way the DPOR
                     # path does instead of letting it propagate.
                     result.num_explored += 1
-                    seen_schedule_hashes.add(hash(tuple(schedule)))
+                    seen_schedules.add(tuple(schedule))
                     result.property_holds = False
                     result.counterexample = schedule
-                    result.unique_interleavings = len(seen_schedule_hashes)
+                    result.unique_interleavings = len(seen_schedules)
                     result.explanation = (
                         f"Task crash in execution {result.num_explored}: {type(task_err).__name__}: {task_err}"
                     )
                     return result
                 result.num_explored += 1
-                seen_schedule_hashes.add(hash(tuple(schedule)))
+                seen_schedules.add(tuple(schedule))
 
                 if scheduler._max_ops_exhausted:
                     max_ops_truncations += 1
@@ -881,15 +894,7 @@ async def explore_async_random(
                 # constructive counterexample and is surfaced; a plain wall-clock
                 # timeout with no scheduler-detected deadlock only means the
                 # worker was slow, which is inconclusive.
-                if runner.scheduler.had_error:
-                    result.property_holds = False
-                    result.counterexample = schedule
-                    result.unique_interleavings = len(seen_schedule_hashes)
-                    sched_err = runner.scheduler._error
-                    detail = str(sched_err) if sched_err is not None else "tasks did not complete within the timeout"
-                    result.explanation = f"Deadlock detected after {result.num_explored} interleaving(s).\n\n{detail}"
-                    return result
-                if runner.timed_out:
+                if runner.timed_out or runner.scheduler.had_error:
                     inconclusive_timeouts += 1
                     continue
 
@@ -902,7 +907,7 @@ async def explore_async_random(
                     serial_valid_states=serial_valid_states,
                     serial_hash_fn=serial_hash_fn,
                     schedule=schedule,
-                    unique_interleavings=len(seen_schedule_hashes),
+                    unique_interleavings=len(seen_schedules),
                 ):
                     return result
 
@@ -910,7 +915,7 @@ async def explore_async_random(
                 if invariant_failed:
                     result.property_holds = False
                     result.counterexample = schedule
-                    result.unique_interleavings = len(seen_schedule_hashes)
+                    result.unique_interleavings = len(seen_schedules)
                     result.explanation = (
                         f"AssertionError: {assertion_msg}"
                         if assertion_msg
@@ -918,7 +923,7 @@ async def explore_async_random(
                     )
                     return result
 
-        result.unique_interleavings = len(seen_schedule_hashes)
+        result.unique_interleavings = len(seen_schedules)
         # Every failure path above returned early, so no failure was found:
         # certify (or honestly refuse to certify) the pass.
         details: list[str] = []
@@ -951,8 +956,9 @@ def schedule_strategy(num_tasks: int, max_ops: int = 100) -> Any:  # type: ignor
     """Hypothesis strategy for generating fair await-point schedules.
 
     Generates schedules as a sequence of rounds, where each round is a
-    random permutation of all task indices.  This guarantees every task
-    gets exactly the same number of scheduling slots, preventing starvation.
+    random permutation of all task indices with a variable-length burst per
+    task.  Every task appears once per round, preventing starvation (though
+    burst lengths may differ across tasks within a round).
 
     For use with hypothesis @given decorator in your own tests:
 

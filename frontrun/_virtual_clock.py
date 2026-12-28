@@ -27,10 +27,12 @@ machinery, unrelated code) always see real time:
 
 from __future__ import annotations
 
+import copyreg
 import datetime as _datetime
 import math
 import time
 import warnings
+import weakref
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -64,6 +66,9 @@ _REAL_TIME_FUNCTIONS = {
     _real_time_ns: "time.time_ns",
     _real_monotonic_ns: "time.monotonic_ns",
     _real_perf_counter_ns: "time.perf_counter_ns",
+}
+_REAL_TIME_FUNCTION_IDS: dict[int, tuple[Any, str]] = {
+    id(func): (func, label) for func, label in _REAL_TIME_FUNCTIONS.items()
 }
 _warned_captured_refs: set[tuple[str, str, str, str]] = set()
 
@@ -129,10 +134,9 @@ def validate_clock_options(
 
 
 #: Code objects already scanned by :func:`warn_if_captured_time_reference`.
-#: Scanning is O(globals+locals), so we do it at most once per code object per
-#: process.  ``id``-reuse across freed code objects is possible but harmless
-#: here (code objects for explored workers stay alive for the run's duration).
-_scanned_code_objects: set[CodeType] = set()
+#: Scanning is O(globals+locals), so we do it at most once per live code object.
+#: A WeakSet avoids pinning dynamically created code objects for process lifetime.
+_scanned_code_objects: weakref.WeakSet[CodeType] = weakref.WeakSet()
 _diagnostics_lock = _rt.lock()
 
 
@@ -167,9 +171,10 @@ def warn_if_captured_time_reference(frame: Any) -> None:
             except RuntimeError:
                 continue
         for name, value in items:
-            label = next((candidate for func, candidate in _REAL_TIME_FUNCTIONS.items() if value is func), None)
-            if label is None:
+            entry = _REAL_TIME_FUNCTION_IDS.get(id(value))
+            if entry is None or value is not entry[0]:
                 continue
+            label = entry[1]
             key = (code.co_filename, qualname, name, label)
             with _diagnostics_lock:
                 if key in _warned_captured_refs:
@@ -452,6 +457,10 @@ class _VirtualDateMeta(type):
 
 
 class _VirtualDateTime(_real_datetime, metaclass=_VirtualDateTimeMeta):
+    __module__ = "datetime"
+    __name__ = "datetime"
+    __qualname__ = "datetime"
+
     def __new__(cls, *args: Any, **kwargs: Any) -> _datetime.datetime:
         if cls is _VirtualDateTime:
             return _saved_originals["datetime"](*args, **kwargs)
@@ -493,6 +502,10 @@ class _VirtualDateTime(_real_datetime, metaclass=_VirtualDateTimeMeta):
 
 
 class _VirtualDate(_real_date, metaclass=_VirtualDateMeta):
+    __module__ = "datetime"
+    __name__ = "date"
+    __qualname__ = "date"
+
     def __new__(cls, *args: Any, **kwargs: Any) -> _datetime.date:
         if cls is _VirtualDate:
             return _saved_originals["date"](*args, **kwargs)
@@ -514,6 +527,20 @@ class _VirtualDate(_real_date, metaclass=_VirtualDateMeta):
         if cls is _VirtualDate:
             return _saved_originals["date"].fromtimestamp(timestamp)
         return super().fromtimestamp(timestamp)
+
+
+def _reduce_real_datetime(obj: _datetime.datetime) -> Any:
+    res = obj.__reduce_ex__(2)
+    if isinstance(res, tuple) and len(res) >= 2 and res[0] is _real_datetime:
+        return (_datetime.datetime, *res[1:])
+    return res
+
+
+def _reduce_real_date(obj: _datetime.date) -> Any:
+    res = obj.__reduce_ex__(2)
+    if isinstance(res, tuple) and len(res) >= 2 and res[0] is _real_date:
+        return (_datetime.date, *res[1:])
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -649,6 +676,8 @@ _PATCHES: tuple[tuple[Any, str, Any], ...] = (
 
 _time_patch_count = 0
 _time_patch_lock = _rt.lock()
+_COPYREG_UNSET = object()
+_saved_copyreg_reducers: dict[type, Any] = {}
 
 
 def patch_time() -> None:
@@ -666,6 +695,12 @@ def patch_time() -> None:
         for module, attr, virtual_obj in _PATCHES:
             _saved_originals[attr] = getattr(module, attr)
             setattr(module, attr, virtual_obj)
+        # Keep stdlib pickle working on concrete datetime/date instances while
+        # datetime.{datetime,date} are patched to _VirtualDateTime/_VirtualDate.
+        _saved_copyreg_reducers[_real_datetime] = copyreg.dispatch_table.get(_real_datetime, _COPYREG_UNSET)
+        copyreg.pickle(_real_datetime, _reduce_real_datetime)
+        _saved_copyreg_reducers[_real_date] = copyreg.dispatch_table.get(_real_date, _COPYREG_UNSET)
+        copyreg.pickle(_real_date, _reduce_real_date)
 
 
 def unpatch_time() -> None:
@@ -681,6 +716,12 @@ def unpatch_time() -> None:
         # freezegun/time-machine patch must survive our scope.
         for module, attr, _ in _PATCHES:
             setattr(module, attr, _saved_originals[attr])
+        for real_cls in (_real_datetime, _real_date):
+            prev = _saved_copyreg_reducers.pop(real_cls, _COPYREG_UNSET)
+            if prev is _COPYREG_UNSET:
+                copyreg.dispatch_table.pop(real_cls, None)
+            else:
+                copyreg.dispatch_table[real_cls] = prev
 
 
 __all__ = [

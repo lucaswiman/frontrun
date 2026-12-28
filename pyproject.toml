@@ -83,6 +83,7 @@ dev = [
     "aiosqlite>=0.17.0",
     "pytest-asyncio>=0.21.0",
     "dill>=0.3.6",
+    "maturin>=1.15,<2.0",
 ]
 sql = [
     "sqlglot>=20.0",
@@ -140,7 +141,7 @@ ignore = [
 ]
 
 [tool.pyright]
-include = ["frontrun"]
+include = ["frontrun", "build_backend.py"]
 exclude = ["**/node_modules", "**/__pycache__"]
 typeCheckingMode = "strict"
 pythonVersion = "3.14"
@@ -153,4 +154,4 @@ reportUnknownVariableType = false
 reportUnknownMemberType = false
 reportUnknownArgumentType = false
 venvPath = "."
-venv = ".venv-3.11"
+venv = ".venv-3.14"

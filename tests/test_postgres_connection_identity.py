@@ -25,6 +25,8 @@ except ImportError:
 import frontrun
 from frontrun.cli import require_active
 
+pytestmark = pytest.mark.integration
+
 _DB_NAME = os.environ.get("FRONTRUN_TEST_DB", "frontrun_test")
 _DB_URL = os.environ.get("DATABASE_URL", f"dbname={_DB_NAME}")
 

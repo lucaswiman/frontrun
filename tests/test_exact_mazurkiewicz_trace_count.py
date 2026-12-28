@@ -515,8 +515,10 @@ class TestFileIOTraceCount:
 
         Proof of tightness:
 
-        Thread A and thread B each perform a single write to the same
-        file path.  These writes conflict (write–write on the same file).
+        Thread A and thread B each perform a single write syscall to the same
+        file path (pre-opened in setup so open(O_TRUNC) is not a second
+        conflicting operation separated from write()).  These writes conflict
+        (write–write on the same file).
 
         Upper bound ≤ 2: there are only 2 orderings of 2 conflicting ops.
         Lower bound ≥ 2: both orderings are realizable and inequivalent.
@@ -525,29 +527,37 @@ class TestFileIOTraceCount:
         """
         tmpdir = tempfile.mkdtemp()
         path = os.path.join(tmpdir, "shared.txt")
+        open_fds: list[int] = []
 
         class State:
             def __init__(self) -> None:
+                while open_fds:
+                    os.close(open_fds.pop())
                 with open(path, "w") as f:
                     f.write("init")
+                self.fds = [os.open(path, os.O_WRONLY), os.open(path, os.O_WRONLY)]
+                open_fds.extend(self.fds)
 
         def make_thread(tid: int):  # noqa: ANN202
             def thread_fn(s: State) -> None:
-                with open(path, "w") as f:
-                    f.write(str(tid))
+                os.write(s.fds[tid], str(tid).encode())
 
             return thread_fn
 
-        result = frontrun.explore(
-            setup=State,
-            workers=[make_thread(0), make_thread(1)],
-            invariant=lambda s: True,
-            max_executions=100,
-            preemption_bound=None,
-            stop_on_first=False,
-            detect_io=True,
-            total_timeout=60.0,
-        )
+        try:
+            result = frontrun.explore(
+                setup=State,
+                workers=[make_thread(0), make_thread(1)],
+                invariant=lambda s: True,
+                max_executions=100,
+                preemption_bound=None,
+                stop_on_first=False,
+                detect_io=True,
+                total_timeout=60.0,
+            )
+        finally:
+            while open_fds:
+                os.close(open_fds.pop())
 
         assert result.num_explored == 2, (
             f"Expected 2 Mazurkiewicz traces for same-file writes, got {result.num_explored}"
@@ -729,8 +739,9 @@ class TestPostgreSQLTraceCount:
         # Exact count is 2 (row-lock serialization).  With patch_locks()
         # active (pytest plugin), internal SQLAlchemy cooperative locks add
         # a small number of extra traces.  Upper bound allows for this.
-        assert result.num_explored <= 4, (
-            f"Expected ≤4 Mazurkiewicz traces for SELECT FOR UPDATE on same row, got {result.num_explored}"
+        assert result.property_holds is True, f"Unexpected failure or inconclusive result: {result.explanation}"
+        assert 2 <= result.num_explored <= 4, (
+            f"Expected 2..4 Mazurkiewicz traces for SELECT FOR UPDATE on same row, got {result.num_explored}"
         )
 
     @pytest.mark.parametrize("n", [2])
@@ -1023,8 +1034,9 @@ class TestPostgreSQLRawPsycopg2TraceCount:
             warn_nondeterministic_sql=False,
         )
 
-        assert result.num_explored <= 2 + 2, (
-            f"Expected ≤4 Mazurkiewicz traces (2 + pipe tolerance) for same row, got {result.num_explored}"
+        assert result.property_holds is True, f"Unexpected failure or inconclusive result: {result.explanation}"
+        assert 2 <= result.num_explored <= 2 + 2, (
+            f"Expected 2..4 Mazurkiewicz traces (2 + pipe tolerance) for same row, got {result.num_explored}"
         )
 
     @pytest.mark.parametrize("n", [2])

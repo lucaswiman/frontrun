@@ -23,6 +23,10 @@ impl VersionVec {
         self.clocks.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.clocks.is_empty()
+    }
+
     pub fn get(&self, thread_id: usize) -> u32 {
         if thread_id < self.clocks.len() {
             self.clocks[thread_id]
@@ -42,7 +46,9 @@ impl VersionVec {
         if thread_id >= self.clocks.len() {
             self.clocks.resize(thread_id + 1, 0);
         }
-        self.clocks[thread_id] += 1;
+        self.clocks[thread_id] = self.clocks[thread_id]
+            .checked_add(1)
+            .expect("VersionVec clock overflow");
     }
 
     /// Point-wise maximum: self = max(self, other).

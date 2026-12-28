@@ -262,7 +262,7 @@ class TestDporPhantomReadDetection:
 
             # DPOR must find the interleaving where both threads pass the COUNT
             # check before either INSERT, violating the token limit invariant.
-            assert not result.property_holds, (
+            assert result.property_holds is False, (
                 f"DPOR should detect the phantom read race (token limit bypass) "
                 f"but explored {result.num_explored} interleavings without finding "
                 f"an invariant violation. This indicates the SELECT + INSERT "

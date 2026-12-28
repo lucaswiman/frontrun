@@ -45,9 +45,11 @@ Running::
 
 from __future__ import annotations
 
+import os
 import random
 import threading
 import time
+from urllib.parse import unquote, urlparse
 
 from sqlalchemy import String, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
@@ -56,8 +58,22 @@ import frontrun
 from frontrun.common import Schedule, Step
 from frontrun.trace_markers import TraceExecutor
 
-_DB_NAME = "frontrun_test"
+_DB_NAME = os.environ.get("FRONTRUN_TEST_DB", "frontrun_test")
+_DB_URL = os.environ.get("DATABASE_URL", f"postgresql:///{_DB_NAME}")
 _SEP = "=" * 70
+
+
+def _require_safe_test_db(db_url: str) -> None:
+    """Refuse to drop/recreate tables unless targeting a dedicated test database."""
+    if os.environ.get("FRONTRUN_ALLOW_DESTRUCTIVE_DB") == "1":
+        return
+    db_name = unquote(urlparse(db_url).path.lstrip("/")) or _DB_NAME
+    if "test" in db_name.lower():
+        return
+    raise RuntimeError(
+        f"Refusing to DROP tables in database {db_name!r} (from DATABASE_URL): point DATABASE_URL at "
+        "a dedicated test database containing 'test' in its name, or set FRONTRUN_ALLOW_DESTRUCTIVE_DB=1."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +93,7 @@ class User(Base):
     login_count: Mapped[int] = mapped_column(default=0)
 
 
-_engine = create_engine(f"postgresql:///{_DB_NAME}")
+_engine = create_engine(_DB_URL)
 
 
 # ---------------------------------------------------------------------------
@@ -87,6 +103,7 @@ _engine = create_engine(f"postgresql:///{_DB_NAME}")
 
 def _setup_table() -> None:
     """(Re-)create the users table and seed one row."""
+    _require_safe_test_db(_DB_URL)
     Base.metadata.drop_all(_engine)
     Base.metadata.create_all(_engine)
     with Session(_engine) as session:
@@ -269,8 +286,10 @@ def demo_bytecode_exploration() -> None:
         for line in result.explanation.splitlines():
             print("  " + line)
         print()
-    if not result.property_holds:
+    if result.property_holds is False:
         print("  LOST UPDATE confirmed via bytecode exploration.")
+    elif result.property_holds is None:
+        print("  Exploration was inconclusive.")
     else:
         print("  No lost update found in the explored interleavings.")
     print()
@@ -336,9 +355,11 @@ def demo_dpor() -> None:
 
     print(f"  property_holds       : {result.property_holds}")
     print(f"  num_explored         : {result.num_explored}")
-    if not result.property_holds:
+    if result.property_holds is False:
         print()
         print("  LOST UPDATE confirmed via DPOR.")
+    elif result.property_holds is None:
+        print("  Exploration was inconclusive.")
     else:
         print("  No lost update found.")
     if result.explanation:

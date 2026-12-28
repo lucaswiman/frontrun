@@ -72,7 +72,7 @@ class TestStampedeReproduction:
             reproduce_on_failure=10,
         )
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"DPOR should detect cache stampede race (explored {result.num_explored} interleavings)"
         )
         assert result.reproduction_successes > 0, (
@@ -112,7 +112,7 @@ class TestStampedeReproduction:
             reproduce_on_failure=10,
         )
 
-        assert not result.property_holds, "DPOR should detect lost-update on Redis counter"
+        assert result.property_holds is False, "DPOR should detect lost-update on Redis counter"
         assert result.reproduction_successes > 0, (
             f"Simple counter should reproduce (defect #9 fix) but got "
             f"{result.reproduction_successes}/{result.reproduction_attempts}"
@@ -181,7 +181,7 @@ class TestStampedeReproduction:
             reproduce_on_failure=10,
         )
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"DPOR should detect pipeline-based stampede (explored {result.num_explored} interleavings)"
         )
         assert result.reproduction_successes > 0, (
@@ -206,7 +206,9 @@ class TestStampedeReproduction:
         class _State:
             def __init__(self) -> None:
                 r = redis_lib.Redis(port=port, decode_responses=True)
-                r.flushdb()
+                keys_to_delete = ["d10_memo_count", *r.scan_iter(match="test_d10_memo_*")]
+                if keys_to_delete:
+                    r.delete(*keys_to_delete)
                 r.close()
                 self.app = Flask(__name__)
                 self.app.config["CACHE_TYPE"] = "RedisCache"
@@ -247,7 +249,7 @@ class TestStampedeReproduction:
             reproduce_on_failure=10,
         )
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             f"DPOR should detect memoize stampede (explored {result.num_explored} interleavings)"
         )
         assert result.reproduction_successes > 0, (

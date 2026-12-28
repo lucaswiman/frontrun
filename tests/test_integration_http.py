@@ -33,6 +33,8 @@ import pytest
 
 import frontrun
 
+pytestmark = pytest.mark.integration
+
 # ---------------------------------------------------------------------------
 # Embedded HTTP key-value server
 # ---------------------------------------------------------------------------
@@ -192,7 +194,7 @@ class TestHttpCounterRace:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect lost-update on HTTP counter"
+        assert result.property_holds is False, "DPOR should detect lost-update on HTTP counter"
         assert result.explanation is not None
 
     def test_locked_counter_is_safe(self, http_server: tuple[str, dict[str, str], threading.Lock]) -> None:
@@ -270,7 +272,7 @@ class TestHttpConfigRace:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect config field overwrite"
+        assert result.property_holds is False, "DPOR should detect config field overwrite"
         assert result.explanation is not None
 
     def test_locked_config_update_is_safe(self, http_server: tuple[str, dict[str, str], threading.Lock]) -> None:
@@ -359,7 +361,7 @@ class TestHttpTransferRace:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect transfer lost-update"
+        assert result.property_holds is False, "DPOR should detect transfer lost-update"
         assert result.explanation is not None
 
     def test_locked_transfer_is_safe(self, http_server: tuple[str, dict[str, str], threading.Lock]) -> None:
@@ -444,7 +446,7 @@ class TestHttpInventoryRace:
             deadlock_timeout=15.0,
             reproduce_on_failure=0,
         )
-        assert not result.property_holds, "DPOR should detect oversell via HTTP"
+        assert result.property_holds is False, "DPOR should detect oversell via HTTP"
         assert result.explanation is not None
 
     def test_locked_buy_is_safe(self, http_server: tuple[str, dict[str, str], threading.Lock]) -> None:

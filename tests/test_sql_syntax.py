@@ -111,13 +111,24 @@ class TestRelatedTableStatements:
 class TestTemporalTables:
     def test_for_system_time_as_of(self):
         sql = "SELECT * FROM users FOR SYSTEM_TIME AS OF '2024-01-01' WHERE id = 1"
-        (r, w, *_) = parse_sql_access(sql)
+        r, w, _lock, _tx, temporal, *_ = parse_sql_access(sql)
         assert r == {"users"}
+        assert w == set()
+        assert temporal == {"users": "AS OF '2024-01-01'"}
 
     def test_for_system_time_between(self):
         sql = "SELECT * FROM accounts FOR SYSTEM_TIME BETWEEN '2024-01-01' AND '2024-01-31'"
-        (r, w, *_) = parse_sql_access(sql)
+        r, w, _lock, _tx, temporal, *_ = parse_sql_access(sql)
         assert r == {"accounts"}
+        assert temporal == {"accounts": "BETWEEN ('2024-01-01', '2024-01-31')"}
+
+    def test_join_with_temporal(self):
+        sql = "SELECT * FROM users FOR SYSTEM_TIME AS OF '2024-01-01' u JOIN orders o ON u.id = o.user_id"
+        r, _w, _lock, _tx, temporal, *_ = parse_sql_access(sql)
+        assert "users" in r
+        assert "orders" in r
+        assert temporal.get("users") == "AS OF '2024-01-01'"
+        assert "orders" not in temporal
 
     def test_system_versioned_table_insert(self):
         sql = "INSERT INTO audit_log (event, valid_from) VALUES (?, NOW())"

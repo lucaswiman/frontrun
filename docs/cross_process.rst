@@ -129,7 +129,7 @@ before workers start. Put the test in a ``.py`` file, or use
            invariant=lambda state: read(state) == 2,
            execution="process",
        )
-       assert not result.property_holds        # lost-update race found across processes
+       assert result.property_holds is False        # lost-update race found across processes
        assert result.counterexample is not None
 
 Compare with the same test written against a safe, single-statement increment
@@ -150,7 +150,9 @@ nothing extra; a Redis worker needs the ``redis`` package and a running server.
 ``explore_processes()`` --- the lower-level entry
 -------------------------------------------------
 
-:func:`frontrun.explore_processes` is the underlying API. Instead of pickled
+:func:`frontrun.explore_processes` is the underlying API. It requires
+``sqlglot`` (``pip install "frontrun[sql]"``) even for Redis-only targets,
+because worker bootstrap installs SQL interception. Instead of pickled
 callables, it spawns each worker as a real OS process running a
 ``"module:callable"`` target under a fresh interpreter, described by a
 :class:`frontrun.Subprocess` spec:
@@ -213,15 +215,12 @@ that handle is passed to ``invariant(state)``, which checks the state afterwards
    * - ``failure``
      - Human-readable description of the first violation, or ``None``.
    * - ``failure_kind``
-     - One of ``"invariant"``, ``"worker_error"``, ``"deadlock"``,
-       ``"timeout"`` (the scheduler's ``deadlock_timeout`` expired — a worker
-       blocked outside frontrun's model or a statement outran the budget, so
-       the schedule was never driven to completion), ``"nondeterministic"``,
-       ``"step_limit"`` (a run exceeded the exhaustive coordinator's
-       per-run scheduling-point bound), ``"branch_limit"`` (an execution
-       exceeded the DPOR strategy's ``max_branches`` scheduling points and was
-       truncated — the reported schedule is the truncated prefix, not a
-       verified counterexample), or ``None``.
+     - One of ``"invariant"``, ``"worker_error"``, ``"deadlock"``, or
+       ``None``. Incomplete executions (scheduler ``deadlock_timeout`` expiry,
+       ``max_branches`` truncation, and redirected row-lock turns) fail closed
+       with ``ok=None``, ``failure_kind=None``, and ``failing_schedule=None``,
+       recording the reason in ``truncation`` instead of returning an
+       unverified counterexample.
    * - ``failing_schedule``
      - The interleaving (a list of worker ids) that triggered the failure. For
        a deadlock this is the schedulable prefix that led into the detected
@@ -350,15 +349,14 @@ table-reset helper):
        invariant=lambda _state: True,   # we are looking for the deadlock, not a data race
        stop_on_first=False,
    )
-   assert not result.ok
-   assert result.failure_kind == "deadlock"
-   assert result.failing_schedule is not None
-
-``stop_on_first=False`` matters here: physical row-lock contention can
-redirect an early interleaving before the lock cycle is reached, and with
-``stop_on_first=True`` exploration stops at that first (fail-closed,
-``failure_kind="nondeterministic"``) result. Letting exploration continue
-allows the concrete deadlock cycle to supersede it.
+   # If physical row-lock contention redirects a turn before the cycle is
+   # reached, the coordinator fails closed immediately with ok=None,
+   # failure_kind=None, failing_schedule=None, and records the observed cycle
+   # in result.truncation because no exact replay schedule exists.
+   assert result.ok is None
+   assert result.failure_kind is None
+   assert result.failing_schedule is None
+   assert "exact replay schedule" in (result.truncation or "")
 
 
 Redis workers
@@ -382,9 +380,10 @@ performs a racy GET/SET, while the coordinator resets and checks the counter:
        assert not result.ok
        assert result.failure_kind == "invariant"
 
-Redis exploration requires the ``redis`` package and a running server (the demo
-workers read ``FRONTRUN_XPROC_REDIS_URL``, defaulting to a local instance). The
-atomic variant --- Redis ``INCR`` --- has no race, so ``result.ok`` is ``True``.
+Redis exploration requires ``sqlglot`` (``pip install "frontrun[sql]"``) plus
+the ``redis`` package and a running server (the demo workers read
+``FRONTRUN_XPROC_REDIS_URL``, defaulting to a local instance). The atomic
+variant --- Redis ``INCR`` --- has no race, so ``result.ok`` is ``True``.
 
 The ergonomic ``execution="process"`` door works against Redis too --- the
 ``setup()`` return value is the picklable handle (here the Redis URL) passed to
@@ -413,15 +412,16 @@ each ``worker(state)``:
        invariant=lambda url: int(redis.Redis.from_url(url).get("counter")) == 2,
        execution="process",
    )
-   assert not result.property_holds   # lost update found across processes
+   assert result.property_holds is False   # lost update found across processes
 
 
 Running the tests
 -----------------
 
 Cross-process tests spawn real processes and are marked with the pytest ``e2e``
-marker. They run as part of the default suite (``make test-3.14`` applies no
-marker filter); the marker exists so they can also be selected on their own:
+marker. The default fast suite (``make test-3.14``) excludes them via
+``-m "not integration and not e2e"``; run them via the dedicated ``e2e`` target
+or select the marker directly:
 
 .. code-block:: bash
 

@@ -136,20 +136,29 @@ _env_scrub_lock = threading.Lock()
 _TRACEBACK_ERROR_RE = re.compile(r"^[\w.]*\w(Error|Exception)\b")
 
 
+_STDERR_TAIL_BYTES = 65_536
+
+
 def _stderr_last_line(path: str | None) -> str | None:
     """Return the most diagnostic captured stderr line, or ``None`` if unreadable/empty.
 
     Prefers the last line that looks like a traceback's error line — a crashing
     child can print more after its traceback (atexit handlers, multiprocessing
-    teardown chatter) — falling back to the last non-blank line.
+    teardown chatter) — falling back to the last non-blank line. Only the
+    trailing 64 KiB are read so a noisy worker cannot exhaust parent memory.
     """
     if not path:
         return None
     try:
-        with open(path, errors="replace") as fh:
-            text = fh.read().strip()
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - _STDERR_TAIL_BYTES)
+            fh.seek(start, os.SEEK_SET)
+            raw = fh.read()
     except OSError:
         return None
+    text = raw.decode("utf-8", errors="replace").strip()
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return None
@@ -371,24 +380,29 @@ class MpLauncher(_ProcessLifecycle):
         # Fresh per-worker stderr capture files for this launch (drop the
         # previous iteration's so they do not accumulate).
         self._cleanup_stderr_files()
-        self._stderr_files = [_make_stderr_file(target.worker_id) for target in targets]
-        # Serialise with dill up front (raises a clear error for genuinely
-        # unserialisable workers/state) so children receive plain bytes that
-        # multiprocessing's own stdlib pickling handles trivially.
-        procs = [
-            self._ctx.Process(
-                target=_mp_worker_entry,
-                args=(
-                    socket_path,
-                    target.worker_id,
-                    _dumps_worker(self._worker_fns[target.worker_id], state),
-                    self._reuse,
-                    self._stderr_files[idx],
-                ),
-                daemon=True,
-            )
-            for idx, target in enumerate(targets)
-        ]
+        try:
+            for target in targets:
+                self._stderr_files.append(_make_stderr_file(target.worker_id))
+            # Serialise with dill up front (raises a clear error for genuinely
+            # unserialisable workers/state) so children receive plain bytes that
+            # multiprocessing's own stdlib pickling handles trivially.
+            procs = [
+                self._ctx.Process(
+                    target=_mp_worker_entry,
+                    args=(
+                        socket_path,
+                        target.worker_id,
+                        _dumps_worker(self._worker_fns[target.worker_id], state),
+                        self._reuse,
+                        self._stderr_files[idx],
+                    ),
+                    daemon=True,
+                )
+                for idx, target in enumerate(targets)
+            ]
+        except BaseException:
+            self._cleanup_stderr_files()
+            raise
         # Scrub the C-level preload from the children's environment. This must
         # happen parent-side: multiprocessing has no per-child env parameter,
         # and a child-side scrub would come too late — LD_PRELOAD is consumed
@@ -399,7 +413,11 @@ class MpLauncher(_ProcessLifecycle):
         # serialises concurrent launches so one launch's restore cannot clobber
         # another's scrub (os.environ is process-global).
         with _env_scrub_lock:
-            scrubbed = {k: os.environ.pop(k) for k in ("LD_PRELOAD", "FRONTRUN_IO_FD") if k in os.environ}
+            scrubbed = {
+                k: os.environ.pop(k)
+                for k in ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "FRONTRUN_IO_FD", "FRONTRUN_IO_LOG")
+                if k in os.environ
+            }
             try:
                 started: list[Any] = []
                 try:
@@ -524,5 +542,7 @@ class SubprocessLauncher(_ProcessLifecycle):
         # wrapper). Scrub it so a worker spawned under `frontrun pytest` cannot
         # block writing preload events nobody is draining.
         env.pop("LD_PRELOAD", None)
+        env.pop("DYLD_INSERT_LIBRARIES", None)
         env.pop("FRONTRUN_IO_FD", None)
+        env.pop("FRONTRUN_IO_LOG", None)
         return env

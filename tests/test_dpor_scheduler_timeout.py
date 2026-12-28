@@ -48,7 +48,7 @@ def test_scheduler_timeout_cannot_return_passing_verdict() -> None:
         reproduce_on_failure=0,
     )
 
-    assert not result.property_holds, "a timed-out, unevaluable run was reported as a passing proof"
+    assert result.property_holds is None, "a timed-out, unevaluable run was reported as a passing proof"
 
 
 @pytest.mark.intentionally_leaves_dangling_threads

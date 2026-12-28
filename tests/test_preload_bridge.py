@@ -39,9 +39,10 @@ class TestPreloadBridgeKindMapping:
         bridge.listener(ev)
 
         events = bridge.drain(0)
-        assert len(events) == 1, "sql_write event should be buffered"
-        # tuple is (obj_key, kind, resource_id, detail, call_chain)
-        assert events[0][1] == "write", "sql_write must map to DPOR 'write', not 'read'"
+        # Table-level write + database-level read intent lock (to conflict with opaque DDL/DB writes)
+        mapped = {(ev[2], ev[1]) for ev in events}
+        assert ("sql:accounts", "write") in mapped, f"sql_write must map table access to DPOR 'write', got {events}"
+        assert ("sql:__database__", "read") in mapped, f"sql_write must emit DB read intent lock, got {events}"
 
     def test_unregister_thread_discards_sql_trace_context(self) -> None:
         """A reused native TID must not inherit a dead worker's SQL details."""
@@ -126,3 +127,69 @@ class TestPreloadBridgeKindMapping:
         events = bridge.drain(0)
         assert len(events) == 1
         assert events[0][1] == "read"
+
+    def test_sql_write_parses_to_shared_table_key(self) -> None:
+        """Different raw SQL statements modifying the same table must share a DPOR object key.
+
+        Hashing literal SQL strings under-merges: UPDATE accounts ... - 1 vs - 2
+        would get disjoint keys and DPOR would silently miss the race.
+        """
+        clear_permanent_suppressions()
+        bridge = _PreloadBridge()
+        bridge.register_thread(os_tid=1000, dpor_id=0)
+        bridge.register_thread(os_tid=1001, dpor_id=1)
+
+        bridge.listener(
+            PreloadIOEvent(
+                kind="sql_write",
+                resource_id="UPDATE accounts SET balance = balance - 10 WHERE id = 1",
+                fd=5,
+                pid=1,
+                tid=1000,
+            )
+        )
+        bridge.listener(
+            PreloadIOEvent(
+                kind="sql_write",
+                resource_id="UPDATE accounts SET balance = balance - 20 WHERE id = 1",
+                fd=6,
+                pid=1,
+                tid=1001,
+            )
+        )
+        ev0 = bridge.drain(0)
+        ev1 = bridge.drain(1)
+        assert ev0 and ev1
+        keys0 = {e[0] for e in ev0 if e[1] == "write"}
+        keys1 = {e[0] for e in ev1 if e[1] == "write"}
+        assert keys0 & keys1, f"Conflicting SQL writes on same table must share a write key: {ev0} vs {ev1}"
+
+    def test_sql_write_unparseable_falls_back_to_shared_database_key(self) -> None:
+        """Two distinct unparseable SQL statements must share the conservative database write key."""
+        clear_permanent_suppressions()
+        bridge = _PreloadBridge()
+        bridge.register_thread(os_tid=1000, dpor_id=0)
+        bridge.register_thread(os_tid=1001, dpor_id=1)
+
+        bridge.listener(PreloadIOEvent(kind="sql_write", resource_id="CALL proc_a()", fd=5, pid=1, tid=1000))
+        bridge.listener(PreloadIOEvent(kind="sql_write", resource_id="CALL proc_b()", fd=6, pid=1, tid=1001))
+
+        ev0 = bridge.drain(0)
+        ev1 = bridge.drain(1)
+        assert len(ev0) == 1 and len(ev1) == 1
+        assert ev0[0][0] == ev1[0][0]
+        assert ev0[0][2] == "sql:__database__"
+        assert ev0[0][1] == "write"
+
+    def test_file_io_does_not_inherit_stale_sql_trace_context(self) -> None:
+        """Non-SQL file I/O events must not be mislabeled with stale SQL trace context."""
+        clear_permanent_suppressions()
+        tid = threading.get_native_id()
+        bridge = _PreloadBridge()
+        bridge.register_thread(os_tid=tid, dpor_id=0)
+        _set_active_sql_io_context("SELECT 1", None, "format")
+
+        bridge.listener(PreloadIOEvent(kind="write", resource_id="file:/tmp/data.txt", fd=5, pid=1, tid=tid))
+        events = bridge.drain(0)
+        assert len(events) == 1
+        assert events[0][3] is None, f"file I/O inherited stale SQL detail: {events[0][3]!r}"

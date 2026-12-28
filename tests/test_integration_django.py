@@ -76,5 +76,5 @@ class TestDjangoIntegration:
             timeout_per_run=30.0,
         )
 
-        assert not result.property_holds, "DPOR should find the double-activation race"
+        assert result.property_holds is False, "DPOR should find the double-activation race"
         assert result.num_explored > 0

@@ -1,15 +1,4 @@
-"""
-Pytest plugin for frontrun - deterministic concurrency testing.
-
-This plugin provides fixtures and hooks for using frontrun with pytest,
-enabling monkey-patching of threading.Lock when tests need deterministic
-thread scheduling.
-
-Usage:
-    - Place this conftest.py in your tests directory
-    - Use frontrun fixtures directly, or mark tests with @pytest.mark.frontrun
-    - Fixtures will automatically patch threading.Lock for those tests
-"""
+"""Pytest fixtures and thread-cleanup guard for the frontrun test suite."""
 
 import os
 import shutil
@@ -25,54 +14,13 @@ _frontrun_path = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _frontrun_path not in sys.path:
     sys.path.insert(0, _frontrun_path)
 
-from frontrun._cooperative import CooperativeLock
-
 
 def pytest_configure(config):
-    """Hook that runs before test collection.
-
-    Registers pytest markers for frontrun tests.
-    """
-    config.addinivalue_line("markers", "frontrun: mark test as using frontrun concurrency testing")
+    """Register test-suite-specific pytest markers."""
     config.addinivalue_line(
         "markers",
         "intentionally_leaves_dangling_threads: mark test as intentionally leaving threads alive (e.g., deadlock tests that cannot be cleaned up)",
     )
-    config.addinivalue_line(
-        "markers",
-        "integration: mark test as requiring external services (Redis or Postgres)",
-    )
-
-
-def _global_patch_active() -> bool:
-    """Return True if the pytest plugin already patched locks globally."""
-    from frontrun._cooperative import _patched
-
-    return _patched
-
-
-@pytest.fixture(autouse=True)
-def _patch_locks_for_marked_tests(request):
-    """Auto-used fixture that patches threading.Lock for tests marked with @pytest.mark.frontrun.
-
-    This allows tests that directly call frontrun functions (without using fixtures)
-    to still have cooperative lock behavior.
-
-    If the ``--frontrun-patch-locks`` plugin already patched globally, this
-    is a no-op.
-    """
-    if _global_patch_active():
-        yield
-        return
-    if request.node.get_closest_marker("frontrun"):
-        original_lock = threading.Lock
-        threading.Lock = CooperativeLock
-        try:
-            yield
-        finally:
-            threading.Lock = original_lock
-    else:
-        yield
 
 
 @pytest.fixture(autouse=True)
@@ -140,6 +88,10 @@ def redis_port():
     Yields the port number (int).  Skips the whole module if redis-py is not
     installed, if no Redis is reachable on that port, and redis-server is not
     available to start one.
+
+    Note: when an existing Redis server responds on ``REDIS_PORT``, this fixture
+    reuses it without isolating database contents. Tests must scope and clean up
+    only their own keys (never call ``flushdb()``).
     """
     try:
         import redis as redis_lib
@@ -163,15 +115,25 @@ def redis_port():
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    time.sleep(0.5)
-    r = redis_lib.Redis(port=_REDIS_PORT)
-    try:
-        r.ping()
-    except redis_lib.ConnectionError:
-        proc.kill()
+    deadline = time.monotonic() + 5.0
+    ready = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            break
+        r = redis_lib.Redis(port=_REDIS_PORT)
+        try:
+            r.ping()
+            ready = True
+            break
+        except redis_lib.ConnectionError:
+            time.sleep(0.05)
+        finally:
+            r.close()
+    if not ready:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
         pytest.skip("Could not start redis-server")
-    finally:
-        r.close()
     yield _REDIS_PORT
     proc.terminate()
     proc.wait(timeout=5)

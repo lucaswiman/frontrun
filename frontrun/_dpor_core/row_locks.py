@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
+# Distinct high-bit domain mask so row-lock synchronization IDs passed into
+# DporEngine.report_sync never collide with Python lock IDs (StableObjectIds,
+# which start at 0) or event/semaphore/queue sync IDs.
+ROW_LOCK_SYNC_ID_TAG = 0x524F_574C_0000_0000  # "ROWL" << 32
+
 
 class RowLockRegistry:
     """Tracks SQL SELECT FOR UPDATE row-lock ownership and integer IDs.
@@ -48,6 +53,11 @@ class RowLockRegistry:
     def _row_lock_int_id(self, res_id: str) -> int:
         """Return a stable monotonic integer ID for *res_id* (allocated on first call)."""
         return self._row_lock_ids.setdefault(res_id, len(self._row_lock_ids))
+
+    @staticmethod
+    def sync_id(lock_int_id: int) -> int:
+        """Return the DPOR engine sync ID for a row-lock integer ID (disjoint from Python locks)."""
+        return ROW_LOCK_SYNC_ID_TAG | (lock_int_id & 0xFFFF_FFFF)
 
     def active_lock_owner(self, res_id: str) -> int | None:
         """Return the worker/task ID currently holding *res_id*, or ``None`` if free.

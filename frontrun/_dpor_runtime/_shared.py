@@ -24,6 +24,7 @@ from frontrun._cooperative import (
     unpatch_sleep,
 )
 from frontrun._deadlock import DeadlockError, SchedulerAbort, install_wait_for_graph, uninstall_wait_for_graph
+from frontrun._dpor_core.engine import PyDporEngine, PyExecution
 from frontrun._io_detection import (
     patch_io,
     set_io_reporter,
@@ -41,6 +42,7 @@ from frontrun._opcode_observer import (
     set_object_key_reverse_map,
 )
 from frontrun._redis_client import (
+    is_redis_endpoint_suppressed,
     is_redis_tid_suppressed,
     patch_redis,
     unpatch_redis,
@@ -66,15 +68,6 @@ from frontrun.common import (
     check_invariant,
     check_serializability_violation,
 )
-
-try:
-    from frontrun._dpor import PyDporEngine, PyExecution  # type: ignore[reportAttributeAccessIssue]
-except ModuleNotFoundError as _err:
-    raise ModuleNotFoundError(
-        "frontrun.explore requires the frontrun._dpor Rust extension.\n"
-        "Build it with:  make build-dpor-3.14t   (or build-dpor-3.11 / build-dpor-3.14)\n"
-        "Or install from source:  pip install -e ."
-    ) from _err
 
 T = TypeVar("T")
 

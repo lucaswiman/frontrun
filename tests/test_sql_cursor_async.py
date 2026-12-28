@@ -35,6 +35,7 @@ from frontrun._sql_cursor_async import (
     patch_sql_async,
     unpatch_sql_async,
 )
+from frontrun._sql_insert_tracker import clear_insert_tracker
 from tests.io_test_helpers import IOLog
 
 # ---------------------------------------------------------------------------
@@ -107,6 +108,7 @@ def async_sql_scheduler() -> Generator[tuple[AsyncSqlScheduler, Any], None, None
 @pytest.fixture(autouse=True)
 def _cleanup_async_sql_patch() -> Generator[None, None, None]:
     """Ensure async SQL patching is cleaned up between tests."""
+    clear_insert_tracker()
     yield
     # aiosqlite 0.22 resolves close() after queuing its worker stop.  Join
     # already-closing non-daemon workers before the global leak check runs.
@@ -117,6 +119,7 @@ def _cleanup_async_sql_patch() -> Generator[None, None, None]:
     _ASYNC_ORIGINAL_METHODS.clear()
     _ASYNC_PATCHES.clear()
     sql_cursor_async_mod._sql_async_patched = False
+    clear_insert_tracker()
     set_io_reporter(None)
     if hasattr(_io_tls, "_sql_suppress"):
         _io_tls._sql_suppress = False
@@ -452,10 +455,16 @@ async def test_parameters_passed_as_keyword() -> None:
         # Keyword 'parameters' is legal on the unpatched method.
         cursor = await conn.execute("SELECT * FROM users WHERE id = ?", parameters=(1,))
         rows = await cursor.fetchall()
+        inserted_ids = list(log.resource_ids)
+        log.clear()
+        await conn.execute("SELECT * FROM users WHERE id = ?", parameters=(999,))
+        non_inserted_ids = list(log.resource_ids)
 
     assert rows == [(1, "Alice")]
-    # Row-level resolution should still see the parameter value.
-    assert any("1" in r for r in log.resource_ids), log.resource_ids
+    # Row-level resolution should see the parameter value: inserted row resolves
+    # via the insert-tracker alias, and a non-inserted row keeps the literal key.
+    assert any(r.endswith(":setup_ins0") for r in inserted_ids), inserted_ids
+    assert any(r.endswith(":(('id', '999'),)") for r in non_inserted_ids), non_inserted_ids
 
 
 @pytest.mark.asyncio
@@ -646,7 +655,7 @@ async def test_row_level_predicate_in_resource_id() -> None:
     # With parameter resolution, should produce a row-level resource ID
     ids = log.resource_ids
     assert len(ids) > 0
-    assert any("42" in r for r in ids), f"Expected row-level ID with '42', got {ids}"
+    assert any(r.endswith(":(('id', '42'),)") for r in ids), f"Expected row-level ID for id=42, got {ids}"
 
 
 @pytest.mark.asyncio
@@ -1045,6 +1054,7 @@ async def test_executemany_insert_records_uncaptured() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.integration
 class TestAsyncpgPreparedStatementPatching:
     """SQLAlchemy's asyncpg dialect executes every statement through
     ``Connection.prepare()`` → ``PreparedStatement.fetch()``.  Those methods

@@ -86,9 +86,9 @@ def notify_scheduler_timeout(scheduler: Any, alive: list[threading.Thread]) -> N
     error has been recorded yet, mirroring ``report_error``'s first-error-wins
     semantics (finding 9b).
     """
-    if scheduler._error is None:
-        scheduler._error = TimeoutError(f"Timed out waiting for {len(alive)} thread(s) to complete")
     with scheduler._condition:
+        if scheduler._error is None:
+            scheduler._error = TimeoutError(f"Timed out waiting for {len(alive)} thread(s) to complete")
         scheduler._condition.notify_all()
 
 

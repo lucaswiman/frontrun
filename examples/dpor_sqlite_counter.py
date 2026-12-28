@@ -13,8 +13,8 @@ read-modify-write round-trip; DPOR finds no violations.
 
 Usage::
 
-    python examples/dpor_sqlite_counter.py [report.html]          # racy
-    python examples/dpor_sqlite_counter.py [report.html] fixed    # corrected
+    frontrun python examples/dpor_sqlite_counter.py [report.html]          # racy
+    frontrun python examples/dpor_sqlite_counter.py [report.html] fixed    # corrected
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ def _make_db(path: str) -> None:
 # ---------------------------------------------------------------------------
 # Racy version: read-modify-write in Python
 # ---------------------------------------------------------------------------
+
 
 class State:
     """Per-execution shared state: a fresh SQLite file reset for every run."""
@@ -82,9 +83,18 @@ def _read_counter(db_path: str) -> int:
     return value
 
 
+def _cleanup_sqlite_files(db_path: str) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.unlink(db_path + suffix)
+        except FileNotFoundError:
+            pass
+
+
 # ---------------------------------------------------------------------------
 # Exploration entry points
 # ---------------------------------------------------------------------------
+
 
 def run_exploration(report_path: str | None = None) -> None:
     """Racy read-modify-write: DPOR should find an invariant violation."""
@@ -110,7 +120,7 @@ def run_exploration(report_path: str | None = None) -> None:
         finally:
             frontrun._report._global_report_path = None
     finally:
-        os.unlink(db_path)
+        _cleanup_sqlite_files(db_path)
 
 
 def run_exploration_fixed(report_path: str | None = None) -> None:
@@ -137,7 +147,7 @@ def run_exploration_fixed(report_path: str | None = None) -> None:
         finally:
             frontrun._report._global_report_path = None
     finally:
-        os.unlink(db_path)
+        _cleanup_sqlite_files(db_path)
 
 
 if __name__ == "__main__":

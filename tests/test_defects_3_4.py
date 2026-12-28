@@ -106,6 +106,7 @@ def test_process_opcode_call_replaces_callable_with_result_placeholder() -> None
 
 def test_process_opcode_subscript_after_call_does_not_reuse_callable() -> None:
     """Subscript access after CALL must not treat the callable itself as the result."""
+    from frontrun._opcode_observer import _subscript_key_name
     from frontrun.dpor import _make_object_key, _process_opcode
 
     shared = [10]
@@ -130,8 +131,9 @@ def test_process_opcode_subscript_after_call_does_not_reuse_callable() -> None:
         frame.f_lasti = instr.offset
         _process_opcode(frame, scheduler, 1)
 
-    assert (_make_object_key(id(identity), repr(0)), "read", "access") not in engine.events
-    assert (_make_object_key(id(identity), "__cmethods__"), "read", "access") not in engine.events
+    identity_sid = scheduler._stable_ids.get(identity)
+    assert (_make_object_key(identity_sid, _subscript_key_name(0)), "read", "access") not in engine.events
+    assert (_make_object_key(identity_sid, "__cmethods__"), "read", "access") not in engine.events
 
 
 class SharedObj:

@@ -236,7 +236,7 @@ The ``frontrun.explore()`` function is the main entry point:
     sleep-set effectiveness.  For exhaustive exploration where minimizing
     total executions matters, DFS is the best choice.
 
-    See :doc:`search` for a detailed comparison of all strategies.
+    See :doc:`search_strategies` for a detailed comparison of all strategies.
 
 
 Interpreting results
@@ -258,6 +258,9 @@ Interpreting results
        reproduction_attempts: int = 0                    # number of replay attempts
        reproduction_successes: int = 0                   # how many replays reproduced the failure
        sql_anomaly: SqlAnomaly | None = None             # classified SQL isolation anomaly (if any)
+       races_detected: bool = False                      # whether DPOR observed any unsynchronized race
+       exhausted: bool | None = None                     # whether the search space was fully covered
+       failure_kind: str | None = None                   # structured failure category (process mode)
        inconclusive_reason: str | None = None            # cause + remedy when property_holds is None
 
 ``property_holds`` carries one of **three verdicts** (see
@@ -556,7 +559,7 @@ Python-level attribute accesses.
            invariant=invariant,
            detect_io=True,          # enables Redis key-level patching (default)
        )
-       assert not result.property_holds   # race detected!
+       assert result.property_holds is False   # race detected!
 
 **Async usage** (``detect_io=True`` covers Redis):
 
@@ -569,19 +572,27 @@ Python-level attribute accesses.
    import frontrun
 
    def test_async_redis_check_then_act(redis_port):
+       def reset():
+           r = redis.Redis(port=redis_port, decode_responses=True)
+           r.delete("resource")
+           r.close()
+           return {"inits": 0}
+
        async def maybe_init(state):
            r = aioredis.Redis(port=redis_port, decode_responses=True)
            if not await r.exists("resource"):
                await r.set("resource", "initialized")
+               state["inits"] += 1
            await r.aclose()
 
-       asyncio.run(frontrun.explore(
-           setup=lambda: None,
+       result = asyncio.run(frontrun.explore(
+           setup=reset,
            workers=maybe_init,
            count=2,
-           invariant=lambda s: True,
+           invariant=lambda s: s["inits"] <= 1,
            detect_io=True,
        ))
+       assert result.property_holds is False  # double-initialization race detected!
 
 DPOR inserts fine-grained scheduling points around each Redis command, so it
 can explore the gap between an ``EXISTS`` check and the subsequent ``SET`` ---

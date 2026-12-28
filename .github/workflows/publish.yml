@@ -4,10 +4,14 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 jobs:
   validate:
     name: Validate release
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -17,26 +21,37 @@ jobs:
 
       - name: Extract version from tag
         id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          VERSION="${{ github.ref_name }}"
-          if [[ $VERSION =~ ^v(.+)$ ]]; then
-            VERSION="${BASH_REMATCH[1]}"
-          fi
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          python3 -c '
+          import os, re, sys
+          raw = os.environ["REF_NAME"]
+          version = raw[1:] if raw.startswith("v") else raw
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?", version):
+              sys.exit(f"Invalid release version tag: {raw!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+          '
 
       - name: Validate changelog has release section
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          ESCAPED="${VERSION//./\\.}"
-          if ! grep -q "^${ESCAPED} " CHANGELOG.rst; then
-            echo "::error::No changelog section found for version ${VERSION} in CHANGELOG.rst"
-            echo "Expected a line like: ${VERSION} (YYYY-MM-DD)"
-            exit 1
-          fi
-          if grep -qi "^${ESCAPED}.*unreleased" CHANGELOG.rst; then
-            echo "::error::Changelog section for ${VERSION} is still marked as Unreleased — update the date first"
-            exit 1
-          fi
+          python3 -c '
+          import os, pathlib, sys
+          version = os.environ["RELEASE_VERSION"]
+          prefix = f"{version} "
+          lines = pathlib.Path("CHANGELOG.rst").read_text(encoding="utf-8").splitlines()
+          matches = [line for line in lines if line.startswith(prefix)]
+          if not matches:
+              print(f"::error::No changelog section found for version {version} in CHANGELOG.rst")
+              print(f"Expected a line like: {version} (YYYY-MM-DD)")
+              sys.exit(1)
+          if any("unreleased" in line.lower() for line in matches):
+              print(f"::error::Changelog section for {version} is still marked as Unreleased — update the date first")
+              sys.exit(1)
+          '
 
   build:
     name: Build wheels
@@ -49,6 +64,7 @@ jobs:
     name: Publish to PyPI
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: pypi
     permissions:
       id-token: write

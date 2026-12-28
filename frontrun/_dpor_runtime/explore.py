@@ -18,7 +18,7 @@ from frontrun.common import _call_sync_setup, _reject_deferred_sync_result
 from ._shared import *
 from ._shared import _require_frontrun_env
 from .preload_bridge import _PreloadBridge
-from .replay import _reproduce_dpor_counterexample
+from .replay import _reproduce_dpor_counterexample_with_status
 from .runner import DporBytecodeRunner
 from .scheduler import DporScheduler
 
@@ -171,8 +171,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
     )
     clock = clock_config.mode
     # Compute serializable baseline if requested.
-    with trace_filter_scope(trace_packages):
-        serial_valid_states, serial_hash_fn = compute_serializable_baseline_sync(setup, threads, serializable_invariant)
+    serial_valid_states, serial_hash_fn = compute_serializable_baseline_sync(setup, threads, serializable_invariant)
 
     num_threads = len(threads)
     # With a virtual clock the engine gets one extra thread: the clock actor
@@ -190,6 +189,8 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
     # certify_pass() at the end, from evidence gathered below.
     result = InterleavingResult(property_holds=None)
     workers_entered = [False] * num_threads
+    completed_executions = 0
+    degradation_events: list[str] = []
     stable_ids = StableObjectIds()
     # Shared lock serialising ALL PyO3 calls to engine/execution objects.
     # On free-threaded Python, PyO3 &mut self borrows panic rather than
@@ -206,148 +207,188 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
     # IOEventDispatcher reads the pipe in a background thread and the
     # _PreloadBridge routes events to the correct DPOR thread for
     # conflict analysis.
-    preload_dispatcher = None
-    preload_bridge: _PreloadBridge | None = None
-    if detect_io:
-        from frontrun._preload_io import IOEventDispatcher
-
-        preload_dispatcher = IOEventDispatcher()
-        preload_bridge = _PreloadBridge(dispatcher=preload_dispatcher)
-        preload_dispatcher.add_listener(preload_bridge.listener)
-        preload_dispatcher.start()
-
-    clear_sql_metadata()
-
-    # Warm SQL parsers (sqlglot) BEFORE the first cooperative-lock patch.
-    # sqlglot creates a module-level _import_lock = threading.RLock() on
-    # first import.  If that import happens after cooperative lock patching replaces
-    # threading.RLock with CooperativeRLock, the lock becomes cooperative.
-    # If a worker thread is then killed while holding it (e.g. timeout),
-    # the underlying real lock stays locked forever, causing deadlocks in
-    # later phases (_reproduce_dpor_counterexample).  Warming here ensures
-    # the lock is a real RLock.
-    if detect_io:
-        from frontrun._sql_cursor import _warm_sql_parsers
-
-        _warm_sql_parsers()
-
-    # Inject SET lock_timeout on new PG connections (defect #6 workaround).
     from frontrun._sql_cursor import get_lock_timeout, set_lock_timeout
 
     prev_lock_timeout = get_lock_timeout()
-    if lock_timeout is not None:
-        set_lock_timeout(lock_timeout)
+    preload_dispatcher = None
+    preload_bridge: _PreloadBridge | None = None
+    try:
+        if detect_io:
+            from frontrun._preload_io import IOEventDispatcher
 
-    # Set up report collection if --frontrun-report is active
-    from frontrun._report import (
-        _MAX_RECORDED_EXECUTIONS,
-        ExecutionRecord,
-        ExplorationReport,
-        _global_report_path,
-        generate_html_report,
-    )
+            preload_dispatcher = IOEventDispatcher(record_events=False)
+            preload_bridge = _PreloadBridge(dispatcher=preload_dispatcher)
+            preload_dispatcher.add_listener(preload_bridge.listener)
+            preload_dispatcher.start()
 
-    def _build_race_info(raw_races: list[tuple[int, int, int, int | None]]) -> list[dict[str, Any]] | None:
-        if not raw_races:
-            return None
-        rmap = get_object_key_reverse_map() or {}
-        non_dict_keys: set[tuple[int, int, int]] = set()
-        for r in raw_races:
-            obj_name = rmap.get(r[3], f"object {r[3]}") if r[3] is not None else None
-            if not (obj_name and obj_name.startswith("dict.")):
-                non_dict_keys.add((r[0], r[1], r[2]))
-        result = []
-        for r in raw_races:
-            obj_name = rmap.get(r[3], f"object {r[3]}") if r[3] is not None else None
-            key = (r[0], r[1], r[2])
-            if obj_name and obj_name.startswith("dict.") and key in non_dict_keys:
-                continue
-            result.append(
-                {
-                    "prev_step": r[0],
-                    "current_step": r[1],
-                    "thread_id": r[2],
-                    "object": obj_name,
-                }
-            )
-        return result or None
+        clear_sql_metadata()
 
-    report_path = _global_report_path
-    report: ExplorationReport | None = None
-    if report_path is not None:
-        report = ExplorationReport(
-            num_threads=num_threads,
-            thread_names=[f"Thread {i}" for i in range(num_threads)],
+        # Warm SQL parsers (sqlglot) BEFORE the first cooperative-lock patch.
+        # sqlglot creates a module-level _import_lock = threading.RLock() on
+        # first import.  If that import happens after cooperative lock patching replaces
+        # threading.RLock with CooperativeRLock, the lock becomes cooperative.
+        # If a worker thread is then killed while holding it (e.g. timeout),
+        # the underlying real lock stays locked forever, causing deadlocks in
+        # later phases (_reproduce_dpor_counterexample).  Warming here ensures
+        # the lock is a real RLock.
+        if detect_io:
+            from frontrun._sql_cursor import _warm_sql_parsers
+
+            _warm_sql_parsers()
+
+        # Inject SET lock_timeout on new PG connections (defect #6 workaround).
+        if lock_timeout is not None:
+            set_lock_timeout(lock_timeout)
+
+        # Set up report collection if --frontrun-report is active
+        from frontrun._report import (
+            _MAX_RECORDED_EXECUTIONS,
+            ExecutionRecord,
+            ExplorationReport,
+            _global_report_path,
+            generate_html_report,
         )
-        set_object_key_reverse_map({})
 
-    def _record_execution(*, emit: bool = False) -> None:
-        """Record an execution, optionally emitting the report before an early return."""
-        if report is None or report_path is None:
-            return
-        if not _collecting_report:
+        def _build_race_info(raw_races: list[tuple[int, int, int, int | None]]) -> list[dict[str, Any]] | None:
+            if not raw_races:
+                return None
+            rmap = get_object_key_reverse_map() or {}
+            non_dict_keys: set[tuple[int, int, int]] = set()
+            for r in raw_races:
+                obj_name = rmap.get(r[3], f"object {r[3]}") if r[3] is not None else None
+                if not (obj_name and obj_name.startswith("dict.")):
+                    non_dict_keys.add((r[0], r[1], r[2]))
+            result = []
+            for r in raw_races:
+                obj_name = rmap.get(r[3], f"object {r[3]}") if r[3] is not None else None
+                key = (r[0], r[1], r[2])
+                if obj_name and obj_name.startswith("dict.") and key in non_dict_keys:
+                    continue
+                result.append(
+                    {
+                        "prev_step": r[0],
+                        "current_step": r[1],
+                        "thread_id": r[2],
+                        "object": obj_name,
+                    }
+                )
+            return result or None
+
+        report_path = _global_report_path
+        report: ExplorationReport | None = None
+        if report_path is not None:
+            report = ExplorationReport(
+                num_threads=num_threads,
+                thread_names=[f"Thread {i}" for i in range(num_threads)],
+            )
+            set_object_key_reverse_map({})
+
+        def _record_execution(*, emit: bool = False) -> None:
+            """Record an execution, optionally emitting the report before an early return."""
+            if report is None or report_path is None:
+                return
+            was_deadlock = isinstance(scheduler._error, DeadlockError)
+            was_truncated = scheduler._truncated
+            was_timeout = isinstance(scheduler._error, TimeoutError)
+            this_exec_failed = bool(result.failures and result.failures[-1][0] == result.num_explored)
+            if not _collecting_report:
+                report.truncated = True
+                report.omitted_executions += 1
+                if this_exec_failed or was_deadlock:
+                    with engine_lock:
+                        sched = list(execution.schedule_trace)
+                        races = engine.pending_races()
+                    rec = ExecutionRecord(
+                        index=result.num_explored - 1,
+                        schedule_trace=sched,
+                        switch_points=switch_points,
+                        invariant_held=False,
+                        was_deadlock=was_deadlock,
+                        race_info=_build_race_info(races),
+                        step_events=scheduler._step_event_collector or {},
+                        lock_events=scheduler._lock_event_collector or [],
+                        deadlock_at=scheduler._deadlock_at,
+                        deadlock_cycle_description=getattr(scheduler._error, "cycle_description", None)
+                        if was_deadlock
+                        else None,
+                        truncated=was_truncated,
+                    )
+                    if report.executions:
+                        report.executions[-1] = rec
+                    else:
+                        report.executions.append(rec)
+                if emit:
+                    generate_html_report(report, report_path)
+                return
+            with engine_lock:
+                sched = list(execution.schedule_trace)
+                races = engine.pending_races()
+            inv_held: bool | None = (
+                None if (was_truncated or was_timeout) else (not was_deadlock and not this_exec_failed)
+            )
+            report.executions.append(
+                ExecutionRecord(
+                    index=len(report.executions),
+                    schedule_trace=sched,
+                    switch_points=switch_points,
+                    invariant_held=inv_held,
+                    was_deadlock=was_deadlock,
+                    race_info=_build_race_info(races),
+                    step_events=scheduler._step_event_collector or {},
+                    lock_events=scheduler._lock_event_collector or [],
+                    deadlock_at=scheduler._deadlock_at,
+                    deadlock_cycle_description=getattr(scheduler._error, "cycle_description", None)
+                    if was_deadlock
+                    else None,
+                    truncated=was_truncated,
+                )
+            )
             if emit:
                 generate_html_report(report, report_path)
-            return
-        with engine_lock:
-            sched = list(execution.schedule_trace)
-            races = engine.pending_races()
-        was_deadlock = isinstance(scheduler._error, DeadlockError)
-        this_exec_failed = bool(result.failures and result.failures[-1][0] == result.num_explored)
-        report.executions.append(
-            ExecutionRecord(
-                index=len(report.executions),
-                schedule_trace=sched,
-                switch_points=switch_points,
-                invariant_held=not was_deadlock and not this_exec_failed,
-                was_deadlock=was_deadlock,
-                race_info=_build_race_info(races),
-                step_events=scheduler._step_event_collector or {},
-                lock_events=scheduler._lock_event_collector or [],
-                deadlock_at=scheduler._deadlock_at,
-                deadlock_cycle_description=getattr(scheduler._error, "cycle_description", None)
-                if was_deadlock
-                else None,
-            )
-        )
-        if emit:
-            generate_html_report(report, report_path)
 
-    def _record_reproduction(
-        schedule_list: list[int],
-        invariant_fn: Callable[[T], bool] | None,
-        access_schedule: list[tuple[int, str, str]] | None = None,
-    ) -> None:
-        result.reproduction_attempts, result.reproduction_successes = _reproduce_dpor_counterexample(
-            schedule_list=schedule_list,
-            setup=setup,
-            threads=threads,
-            timeout_per_run=timeout_per_run,
-            deadlock_timeout=deadlock_timeout,
-            reproduce_on_failure=reproduce_on_failure,
-            lock_timeout=lock_timeout,
-            invariant=invariant_fn,
-            detect_io=detect_io,
-            io_schedule=list(scheduler._io_trace) if detect_io and scheduler._io_trace else None,
-            patch_sleep=patch_sleep,
-            access_schedule=access_schedule,
-            clock=clock,
-        )
-        # Replay disables pipe writes; restore them for subsequent executions.
-        from frontrun._preload_io import _set_preload_pipe_fd
+        def _record_reproduction(
+            schedule_list: list[int],
+            invariant_fn: Callable[[T], bool] | None,
+            access_schedule: list[tuple[int, str, str]] | None = None,
+        ) -> bool:
+            """Run counterexample reproduction; returns True if replay timed out."""
+            if result.counterexample is not schedule_list:
+                return False
+            replay_timed_out = False
+            try:
+                attempts, successes, replay_timed_out = _reproduce_dpor_counterexample_with_status(
+                    schedule_list=schedule_list,
+                    setup=setup,
+                    threads=threads,
+                    timeout_per_run=timeout_per_run,
+                    deadlock_timeout=deadlock_timeout,
+                    reproduce_on_failure=reproduce_on_failure,
+                    lock_timeout=lock_timeout,
+                    invariant=invariant_fn,
+                    detect_io=detect_io,
+                    io_schedule=list(scheduler._io_trace) if detect_io and scheduler._io_trace else None,
+                    patch_sleep=patch_sleep,
+                    access_schedule=access_schedule,
+                    clock=clock,
+                )
+                result.reproduction_attempts = attempts
+                result.reproduction_successes = successes
+            finally:
+                # Replay disables pipe writes; restore them for subsequent executions.
+                from frontrun._preload_io import _set_preload_pipe_fd
 
-        if preload_dispatcher is not None and preload_dispatcher._write_fd is not None:
-            _set_preload_pipe_fd(preload_dispatcher._write_fd)
+                if preload_dispatcher is not None and preload_dispatcher._write_fd is not None:
+                    _set_preload_pipe_fd(preload_dispatcher._write_fd)
+            return replay_timed_out
 
-    # Baseline threads are snapshotted ONCE for the whole exploration, not per
-    # execution: a helper thread spawned by a worker during execution N (e.g. a
-    # lazily-warmed pool) survives into execution N+1 and must still count as a
-    # live *external* thread there — a per-execution snapshot would classify it
-    # as inert baseline and break external-liveness reasoning (false exact
-    # deadlocks / stalls under a virtual clock).
-    baseline_threads = [t for t in threading.enumerate() if t.is_alive()]
-    with trace_filter_scope(trace_packages):
-        try:
+        # Baseline threads are snapshotted ONCE for the whole exploration, not per
+        # execution: a helper thread spawned by a worker during execution N (e.g. a
+        # lazily-warmed pool) survives into execution N+1 and must still count as a
+        # live *external* thread there — a per-execution snapshot would classify it
+        # as inert baseline and break external-liveness reasoning (false exact
+        # deadlocks / stalls under a virtual clock).
+        baseline_threads = [t for t in threading.enumerate() if t.is_alive()]
+        with trace_filter_scope(trace_packages):
             for step in dpor_exploration_iter(
                 engine=engine,
                 engine_lock=engine_lock,
@@ -425,6 +466,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                             raise
 
                     result.num_explored += 1
+                    result.unique_interleavings = result.num_explored
 
                     # Fail closed on the coverage claim (issue #250): a worker
                     # blocked on a modeled row lock after its engine step was
@@ -449,14 +491,15 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                     # DPOR schedule, so invariant/race/serializability checks below
                     # must be skipped rather than scored as a normal completion.
                     scheduler_timed_out = isinstance(scheduler._error, TimeoutError)
-                    _evaluate_invariant = _scheduler_run_evaluable(scheduler._error)
+                    scheduler_truncated = scheduler._truncated
+                    _evaluate_invariant = _scheduler_run_evaluable(scheduler._error) and not scheduler_truncated
                     if scheduler_timed_out:
                         # Python threads cannot be terminated safely. Once a run
                         # times out, survivors may continue outside scheduler
                         # control and no later execution is trustworthy, so the
                         # search stops here and never claims full coverage.
-                        clear_instr_cache()
                         result.exhausted = False
+                        _record_execution(emit=True)
                         if result.property_holds is False:
                             # An earlier execution already proved a counterexample.
                             # The timeout bounds how much more of the space was
@@ -472,6 +515,16 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                         )
                         result.explanation = result.inconclusive_reason
                         return result
+                    if scheduler_truncated:
+                        result.exhausted = False
+                        trunc_msg = (
+                            f"DPOR execution {result.num_explored} was truncated at max_branches={max_branches} "
+                            "(inconclusive); increase max_branches to explore the full execution."
+                        )
+                        if not degradation_events:
+                            degradation_events.append(trunc_msg)
+                        _record_execution(emit=True)
+                        break
                     if _deadlock_err is not None:
                         with engine_lock:
                             schedule = execution.schedule_trace
@@ -483,11 +536,18 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                         )
 
                         # Replay the counterexample to measure reproducibility
+                        replay_timed_out = False
                         if reproduce_on_failure > 0 and result.reproduction_attempts == 0 and not runner.timed_out:
-                            _record_reproduction(schedule_list, None)
+                            replay_timed_out = _record_reproduction(schedule_list, None)
+
+                        if runner.timed_out or replay_timed_out:
+                            # A worker thread failed to unwind after deadlock or replay;
+                            # do not launch further executions with survivors.
+                            result.exhausted = False
+                            _record_execution(emit=True)
+                            return result
 
                         if stop_on_first:
-                            clear_instr_cache()
                             _record_execution(emit=True)
                             return result
 
@@ -512,7 +572,6 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                                 races_detected=True,
                             )
                             if stop_on_first:
-                                clear_instr_cache()
                                 _record_execution(emit=True)
                                 return result
 
@@ -526,7 +585,6 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                                 schedule = execution.schedule_trace
                             record_dpor_failure(result, list(schedule), ser_explanation)
                             if stop_on_first:
-                                clear_instr_cache()
                                 _record_execution(emit=True)
                                 return result
 
@@ -545,6 +603,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                         schedule_list = record_dpor_failure(result, list(schedule), None)
 
                         # Replay the counterexample to measure reproducibility
+                        replay_timed_out = False
                         if reproduce_on_failure > 0 and result.reproduction_attempts == 0:
                             # Access-anchored replay (defect #20): resolve the racing
                             # objects of this failing execution to run-stable labels
@@ -555,7 +614,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                             with engine_lock:
                                 _raced_keys = {r[3] for r in engine.pending_races() if r[3] is not None}
                             access_schedule = scheduler.racing_access_schedule(_raced_keys) if _raced_keys else None
-                            _record_reproduction(schedule_list, invariant, access_schedule)
+                            replay_timed_out = _record_reproduction(schedule_list, invariant, access_schedule)
 
                         if result.explanation is None:
                             trace_explanation = format_trace(
@@ -571,22 +630,27 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                                 result.explanation = trace_explanation
                         if result.sql_anomaly is None:
                             result.sql_anomaly = classify_sql_anomaly(recorder.events)
-                        if stop_on_first:
-                            clear_instr_cache()
+                        if stop_on_first or replay_timed_out:
+                            if replay_timed_out:
+                                result.exhausted = False
                             _record_execution(emit=True)
                             return result
 
-                    # Clear instruction cache between executions to avoid stale code ids
-                    clear_instr_cache()
+                    if _evaluate_invariant:
+                        completed_executions += 1
 
                     # Collect report data before next_execution() consumes pending races
                     _record_execution()
 
-        finally:
-            set_lock_timeout(prev_lock_timeout)
-            if preload_dispatcher is not None:
-                preload_dispatcher.stop()
-            set_object_key_reverse_map(None)
+    finally:
+        clear_instr_cache()
+        set_lock_timeout(prev_lock_timeout)
+        if preload_dispatcher is not None:
+            preload_dispatcher.stop()
+            if preload_dispatcher.error_count > 0:
+                degradation_events.extend(preload_dispatcher.errors)
+                result.exhausted = False
+        set_object_key_reverse_map(None)
 
     # Generate HTML report if requested
     if report is not None and report_path is not None:
@@ -596,14 +660,12 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
         # Failures recorded with stop_on_first=False fall through to here.
         return result
     # No failure found: certify (or honestly refuse to certify) the pass.
-    # dpor_exploration_iter always yields the baseline execution, so a
-    # zero-execution outcome can only mean the total_timeout budget expired
-    # before it completed.
     return certify_pass(
         result=result,
         evidence=PassEvidence(
-            executions=result.num_explored,
+            executions=completed_executions,
             workers_executed=workers_entered,
+            degradation_events=degradation_events,
             vacuous_reason=(
                 f"total_timeout={total_timeout!r}s elapsed before any interleaving completed; "
                 "increase total_timeout or reduce the workload"

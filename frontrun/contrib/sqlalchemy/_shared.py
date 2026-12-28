@@ -15,6 +15,15 @@ def make_current_connection_var(name: str) -> contextvars.ContextVar[Any]:
     return contextvars.ContextVar(name)
 
 
+def _is_postgresql_connection(conn: Any) -> bool:
+    """Return True if *conn* uses PostgreSQL (or an untyped mock without a string dialect name)."""
+    dialect = getattr(conn, "dialect", None)
+    name = getattr(dialect, "name", None)
+    if isinstance(name, str):
+        return name == "postgresql"
+    return True
+
+
 def _lock_timeout_statement(lock_timeout: int | None) -> str | None:
     """Build the SQL statement used to set a per-connection lock timeout."""
     if lock_timeout is None:
@@ -85,12 +94,17 @@ def wrap_sync_thread(
         with ExitStack() as scope, _sync_connection(engine) as conn:
             with _suppress_sync_reporting():
                 lock_timeout_sql = _lock_timeout_statement(lock_timeout)
-                if lock_timeout_sql is not None:
+                if lock_timeout_sql is not None and _is_postgresql_connection(conn):
                     from frontrun._sql_endpoint_suppression import suppress_sql_write
 
                     suppress_sql_write("BEGIN")
                     suppress_sql_write(lock_timeout_sql)
                     conn.exec_driver_sql(lock_timeout_sql)
+                    # Clear any SQLAlchemy 2.0 autobegin transaction started by
+                    # SET lock_timeout so user worker code starts with clean tx state.
+                    if callable(getattr(conn, "in_transaction", None)) and conn.in_transaction() is True:
+                        suppress_sql_write("COMMIT")
+                        conn.commit()
 
             def _wrap_sa_method(method: Any, sql_write: str | None) -> Any:
                 def wrapped(*args: Any, **kw: Any) -> Any:
@@ -170,8 +184,10 @@ def wrap_async_task(
     async def wrapper(state: T) -> None:
         async with engine.connect() as conn:
             lock_timeout_sql = _lock_timeout_statement(lock_timeout)
-            if lock_timeout_sql is not None:
+            if lock_timeout_sql is not None and _is_postgresql_connection(conn):
                 await conn.exec_driver_sql(lock_timeout_sql)
+                if callable(getattr(conn, "in_transaction", None)) and conn.in_transaction() is True:
+                    await conn.commit()
             with _current_connection_scope(current_connection, conn):
                 await fn(state)
 

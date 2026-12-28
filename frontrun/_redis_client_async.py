@@ -16,15 +16,17 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from frontrun import _real_threading as _rt
 from frontrun._async_autopause import _in_scheduler_pause, _task_id_var
 from frontrun._io_detection import get_dpor_context as _get_dpor_context
 from frontrun._patching import patch_method, restore_patches, wrap_method_metadata
 from frontrun._redis_client import (
+    _clear_watched_keys,
     _parse_and_report_execute_command,
-    _record_client_select,
-    _record_client_select_candidate,
     _report_pipeline_commands,
     _suppress_endpoint_io,
+    _update_client_state_after_command,
+    suppress_redis_endpoint,
 )
 from frontrun._redis_patch_registry import ASYNC_REDIS_TARGETS
 
@@ -68,10 +70,10 @@ async def _dispatch_async(
             result = await original_method(self, *args, **kwargs)
     finally:
         _in_scheduler_pause.set(depth)
-    if dpor_ctx is not None and task_id is not None:
-        on_task_yielded = getattr(scheduler, "on_task_yielded", None)
-        if on_task_yielded is not None:
-            on_task_yielded(task_id)
+        if dpor_ctx is not None and task_id is not None:
+            on_task_yielded = getattr(scheduler, "on_task_yielded", None)
+            if on_task_yielded is not None:
+                on_task_yielded(task_id)
     await _real_asyncio_sleep(0)
     return result
 
@@ -83,18 +85,13 @@ async def _intercept_execute_command_async(
     **kwargs: Any,
 ) -> Any:
     """Async version of ``_intercept_execute_command``."""
+    suppress_redis_endpoint(self)
     parsed = _parse_and_report_execute_command(args, self)
     if parsed is None:
         return await original_method(self, *args, **kwargs)
     cmd_name, cmd_args, reported = parsed
     result = await _dispatch_async(original_method, self, reported, *args, **kwargs)
-    upper_first = cmd_name.upper().split(" ", 1)[0]
-    if upper_first == "SELECT" and cmd_args:
-        _record_client_select(self, cmd_args[0])
-    elif upper_first == "RESET":
-        # RESET returns the connection to the default database; add db 0 as a
-        # candidate scope (sound over-approximation, mirrors the sync path).
-        _record_client_select_candidate(self, 0)
+    _update_client_state_after_command(self, cmd_name, cmd_args, result)
     return result
 
 
@@ -105,8 +102,12 @@ async def _intercept_pipeline_execute_async(
     **kwargs: Any,
 ) -> Any:
     """Async version of ``_intercept_pipeline_execute``."""
+    suppress_redis_endpoint(self)
     reported = _report_pipeline_commands(self)
-    return await _dispatch_async(original_method, self, reported, *args, **kwargs)
+    try:
+        return await _dispatch_async(original_method, self, reported, *args, **kwargs)
+    finally:
+        _clear_watched_keys(self)
 
 
 # ---------------------------------------------------------------------------
@@ -114,6 +115,7 @@ async def _intercept_pipeline_execute_async(
 # ---------------------------------------------------------------------------
 
 _redis_async_patched = False
+_redis_async_patch_lock = _rt.lock()
 _ASYNC_PATCHES: list[tuple[Any, str, Any]] = []
 _ASYNC_ORIGINAL_METHODS: dict[tuple[type, str], Any] = {}
 
@@ -161,20 +163,28 @@ def _patch_async_redis_targets() -> None:
 
 
 def patch_redis_async() -> None:
-    """Monkey-patch async Redis clients for key-level conflict detection."""
+    """Monkey-patch async Redis clients for key-level conflict detection (idempotent, thread-safe)."""
     global _redis_async_patched  # noqa: PLW0603
-    if _redis_async_patched:
-        return
-    _patch_async_redis_targets()
-    _redis_async_patched = True
+    with _redis_async_patch_lock:
+        if _redis_async_patched:
+            return
+        try:
+            _patch_async_redis_targets()
+        except BaseException:
+            restore_patches(_ASYNC_PATCHES)
+            _ASYNC_PATCHES.clear()
+            _ASYNC_ORIGINAL_METHODS.clear()
+            raise
+        _redis_async_patched = True
 
 
 def unpatch_redis_async() -> None:
-    """Restore original async Redis client methods."""
+    """Restore original async Redis client methods (idempotent, thread-safe)."""
     global _redis_async_patched  # noqa: PLW0603
-    if not _redis_async_patched:
-        return
-    restore_patches(_ASYNC_PATCHES)
-    _ASYNC_PATCHES.clear()
-    _ASYNC_ORIGINAL_METHODS.clear()
-    _redis_async_patched = False
+    with _redis_async_patch_lock:
+        if not _redis_async_patched:
+            return
+        restore_patches(_ASYNC_PATCHES)
+        _ASYNC_PATCHES.clear()
+        _ASYNC_ORIGINAL_METHODS.clear()
+        _redis_async_patched = False

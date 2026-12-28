@@ -17,8 +17,8 @@ next execution until the search tree is exhausted.
 
 from __future__ import annotations
 
+import ast
 import os
-import shutil
 import socket
 import tempfile
 import threading
@@ -27,9 +27,11 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
+from frontrun._certificate import FrontrunInternalError
 from frontrun._deadlock import DeadlockError, SchedulerAbort, install_wait_for_graph, uninstall_wait_for_graph
 from frontrun._dpor_core import (
     IterationCustomizer,
+    LivenessProbe,
     TerminableWorkerSet,
     WorkerSet,
     dpor_exploration_iter,
@@ -39,14 +41,17 @@ from frontrun._dpor_core import (
 from frontrun._dpor_runtime._shared import _dpor_tls, _make_object_key
 from frontrun._dpor_runtime.scheduler import DporScheduler
 from frontrun._opcode_observer import StableObjectIds
+from frontrun._sql_db_scope import _normalize_table_identity
 
 from . import protocol as proto
 from .coordinator import (
     CrossProcessResult,
     _connection_failure,
+    _first_failed_worker_id,
     _launch_error,
     accept_hello_live,
     bind_coordination_listener,
+    cleanup_socket_path,
     incomplete_result,
     validate_worker_id,
     worker_targets,
@@ -72,8 +77,27 @@ class _RelayDporScheduler(DporScheduler):
     cross-thread flush must be a no-op here.
     """
 
+    def __init__(self, *args: Any, initial_tree_depth: int = 0, **kwargs: Any) -> None:
+        self._initial_tree_depth = initial_tree_depth
+        self._early_replay_exit = False
+        super().__init__(*args, **kwargs)
+
     def _flush_other_pending_io_for_current_io_unlocked(self, thread_id: int) -> None:
         return
+
+    def mark_done(self, thread_id: int) -> None:
+        if self._initial_tree_depth > 0:
+            with self._engine_lock:
+                trace = self.execution.schedule_trace
+                # DporScheduler pre-schedules step k into schedule_trace BEFORE
+                # thread_id executes its operation at step k (which then
+                # pre-schedules step k+1). Exiting while len(trace) <=
+                # _initial_tree_depth with trace[-1] == thread_id therefore
+                # means thread_id terminated without executing that planned
+                # replay-prefix step.
+                if trace and len(trace) <= self._initial_tree_depth and trace[-1] == thread_id:
+                    self._early_replay_exit = True
+        super().mark_done(thread_id)
 
 
 class _RelayNoProgressError(TimeoutError):
@@ -144,6 +168,115 @@ def _teardown_relay_tls(scheduler: DporScheduler, worker_id: int) -> None:
     scheduler._pending_io_by_thread.pop(worker_id, None)
 
 
+_VALID_ACCESS_KINDS = frozenset({"read", "write", "weak_write", "weak_read"})
+
+
+def _parse_sql_rid(rid: str) -> tuple[str, str | None, str | None, tuple[str, ...] | None] | None:
+    """Parse ``sql:<table>[:history:<t>][:db=<s>][:<pred_key>]``.
+
+    Returns ``(table, temporal, db_scope, colset)`` where ``colset`` is the
+    sorted tuple of column names for a row-level predicate, or ``None`` for
+    table-level / non-predicate resource IDs.
+    """
+    if not rid.startswith("sql:"):
+        return None
+    parts = rid.split(":", 2)
+    if len(parts) < 2 or not parts[1]:
+        return None
+    table = parts[1]
+    rest = parts[2] if len(parts) > 2 else ""
+    temporal: str | None = None
+    db_scope: str | None = None
+
+    if rest.startswith("history:"):
+        after_hist = rest[len("history:") :]
+        if after_hist.startswith("(("):
+            rest = after_hist
+        else:
+            idx_db = after_hist.find(":db=")
+            idx_pred = after_hist.find(":((")
+            splits = [i for i in (idx_db, idx_pred) if i >= 0]
+            if splits:
+                cut = min(splits)
+                temporal = after_hist[:cut]
+                rest = after_hist[cut + 1 :]
+            else:
+                temporal = after_hist
+                rest = ""
+
+    if rest.startswith("db="):
+        after_db = rest[len("db=") :]
+        idx_pred = after_db.find(":((")
+        if idx_pred >= 0:
+            db_scope = after_db[:idx_pred]
+            rest = after_db[idx_pred + 1 :]
+        else:
+            db_scope = after_db
+            rest = ""
+
+    colset: tuple[str, ...] | None = None
+    if rest.startswith("(("):
+        col_names: list[str] | None = None
+        try:
+            parsed = ast.literal_eval(rest)
+        except (ValueError, SyntaxError):
+            parsed = None
+        if (
+            isinstance(parsed, tuple)
+            and parsed
+            and all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in parsed)
+        ):
+            col_names = [item[0] for item in parsed]
+        else:
+            try:
+                expr = ast.parse(rest, mode="eval").body
+            except SyntaxError:
+                expr = None
+            if isinstance(expr, ast.Tuple) and expr.elts:
+                extracted: list[str] = []
+                for elt in expr.elts:
+                    if (
+                        isinstance(elt, ast.Tuple)
+                        and len(elt.elts) == 2
+                        and isinstance(elt.elts[0], ast.Constant)
+                        and isinstance(elt.elts[0].value, str)
+                    ):
+                        extracted.append(elt.elts[0].value)
+                    else:
+                        extracted = []
+                        break
+                if extracted:
+                    col_names = extracted
+        if col_names is not None:
+            colset = tuple(sorted(col_names))
+    return table, temporal, db_scope, colset
+
+
+def _sql_table_rid(table: str, temporal: str | None, db_scope: str | None) -> str:
+    resource = f"sql:{table}"
+    if temporal:
+        resource = f"{resource}:history:{temporal}"
+    if db_scope is not None:
+        resource = f"{resource}:db={db_scope}"
+    return resource
+
+
+def _is_valid_access_frame(msg: dict[str, Any]) -> bool:
+    rid = msg.get("rid")
+    access_kind = msg.get("kind")
+    return isinstance(rid, str) and isinstance(access_kind, str) and access_kind in _VALID_ACCESS_KINDS
+
+
+def _is_valid_acquire_frame(msg: dict[str, Any]) -> bool:
+    res = msg.get("res")
+    return isinstance(res, list) and all(isinstance(r, str) for r in res)
+
+
+def _is_valid_release_frame(msg: dict[str, Any]) -> bool:
+    res = msg.get("res")
+    return res is None or (isinstance(res, list) and all(isinstance(r, str) for r in res))
+
+
 def _relay_loop(
     scheduler: DporScheduler,
     worker_id: int,
@@ -155,6 +288,7 @@ def _relay_loop(
     progress: list[float] | None = None,
     recv_timeout: float | None = None,
     completed: set[int] | None = None,
+    primary_colsets: dict[tuple[str | None, str], tuple[str, ...]] | None = None,
 ) -> None:
     """Translate one worker's socket frames into scheduler calls.
 
@@ -187,11 +321,17 @@ def _relay_loop(
     pending_io = _setup_relay_tls(scheduler, worker_id)
     pending_accesses: list[tuple[int, str, str]] = []
     registered_groups: set[int] = set()
+    table_colsets: dict[tuple[str | None, str], tuple[str, ...]] = (
+        primary_colsets if primary_colsets is not None else {}
+    )
     clean = False
     # True while this worker owns the scheduler turn granted by
     # before_sync_retry: the worker is executing its real driver call, and the
     # arrival of its next frame (or its disconnect) marks that call complete.
     holding_sync_turn = False
+    # Resource id held across a BEFORE_IO .. AFTER_IO pair so teardown can
+    # release the turn via after_io() if the worker disconnects mid-I/O.
+    holding_io_rid: str | None = None
 
     def publish_pending_accesses() -> None:
         if not pending_accesses:
@@ -199,6 +339,13 @@ def _relay_loop(
         with accesses_lock:
             accesses.extend(pending_accesses)
         pending_accesses.clear()
+
+    def _fail_protocol(message: str) -> None:
+        with accesses_lock:
+            worker_errors[worker_id] = message
+        report_error = getattr(scheduler, "report_error", None)
+        if callable(report_error):
+            report_error(RuntimeError(message))
 
     try:
         while True:
@@ -222,13 +369,44 @@ def _relay_loop(
                 msg = None
             if msg is not None:
                 _bump_progress()
-                if msg["t"] == proto.ACCESS:
+                msg_kind = msg.get("t")
+                if msg_kind == proto.ACCESS:
+                    if not _is_valid_access_frame(msg):
+                        _fail_protocol(f"malformed frame {msg!r}")
+                        break
                     # ACCESS frames declare the next operation. Keep the previous
                     # sync turn until the following non-ACCESS boundary so every
                     # access from one SQL/Redis operation is recorded contiguously.
                     # The pending buffer is flushed when that boundary is granted.
                     rid = msg["rid"]
                     access_kind = msg["kind"]
+                    parsed_sql = _parse_sql_rid(rid)
+                    if parsed_sql is not None:
+                        table, _temporal, db_scope, colset = parsed_sql
+                        norm_table = _normalize_table_identity(table)
+                        if colset is not None:
+                            with scheduler._engine_lock:
+                                primary = table_colsets.setdefault((db_scope, norm_table), colset)
+                            table_rid = _sql_table_rid(norm_table, None, db_scope)
+                            table_key = _make_object_key(hash(table_rid), table_rid)
+                            if colset != primary:
+                                # Non-primary predicate column set: promote to a
+                                # conservative table-level write so cross-column
+                                # references to the same physical row conflict.
+                                pending_io.append((table_key, "write", True))
+                            else:
+                                # Primary column set: emit a weak bridge
+                                # matching _sql_cursor so mismatched non-primary
+                                # writes and table-level reads/writes conflict
+                                # while preserving disjoint-row independence.
+                                bridge_kind = "weak_write" if access_kind in ("write", "weak_write") else "weak_read"
+                                pending_io.append((table_key, bridge_kind, True))
+                            if table_key not in registered_groups:
+                                table_group = f"sql:{norm_table}"
+                                group_key = hash(table_group) & 0xFFFFFFFFFFFFFFFF
+                                with scheduler._engine_lock:
+                                    scheduler.engine.register_resource_group(table_key, group_key)
+                                registered_groups.add(table_key)
                     obj_key = _make_object_key(hash(rid), rid)
                     pending_io.append((obj_key, access_kind, True))  # synced=True: Python-level SQL/Redis
                     pending_accesses.append((worker_id, rid, access_kind))
@@ -237,45 +415,79 @@ def _relay_loop(
                     # membership check so a recurring access doesn't re-split
                     # and re-hash.
                     if rid.startswith("sql:") and obj_key not in registered_groups:
-                        parts = rid.split(":")
-                        table_group = f"sql:{parts[1]}" if len(parts) >= 2 else rid
+                        if parsed_sql is not None:
+                            table_group = f"sql:{_normalize_table_identity(parsed_sql[0])}"
+                        else:
+                            parts = rid.split(":")
+                            table_group = f"sql:{_normalize_table_identity(parts[1])}" if len(parts) >= 2 else rid
                         group_key = hash(table_group) & 0xFFFFFFFFFFFFFFFF
                         with scheduler._engine_lock:
                             scheduler.engine.register_resource_group(obj_key, group_key)
                         registered_groups.add(obj_key)
                     continue
-            released_row_locks = False
+                if msg_kind == proto.ACQUIRE_LOCKS and not _is_valid_acquire_frame(msg):
+                    _fail_protocol(f"malformed frame {msg!r}")
+                    _reply(sock, False)
+                    break
+                if msg_kind == proto.RELEASE_LOCKS and not _is_valid_release_frame(msg):
+                    _fail_protocol(f"malformed frame {msg!r}")
+                    break
+                if msg_kind in (proto.BEFORE_IO, proto.AFTER_IO) and not isinstance(msg.get("rid"), str):
+                    _fail_protocol(f"malformed frame {msg!r}")
+                    if msg_kind == proto.BEFORE_IO:
+                        _reply(sock, False)
+                    break
             if holding_sync_turn:
-                # The statement the last grant covered has finished executing
-                # (the worker sent its next frame); release the held turn so
-                # the precomputed next worker can run. Holding it through the
-                # driver call mirrors the in-process SQL path
-                # (_sql_cursor._dpor_schedule_and_suppress_sync) and keeps two
-                # workers' real DB calls from overlapping nondeterministically.
-                # ACCESS declarations followed by a new blocking boundary
-                # belong to that *next* transition and must remain pending
-                # until its own grant. Terminal/release boundaries instead
-                # make them trailing accesses of the transition just completed.
+                # The worker owns the sync turn granted by before_sync_retry.
+                # Row-lock acquire/release frames inside a bracketed SQL turn
+                # (REPORT_AND_WAIT -> ACQUIRE_LOCKS/RELEASE_LOCKS -> AFTER_SYNC)
+                # are part of that same atomic operation and must NOT drop the
+                # turn prematurely.
                 next_kind = msg.get("t") if msg is not None else None
-                if next_kind not in (proto.REPORT_AND_WAIT, proto.ACQUIRE_LOCKS, proto.BEFORE_IO):
-                    publish_pending_accesses()
+                if next_kind == proto.ACQUIRE_LOCKS:
+                    assert msg is not None
+                    try:
+                        scheduler.acquire_row_locks(worker_id, list(msg["res"]))
+                    except SchedulerAbort:
+                        scheduler.after_sync_retry(worker_id)
+                        holding_sync_turn = False
+                        _reply(sock, False)
+                        break
+                    with scheduler._condition:
+                        aborted = bool(scheduler._finished or scheduler._error is not None)
+                    if aborted:
+                        scheduler.after_sync_retry(worker_id)
+                        holding_sync_turn = False
+                        _reply(sock, False)
+                        break
+                    _bump_progress()
+                    _reply(sock, True)
+                    continue
                 if next_kind == proto.RELEASE_LOCKS:
                     assert msg is not None
-                    # Match the in-process scheduler: releasing modeled row
-                    # locks is part of the completed physical operation and
-                    # therefore happens while this worker still owns its turn.
-                    # Handing off first opens an OS-race window in which the
-                    # next worker can observe locks that should already be
-                    # released.
+                    _flush_relay_pending_io(scheduler, worker_id, pending_io)
+                    publish_pending_accesses()
                     scheduler.release_row_locks(worker_id, msg.get("res"))
-                    released_row_locks = True
+                    continue
+                # The statement the last grant covered has finished executing
+                # (the worker sent AFTER_SYNC, its next blocking boundary, or a
+                # terminal/disconnect); release the held turn so the precomputed
+                # next worker can run. ACCESS declarations followed by a new
+                # blocking boundary belong to that *next* transition and must
+                # remain pending until its own grant.
+                if next_kind not in (proto.REPORT_AND_WAIT, proto.ACQUIRE_LOCKS, proto.BEFORE_IO):
+                    _flush_relay_pending_io(scheduler, worker_id, pending_io)
+                    publish_pending_accesses()
                 scheduler.after_sync_retry(worker_id)
                 holding_sync_turn = False
             if msg is None:
                 with accesses_lock:
                     worker_errors[worker_id] = "worker disconnected"
+                report_error = getattr(scheduler, "report_error", None)
+                if callable(report_error):
+                    report_error(RuntimeError(f"worker {worker_id} disconnected"))
                 break
-            kind = msg["t"]
+            kind = msg.get("t")
             if kind == proto.REPORT_AND_WAIT:
                 # Take the turn (flushing this worker's buffered pre-declared
                 # accesses at its own step, inside before_sync_retry) and HOLD
@@ -285,6 +497,9 @@ def _relay_loop(
                 _bump_progress()
                 if granted:
                     publish_pending_accesses()
+                else:
+                    pending_io.clear()
+                    pending_accesses.clear()
                 _reply(sock, granted)
                 if not granted:
                     break
@@ -295,37 +510,48 @@ def _relay_loop(
                 # thread cannot masquerade as the prior driver's completion.
                 pass
             elif kind == proto.ACQUIRE_LOCKS:
-                # Take and hold the scheduling turn through the modeled row-lock
-                # acquire. A plain report_and_wait() schedules the next worker
-                # before acquire_row_locks() records lock_acquire, letting two
-                # relays race around the acquire and desynchronizing the engine
-                # trace from the executor. before_sync_retry also flushes any
-                # access buffered before this acquire at the worker's own step,
-                # BEFORE acquire_row_locks reports 'lock_acquire' — so it is
-                # recorded with the thread's PRE-lock happens-before rather
-                # than inside the critical section (which would make two
-                # workers' unlocked writes look lock-synchronized and prune
-                # the race).
+                # Unbracketed direct-proxy ACQUIRE_LOCKS: take and hold the
+                # scheduling turn through the modeled row-lock acquire so
+                # buffered accesses flush with the thread's PRE-lock
+                # happens-before before lock_acquire is recorded.
                 if not scheduler.before_sync_retry(worker_id):
+                    pending_io.clear()
+                    pending_accesses.clear()
                     _reply(sock, False)
                     break
-                publish_pending_accesses()
+                holding_sync_turn = True
                 try:
                     scheduler.acquire_row_locks(worker_id, list(msg["res"]))
                 except SchedulerAbort:
+                    pending_io.clear()
+                    pending_accesses.clear()
                     scheduler.after_sync_retry(worker_id)
+                    holding_sync_turn = False
                     _reply(sock, False)
                     break
+                # acquire_row_locks() can also return early without raising
+                # SchedulerAbort when a peer aborted/finished the scheduler
+                # while this relay was waiting on a contended row lock. Never
+                # send GRANT into an aborted run.
+                with scheduler._condition:
+                    aborted = bool(scheduler._finished or scheduler._error is not None)
+                if aborted:
+                    pending_io.clear()
+                    pending_accesses.clear()
+                    scheduler.after_sync_retry(worker_id)
+                    holding_sync_turn = False
+                    _reply(sock, False)
+                    break
+                publish_pending_accesses()
                 # Keep the turn: the worker performs the real (locked) driver
                 # call after this grant; released when its next frame arrives.
                 _bump_progress()
                 _reply(sock, True)
-                holding_sync_turn = True
             elif kind == proto.RELEASE_LOCKS:
-                if not released_row_locks:
-                    scheduler.release_row_locks(worker_id, msg.get("res"))
+                scheduler.release_row_locks(worker_id, msg.get("res"))
             elif kind == proto.BEFORE_IO:
-                scheduler.before_io(worker_id, msg["rid"])
+                rid = msg["rid"]
+                scheduler.before_io(worker_id, rid)
                 # The turn was granted iff before_io made this worker the active
                 # IO thread; read it under the condition lock rather than racing
                 # on _finished/_error, which other relays mutate.
@@ -333,12 +559,18 @@ def _relay_loop(
                     granted = scheduler._active_io_thread == worker_id
                 _bump_progress()
                 if granted:
+                    holding_io_rid = rid
                     publish_pending_accesses()
+                else:
+                    pending_io.clear()
+                    pending_accesses.clear()
                 _reply(sock, granted)
                 if not granted:
                     break
             elif kind == proto.AFTER_IO:
-                scheduler.after_io(worker_id, msg["rid"])
+                rid = msg["rid"]
+                scheduler.after_io(worker_id, rid)
+                holding_io_rid = None
             elif kind == proto.DONE:
                 clean = True
                 # Pass-certificate evidence: the worker body ran to completion
@@ -353,7 +585,15 @@ def _relay_loop(
                 with accesses_lock:
                     worker_errors[worker_id] = message
                 scheduler.report_error(RuntimeError(message))
-                clean = True
+                clean = not bool(msg.get("fatal", False))
+                break
+            else:
+                message = f"unsupported or malformed frame {msg!r}"
+                with accesses_lock:
+                    worker_errors[worker_id] = message
+                report_error = getattr(scheduler, "report_error", None)
+                if callable(report_error):
+                    report_error(RuntimeError(message))
                 break
     except SchedulerAbort:
         # Expected cooperative unwind: the scheduler already owns the root
@@ -372,14 +612,24 @@ def _relay_loop(
             # still propagate.
             pass
     finally:
-        if holding_sync_turn:
+        # Flush trailing buffered accesses only if the worker reached a clean
+        # DONE or already owns a granted turn; denied/aborted requests never
+        # executed and must not publish unexecuted accesses.
+        if clean or holding_sync_turn or holding_io_rid is not None:
+            _flush_relay_pending_io(scheduler, worker_id, pending_io)
             publish_pending_accesses()
+        else:
+            pending_io.clear()
+            pending_accesses.clear()
+        if holding_io_rid is not None:
+            scheduler.after_io(worker_id, holding_io_rid)
+            holding_io_rid = None
+        if holding_sync_turn:
             scheduler.after_sync_retry(worker_id)
+            holding_sync_turn = False
         if not clean:
             with accesses_lock:
                 unclean.add(worker_id)
-        _flush_relay_pending_io(scheduler, worker_id, pending_io)
-        publish_pending_accesses()
         _teardown_relay_tls(scheduler, worker_id)
         scheduler.mark_done(worker_id)
 
@@ -480,10 +730,12 @@ class DporCrossProcessCoordinator:
         self.search = search
         self.reuse_workers = reuse_workers
         self._own_dir: str | None = None
+        self._socket_bound = False
         if socket_path is None:
             self._own_dir = tempfile.mkdtemp(prefix="frontrun-xproc-")
             socket_path = os.path.join(self._own_dir, "s")
         self._relay_no_progress_budget = self._connect_budget
+        self._active_primary_colsets: dict[tuple[str | None, str], tuple[str, ...]] | None = None
         self.socket_path = socket_path
 
     def explore(
@@ -509,17 +761,25 @@ class DporCrossProcessCoordinator:
             raise
         engine_lock = threading.Lock()
         stable_ids = StableObjectIds()
+        primary_colsets: dict[tuple[str | None, str], tuple[str, ...]] = {}
+        self._active_primary_colsets = primary_colsets
         deadline = make_deadline(self.total_timeout)
 
-        listener = bind_coordination_listener(
-            self.socket_path, self.num_workers, self._connect_budget, self._cleanup_socket
-        )
+        try:
+            listener = bind_coordination_listener(
+                self.socket_path, self.num_workers, self._connect_budget, self._cleanup_socket
+            )
+            self._socket_bound = True
+        except BaseException:
+            self._cleanup_socket()
+            raise
         install_wait_for_graph()
 
         persistent_handles: Any = None
         persistent_socks: dict[int, socket.socket] = {}
         persistent_poisoned = False
         num_explored = 0
+        in_flight_truncated = False
         # A preemption-bounded search (the default, preemption_bound=2) only
         # traverses the bounded tree — schedules needing more preemptions are
         # never scheduled — so exhausted=True (documented as "the search space
@@ -582,6 +842,8 @@ class DporCrossProcessCoordinator:
                         )
 
                 execution = step.execution
+                with engine_lock:
+                    initial_tree_depth = int(engine.tree_depth)
                 scheduler = _RelayDporScheduler(
                     engine,
                     execution,
@@ -590,6 +852,7 @@ class DporCrossProcessCoordinator:
                     deadlock_timeout=self.deadlock_timeout,
                     detect_io=True,
                     stable_ids=stable_ids,
+                    initial_tree_depth=initial_tree_depth,
                 )
                 accesses: list[tuple[int, str, str]] = []
                 worker_errors: dict[int, str] = {}
@@ -614,13 +877,21 @@ class DporCrossProcessCoordinator:
                         persistent_poisoned = bool(unclean)
                     else:
                         self._run_spawned(
-                            listener, worker_set, scheduler, accesses, worker_errors, unclean, deadline, completed
+                            listener,
+                            worker_set,
+                            scheduler,
+                            accesses,
+                            worker_errors,
+                            unclean,
+                            deadline,
+                            completed,
                         )
                 except _TotalTimeoutExpiredError as exc:
                     # The in-flight execution was truncated by the user's time
                     # budget: nothing about it was verified, so it neither
-                    # counts as explored nor as a failure — but the search can
-                    # no longer claim exhaustion.
+                    # counts as explored nor as a failure — and the overall
+                    # verdict is inconclusive (unless an earlier failure exists).
+                    in_flight_truncated = True
                     exhausted = False
                     truncation = str(exc)
                     break
@@ -629,16 +900,29 @@ class DporCrossProcessCoordinator:
                     # use the common evaluation path below to classify it.
                     pass
                 except (TimeoutError, OSError) as exc:
-                    return replace(_connection_failure(exc, num_explored + 1), failures=failures)
+                    enriched = (
+                        _launch_error(worker_set, persistent_handles, exc)
+                        if self.reuse_workers and persistent_handles is not None
+                        else exc
+                    )
+                    return replace(_connection_failure(enriched, num_explored + 1), failures=failures)
                 except WorkerSerializationError as exc:
                     # A dill serialisation failure in worker_set.launch(...) /
                     # iter_start_message(...) — surface it as a structured
                     # worker_error rather than a bare exception. Anything
                     # broader (a generic TypeError from launch machinery) is a
                     # bug and must propagate rather than be mislabeled.
-                    return replace(_serialization_failure(exc, num_explored + 1), failures=failures)
+                    return replace(_serialization_failure(exc, num_explored), failures=failures)
                 result = self._evaluate(
-                    execution, scheduler, engine_lock, invariant, worker_errors, accesses, num_explored + 1
+                    execution,
+                    scheduler,
+                    engine_lock,
+                    invariant,
+                    worker_errors,
+                    accesses,
+                    num_explored + 1,
+                    engine=engine,
+                    initial_tree_depth=initial_tree_depth,
                 )
                 if result is not None:
                     if result.ok is None:
@@ -675,11 +959,16 @@ class DporCrossProcessCoordinator:
                             except OSError:
                                 pass
                         persistent_socks.clear()
-                        worker_set.terminate(persistent_handles, self.deadlock_timeout)
+                        handles_to_terminate = persistent_handles
                         persistent_handles = None
                         persistent_poisoned = False
+                        worker_set.terminate(handles_to_terminate, self.deadlock_timeout)
                     else:
+                        in_flight_truncated = True
                         exhausted = False
+                        truncation = (
+                            "reused worker became unclean after an incomplete execution and cannot be terminated safely"
+                        )
                         break
             else:
                 # The iterator ended on its own. That is only genuine exhaustion
@@ -695,23 +984,66 @@ class DporCrossProcessCoordinator:
                     truncation = f"total_timeout={self.total_timeout}s expired before the search space was covered"
             if first_failure is not None:
                 return replace(first_failure, iterations=num_explored, exhausted=exhausted, failures=failures)
+            if self.reuse_workers and persistent_handles is not None and not persistent_poisoned:
+                handles_to_reap = persistent_handles
+                persistent_handles = None
+                for sock in persistent_socks.values():
+                    try:
+                        proto.send_msg(sock, {"t": proto.SHUTDOWN})
+                    except OSError:
+                        pass
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                persistent_socks.clear()
+                alive = worker_set.join(handles_to_reap, self.deadlock_timeout)
+                if isinstance(worker_set, LivenessProbe):
+                    if alive:
+                        detail = worker_set.diagnose(handles_to_reap) or "still alive after join timeout"
+                        return CrossProcessResult(
+                            ok=False,
+                            iterations=num_explored,
+                            exhausted=False,
+                            failure=f"reused worker did not exit cleanly after SHUTDOWN ({detail})",
+                            failure_kind="worker_error",
+                            failures=failures,
+                        )
+                    if worker_set.any_exited(handles_to_reap):
+                        detail = worker_set.diagnose(handles_to_reap) or "nonzero exit"
+                        return CrossProcessResult(
+                            ok=False,
+                            iterations=num_explored,
+                            exhausted=False,
+                            failure=f"reused worker exited abnormally after SHUTDOWN ({detail})",
+                            failure_kind="worker_error",
+                            failures=failures,
+                        )
+            if num_explored > 0 and not all(workers_ran):
+                raise FrontrunInternalError(
+                    f"DporCrossProcessCoordinator claimed {num_explored} completed iteration(s) without observing "
+                    f"DONE from every worker (workers_executed={workers_ran!r})"
+                )
             return CrossProcessResult(
-                ok=True if num_explored > 0 else None,
+                ok=None if (num_explored == 0 or in_flight_truncated) else True,
                 iterations=num_explored,
                 exhausted=exhausted,
                 workers_executed=workers_ran,
                 truncation=truncation,
             )
         finally:
-            if self.reuse_workers:
-                if persistent_handles is not None:
+            try:
+                if self.reuse_workers and persistent_handles is not None:
+                    handles_to_reap = persistent_handles
+                    persistent_handles = None
                     if persistent_poisoned and isinstance(worker_set, TerminableWorkerSet):
                         for sock in persistent_socks.values():
                             try:
                                 sock.close()
                             except OSError:
                                 pass
-                        worker_set.terminate(persistent_handles, self.deadlock_timeout)
+                        persistent_socks.clear()
+                        worker_set.terminate(handles_to_reap, self.deadlock_timeout)
                     else:
                         for sock in persistent_socks.values():
                             try:
@@ -722,10 +1054,16 @@ class DporCrossProcessCoordinator:
                                 sock.close()
                             except OSError:
                                 pass
-                        worker_set.join(persistent_handles, self.deadlock_timeout)
-            uninstall_wait_for_graph()
-            listener.close()
-            self._cleanup_socket()
+                        persistent_socks.clear()
+                        worker_set.join(handles_to_reap, self.deadlock_timeout)
+            finally:
+                try:
+                    uninstall_wait_for_graph()
+                finally:
+                    try:
+                        listener.close()
+                    finally:
+                        self._cleanup_socket()
 
     def _drive_relays(
         self,
@@ -736,6 +1074,7 @@ class DporCrossProcessCoordinator:
         unclean: set[int],
         total_deadline: float | None = None,
         completed: set[int] | None = None,
+        primary_colsets: dict[tuple[str | None, str], tuple[str, ...]] | None = None,
     ) -> None:
         accesses_lock = threading.Lock()
         # Relays update this heartbeat on every received frame or issued grant.
@@ -754,6 +1093,7 @@ class DporCrossProcessCoordinator:
                     progress,
                     self.deadlock_timeout,
                     completed,
+                    primary_colsets,
                 ),
                 name=f"xproc-relay-{wid}",
                 daemon=True,
@@ -768,7 +1108,16 @@ class DporCrossProcessCoordinator:
         pending = list(relays)
         timeout_error: Exception | None = None
         while pending:
-            pending[0].join(timeout=0.05)
+            join_timeout = 0.05
+            if total_deadline is not None:
+                remaining = total_deadline - time.monotonic()
+                if remaining <= 0:
+                    timeout_error = _TotalTimeoutExpiredError(
+                        f"total_timeout={self.total_timeout}s expired while an execution was in flight"
+                    )
+                    break
+                join_timeout = min(join_timeout, remaining)
+            pending[0].join(timeout=join_timeout)
             pending = [t for t in pending if t.is_alive()]
             if not pending:
                 break
@@ -839,9 +1188,15 @@ class DporCrossProcessCoordinator:
                     validate_worker_id(wid, self.num_workers, socks_by_id, sock)
                     socks_by_id[wid] = sock
             except _TotalTimeoutExpiredError:
-                # Startup is part of the total search budget.  Retire partial
-                # workers promptly and report clean truncation, not a worker
-                # connection failure.
+                # Startup is part of the total search budget.  Close accepted
+                # sockets first so connected peers unwind immediately, then
+                # retire partial workers and report clean truncation.
+                for s in socks_by_id.values():
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+                socks_by_id.clear()
                 if isinstance(worker_set, TerminableWorkerSet):
                     worker_set.terminate(handles, min(self.deadlock_timeout, 1.0))
                 else:
@@ -849,12 +1204,29 @@ class DporCrossProcessCoordinator:
                 reaped = True
                 raise
             except (TimeoutError, OSError) as exc:
-                # Reap dead children so the WorkerSet can read their exit/stderr,
-                # then surface the real cause instead of a bare connect timeout.
+                # Close already-accepted sockets before joining so connected
+                # peers see EOF and unwind immediately; mark reaped so finally
+                # does not double-join.
+                for s in socks_by_id.values():
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+                socks_by_id.clear()
                 worker_set.join(handles, self.deadlock_timeout)
+                reaped = True
                 raise _launch_error(worker_set, handles, exc) from exc
             try:
-                self._drive_relays(scheduler, socks_by_id, accesses, worker_errors, unclean, total_deadline, completed)
+                self._drive_relays(
+                    scheduler,
+                    socks_by_id,
+                    accesses,
+                    worker_errors,
+                    unclean,
+                    total_deadline,
+                    completed,
+                    self._active_primary_colsets,
+                )
             except _TotalTimeoutExpiredError:
                 # total_timeout is a wall-clock search bound, not permission to
                 # add deadlock_timeout once per child during teardown.  Process
@@ -864,6 +1236,29 @@ class DporCrossProcessCoordinator:
                     worker_set.terminate(handles, min(self.deadlock_timeout, 1.0))
                     reaped = True
                 raise
+            # Close sockets before joining so clean peers exit promptly, and
+            # verify post-DONE exit status before _evaluate can certify a pass.
+            for s in socks_by_id.values():
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            socks_by_id.clear()
+            reaped = True
+            alive = worker_set.join(handles, self.deadlock_timeout)
+            if not worker_errors and scheduler._error is None and isinstance(worker_set, LivenessProbe):
+                if alive:
+                    detail = worker_set.diagnose(handles) or "still alive after join timeout and forcibly terminated"
+                    worker_errors.setdefault(
+                        _first_failed_worker_id(detail),
+                        f"worker process did not exit cleanly after DONE ({detail})",
+                    )
+                elif worker_set.any_exited(handles):
+                    detail = worker_set.diagnose(handles) or "nonzero exit"
+                    worker_errors.setdefault(
+                        _first_failed_worker_id(detail),
+                        f"worker process exited abnormally after DONE ({detail})",
+                    )
         finally:
             for s in socks_by_id.values():
                 try:
@@ -885,13 +1280,53 @@ class DporCrossProcessCoordinator:
         completed: set[int] | None = None,
     ) -> None:
         customizer = worker_set if isinstance(worker_set, IterationCustomizer) else None
+        # Build all ITER_START payloads before sending to any worker so a
+        # serialization failure on a later worker cannot leave earlier workers
+        # executing an iteration that never starts.
+        messages: list[tuple[int, socket.socket, dict[str, Any]]] = []
         for wid, sock in socks_by_id.items():
-            if customizer is not None:
-                msg = customizer.iter_start_message(wid)
-            else:
-                msg = {"t": proto.ITER_START}
-            proto.send_msg(sock, msg)
-        self._drive_relays(scheduler, socks_by_id, accesses, worker_errors, unclean, total_deadline, completed)
+            msg = customizer.iter_start_message(wid) if customizer is not None else {"t": proto.ITER_START}
+            messages.append((wid, sock, msg))
+        started: list[tuple[int, socket.socket]] = []
+        for wid, sock, msg in messages:
+            try:
+                proto.send_msg(sock, msg)
+                started.append((wid, sock))
+            except OSError:
+                # Abort any workers that already received ITER_START so they do
+                # not stay stranded waiting for a GRANT.
+                for started_wid, started_sock in started:
+                    unclean.add(started_wid)
+                    try:
+                        proto.send_msg(started_sock, {"t": proto.ABORT})
+                    except OSError:
+                        pass
+                    try:
+                        started_sock.close()
+                    except OSError:
+                        pass
+                # A persistent worker that failed during bootstrap may have
+                # queued an ERROR frame before closing its read end.
+                try:
+                    sock.settimeout(0.1)
+                    queued = proto.recv_msg(sock)
+                except OSError:
+                    queued = None
+                if queued is not None and queued.get("t") == proto.ERROR:
+                    worker_errors[wid] = str(queued.get("msg", "worker error"))
+                    unclean.add(wid)
+                    return
+                raise
+        self._drive_relays(
+            scheduler,
+            socks_by_id,
+            accesses,
+            worker_errors,
+            unclean,
+            total_deadline,
+            completed,
+            self._active_primary_colsets,
+        )
 
     def _evaluate(
         self,
@@ -902,6 +1337,9 @@ class DporCrossProcessCoordinator:
         worker_errors: dict[int, str],
         accesses: list[tuple[int, str, str]],
         num_explored: int,
+        *,
+        engine: Any = None,
+        initial_tree_depth: int | None = None,
     ) -> CrossProcessResult | None:
         """Return a failing or incomplete result, or None if this execution held.
 
@@ -911,6 +1349,7 @@ class DporCrossProcessCoordinator:
         with engine_lock:
             schedule_trace = list(execution.schedule_trace)
             engine_aborted = bool(getattr(execution, "aborted", False))
+            end_path_position = int(engine.path_position) if engine is not None else None
         err = scheduler._error
 
         def _fail(failure: str, kind: str) -> CrossProcessResult:
@@ -967,15 +1406,29 @@ class DporCrossProcessCoordinator:
         if worker_errors:
             wid = min(worker_errors)
             return _fail(f"worker {wid} failed: {worker_errors[wid]}", "worker_error")
+        if getattr(scheduler, "_early_replay_exit", False):
+            return incomplete_result(
+                num_explored,
+                f"worker exited before reaching the engine's planned prefix depth "
+                f"{initial_tree_depth} (nondeterministic workload?)",
+            )
+        if (
+            not engine_aborted
+            and initial_tree_depth is not None
+            and end_path_position is not None
+            and end_path_position < initial_tree_depth
+        ):
+            return incomplete_result(
+                num_explored,
+                f"execution ended after {end_path_position} scheduling step(s) before reaching "
+                f"the engine's planned prefix depth {initial_tree_depth} (nondeterministic workload?)",
+            )
         if not invariant():
             detail = getattr(invariant, "last_failure_message", None)
             return _fail(f"invariant violated: {detail}" if detail else "invariant violated", "invariant")
         return None
 
     def _cleanup_socket(self) -> None:
-        try:
-            os.unlink(self.socket_path)
-        except OSError:
-            pass
-        if self._own_dir is not None:
-            shutil.rmtree(self._own_dir, ignore_errors=True)
+        unlink_socket = self._socket_bound
+        self._socket_bound = False
+        cleanup_socket_path(self.socket_path, self._own_dir, unlink_socket=unlink_socket)

@@ -33,12 +33,13 @@ class SqlAnomaly:
 
 
 def _extract_sql_events(events: list[TraceEvent]) -> list[tuple[int, str, str, str]]:
-    # Returns (thread_id, resource_id, table_name, access_type) for every SQL IO event.
+    # Returns (thread_id, resource_id, table_scope_key, access_type) for every SQL IO event.
     # resource_id is the full key (e.g. "accounts" or "accounts:(('id','1'),)") for
-    # conflict matching; table_name is the bare table for display.
+    # conflict matching; table_scope_key keeps table + optional db=<scope> so distinct
+    # databases are never conflated.
     result: list[tuple[int, str, str, str]] = []
     for ev in sorted(events, key=lambda e: e.step_index):
-        if ev.obj_type_name != "IO":
+        if ev.opcode != "IO" and ev.obj_type_name != "IO":
             continue
         attr = ev.attr_name or ""
         if not attr.startswith("sql:"):
@@ -46,6 +47,10 @@ def _extract_sql_events(events: list[TraceEvent]) -> list[tuple[int, str, str, s
         access = ev.access_type
         if access is None:
             continue
+        if access == "weak_read":
+            access = "read"
+        elif access == "weak_write":
+            access = "write"
         remainder = attr[4:]  # everything after "sql:"
         table = remainder.split(":")[0]
         # ``sql:__database__`` is the coarse, conservative conflict-modeling
@@ -56,12 +61,22 @@ def _extract_sql_events(events: list[TraceEvent]) -> list[tuple[int, str, str, s
         # write-write conflict on a real row gets mislabeled a dirty read on
         # a bogus ``'__database__'`` table.
         if table and table != "__database__":
-            result.append((ev.thread_id, remainder, table, access))
+            result.append((ev.thread_id, remainder, _resource_table_key(remainder), access))
     return result
 
 
 def _resource_to_table(resource: str) -> str:
     return resource.split(":")[0]
+
+
+def _resource_table_key(resource: str) -> str:
+    """Return ``table`` or ``table:db=<scope>`` so distinct databases stay separate."""
+    parts = resource.split(":")
+    table = parts[0]
+    for part in parts[1:]:
+        if part.startswith("db="):
+            return f"{table}:{part}"
+    return table
 
 
 # ---------------------------------------------------------------------------
@@ -83,11 +98,23 @@ def _build_dsg(ops: list[tuple[int, str, str, str]]) -> list[_Edge]:
     seen: set[tuple[int, int, str, str]] = set()
 
     for resource, thread_map in res_thread_ops.items():
+        if len(thread_map) < 2:
+            continue
+        # Skip read-only resources early so read-heavy traces stay linear.
+        if not any(acc == "write" for ops_list in thread_map.values() for _, acc in ops_list):
+            continue
         tids = list(thread_map.keys())
         for i, ta in enumerate(tids):
+            ops_a = thread_map[ta]
+            has_write_a = any(acc == "write" for _, acc in ops_a)
             for tb in tids[i + 1 :]:
-                for idx_a, acc_a in thread_map[ta]:
-                    for idx_b, acc_b in thread_map[tb]:
+                ops_b = thread_map[tb]
+                if not has_write_a and not any(acc == "write" for _, acc in ops_b):
+                    continue
+                for idx_a, acc_a in ops_a:
+                    for idx_b, acc_b in ops_b:
+                        if acc_a == "read" and acc_b == "read":
+                            continue
                         if idx_a < idx_b:
                             frm, to, first_acc, second_acc = ta, tb, acc_a, acc_b
                         else:
@@ -97,10 +124,8 @@ def _build_dsg(ops: list[tuple[int, str, str, str]]) -> list[_Edge]:
                             etype = "WR"
                         elif first_acc == "read" and second_acc == "write":
                             etype = "RW"
-                        elif first_acc == "write" and second_acc == "write":
-                            etype = "WW"
                         else:
-                            continue
+                            etype = "WW"
 
                         key = (frm, to, etype, resource)
                         if key not in seen:
@@ -219,29 +244,61 @@ def _check_non_repeatable_read(ops: list[tuple[int, str, str, str]]) -> SqlAnoma
                     return _nrr(focus_tid, tid, _resource_to_table(resource))
 
     # 2. Cross-granularity check: same table, different resource IDs.  Only fires
-    #    when the writing thread also reads the table (i.e. an UPDATE).  Write-only
-    #    threads (INSERT/DELETE) are phantom reads, handled by _check_phantom_read.
-    for focus_tid, writer_tid, table, writer_accesses in _iter_table_read_conflicts(ops):
-        if "read" in writer_accesses:
-            return _nrr(focus_tid, writer_tid, table)
+    #    when the writing thread also reads the table (i.e. an UPDATE) AND did not
+    #    write the table's ``:seq`` membership marker (DELETE also reads+writes the
+    #    table, so a ``:seq`` write identifies a phantom rather than an NRR).
+    for focus_tid, writer_tid, table_key, writer_accesses in _iter_table_read_conflicts(ops):
+        writer_wrote_seq = any(
+            t == writer_tid and tb == table_key and r.endswith(":seq") and acc == "write" for t, r, tb, acc in ops
+        )
+        if "read" in writer_accesses and not writer_wrote_seq:
+            return _nrr(focus_tid, writer_tid, _resource_to_table(table_key))
     return None
 
 
 def _check_phantom_read(ops: list[tuple[int, str, str, str]]) -> SqlAnomaly | None:
-    """Detect phantom reads: a thread reads a table (table-level, no row predicate),
-    then another thread inserts/deletes rows in that table, then the first thread
-    reads the same table again.
+    """Detect phantom reads: a thread reads a table (or its ``:seq`` membership
+    marker), another thread inserts or deletes rows in that table, and the first
+    thread reads the table again.
 
-    Phantom reads are distinguished from non-repeatable reads by the nature of
-    the change: phantoms involve new or removed rows (INSERT/DELETE between two
-    reads), while non-repeatable reads involve changed values (UPDATE between
-    two reads of the same row).
-
-    Heuristic: if the writing thread does NOT read this table, the write is
-    likely an INSERT/DELETE (no prior read needed) and we classify as phantom.
+    Phantom reads are distinguished from non-repeatable reads by:
+    - an intervening ``<table>:seq`` write (emitted by both INSERT and DELETE), or
+    - a write-only thread on that table (INSERT without prior read).
     """
-    for focus_tid, writer_tid, table, writer_accesses in _iter_table_read_conflicts(ops):
+    # 1. Exact ``:seq`` membership read-write-read check (covers both INSERT and DELETE).
+    for focus_tid in sorted({tid for tid, _, _, _ in ops}):
+        seq_read_positions: dict[str, list[int]] = {}
+        for i, (tid, resource, table, access) in enumerate(ops):
+            if tid == focus_tid and access == "read" and resource.endswith(":seq"):
+                seq_read_positions.setdefault(table, []).append(i)
+        for table_key, positions in seq_read_positions.items():
+            if len(positions) < 2:
+                continue
+            first_read, last_read = positions[0], positions[-1]
+            for i, (tid, resource, tbl, access) in enumerate(ops):
+                if (
+                    tid != focus_tid
+                    and tbl == table_key
+                    and resource.endswith(":seq")
+                    and access == "write"
+                    and first_read < i < last_read
+                ):
+                    table = _resource_to_table(table_key)
+                    return SqlAnomaly(
+                        kind="phantom_read",
+                        summary=(
+                            f"Phantom read: thread {focus_tid} read table '{table}' twice "
+                            f"but thread {tid} inserted/deleted rows in between, "
+                            f"changing the set of rows returned."
+                        ),
+                        tables=frozenset([table]),
+                        threads=frozenset([focus_tid, tid]),
+                    )
+
+    # 2. Fallback heuristic for traces without ``:seq`` markers: write-only thread.
+    for focus_tid, writer_tid, table_key, writer_accesses in _iter_table_read_conflicts(ops):
         if "read" not in writer_accesses:
+            table = _resource_to_table(table_key)
             return SqlAnomaly(
                 kind="phantom_read",
                 summary=(
@@ -259,8 +316,12 @@ def _check_lost_update(ops: list[tuple[int, str, str, str]]) -> SqlAnomaly | Non
     # Lost update: two threads both read AND write the same resource, and their
     # operations interleave (each thread's read precedes the other thread's write).
     # Serialized executions (T0 fully completes before T1 starts) are not lost updates.
+    # Skip ``:seq`` membership markers — SELECT + INSERT/DELETE by two threads
+    # on different rows is not a lost update on the same row.
     resource_thread_ops: dict[str, dict[int, list[tuple[int, str]]]] = {}
     for idx, (tid, resource, _table, access) in enumerate(ops):
+        if resource.endswith(":seq"):
+            continue
         resource_thread_ops.setdefault(resource, {}).setdefault(tid, []).append((idx, access))
 
     for resource, thread_map in resource_thread_ops.items():
@@ -380,17 +441,8 @@ def classify_sql_anomaly(events: list[TraceEvent]) -> SqlAnomaly | None:
                 threads=cycle_threads,
             )
 
-    # No cycle — check for single-edge anomalies
-    for frm, to, etype, resource in edges:
-        tbl = _resource_to_table(resource)
-        if etype == "WR":
-            return SqlAnomaly(
-                kind="dirty_read",
-                summary=f"Dirty read: thread {to} read from table '{tbl}' written by thread {frm} before it committed.",
-                tables=frozenset([tbl]),
-                threads=frozenset([frm, to]),
-            )
-
+    # No cycle — a single acyclic WR edge does not prove dirty read (e.g. a
+    # completed autocommit write followed by a read).  Only report WW.
     for frm, to, etype, resource in edges:
         tbl = _resource_to_table(resource)
         if etype == "WW":

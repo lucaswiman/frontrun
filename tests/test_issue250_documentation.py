@@ -51,8 +51,11 @@ def test_readme_sample_output_and_async_redis_precondition_are_accurate() -> Non
 
 def test_issue250_fixes_are_recorded_in_changelog() -> None:
     changelog = _read("CHANGELOG.rst")
+    after_080 = changelog.split("0.8.0 ", 1)[1]
+    section_080 = after_080.split("\n0.7.0 ", 1)[0]
 
-    assert "clock" in changelog.lower()
-    assert "cross-process" in changelog.lower()
-    assert "SQL" in changelog
-    assert "Redis" in changelog
+    assert "0.8.0" in changelog
+    assert "native I/O interception library" in section_080
+    assert "deferred documentation/packaging drift from the 0.7.0 audit" in section_080
+    assert "SQL" in section_080
+    assert "Redis" in section_080

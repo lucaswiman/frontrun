@@ -184,6 +184,8 @@ class OpcodeScheduler:
         self._finished = False
         self._error: Exception | None = None
         self._threads_done: set[int] = set()
+        self._turn_owner: int | None = None
+        self._turn_owner_os_tid: int | None = None
         self.trace_recorder = trace_recorder
 
     def _extend_schedule(self) -> bool:
@@ -215,9 +217,20 @@ class OpcodeScheduler:
     def _blocks_clock_progress(self, thread_id: int) -> bool:
         return self._clock_port.blocks_clock_progress(thread_id)
 
+    def _release_turn_unlocked(self, thread_id: int) -> None:
+        """Advance schedule index once *thread_id* finishes its granted opcode."""
+        if self._turn_owner is not None and (
+            self._turn_owner == thread_id or self._turn_owner_os_tid == threading.get_ident()
+        ):
+            self._turn_owner = None
+            self._turn_owner_os_tid = None
+            self._index += 1
+            self._condition.notify_all()
+
     def wait_for_turn(self, thread_id: int) -> bool:
         """Block until it's this thread's turn. Returns False when done."""
         with self._condition:
+            self._release_turn_unlocked(thread_id)
             while True:
                 if self._finished or self._error:
                     return False
@@ -230,12 +243,16 @@ class OpcodeScheduler:
 
                 scheduled_tid = self.schedule[self._index]
 
-                if scheduled_tid in self._threads_done:
+                if self._turn_owner is None and scheduled_tid in self._threads_done:
                     self._index += 1
                     self._condition.notify_all()
                     continue
 
-                if self.virtual_clock is not None and self._deadlines.is_sleeping(scheduled_tid):
+                if (
+                    self._turn_owner is None
+                    and self.virtual_clock is not None
+                    and self._deadlines.is_sleeping(scheduled_tid)
+                ):
                     if self.clock_mode == "explored":
                         # "Maybe advance": the random schedule picked a
                         # sleeping thread, so let time pass toward its
@@ -289,9 +306,9 @@ class OpcodeScheduler:
                     if deadline is not None:
                         self._advance_clock_to(deadline)
 
-                if scheduled_tid == thread_id:
-                    self._index += 1
-                    self._condition.notify_all()
+                if self._turn_owner is None and scheduled_tid == thread_id:
+                    self._turn_owner = thread_id
+                    self._turn_owner_os_tid = threading.get_ident()
                     return True
 
                 if not self._condition.wait(timeout=self.deadlock_timeout):
@@ -314,6 +331,7 @@ class OpcodeScheduler:
     def mark_done(self, thread_id: int):
         """Mark a thread as finished."""
         with self._condition:
+            self._release_turn_unlocked(thread_id)
             self._threads_done.add(thread_id)
             self._deadlines.cancel(thread_id)
             self._spin_waiters.pop(thread_id, None)
@@ -352,6 +370,7 @@ class OpcodeScheduler:
         autojumping to the earliest pending deadline directly.
         """
         with self._condition:
+            self._release_turn_unlocked(thread_id)
             if deadline is None:
                 if duration is None or self.virtual_clock is None:
                     raise TypeError("sleep_until needs either deadline= or duration= (with a virtual clock)")
@@ -571,9 +590,9 @@ class BytecodeShuffler:
         def _on_opcode(code: Any, offset: int, frame: Any, tid: int) -> bool:
             if scheduler._clock_diagnostics:
                 warn_if_captured_time_reference(frame)
+            scheduler.wait_for_turn(tid)
             if recorder is not None:
                 recorder.record_from_opcode(tid, frame)
-            scheduler.wait_for_turn(tid)
             # Signal "yielded" so make_settrace_callback applies the CPython
             # 3.11 LocalsToFast workaround (re-reads frame.f_locals to
             # refresh the snapshot).  wait_for_turn can block this thread while
@@ -848,7 +867,7 @@ def run_with_schedule(
             raise
         finally:
             if _recorded_schedule is not None:
-                _recorded_schedule[:] = scheduler.schedule
+                _recorded_schedule[:] = scheduler.schedule[: scheduler._index]
         # Re-raise DeadlockError so callers (e.g. reproduction logic) can
         # detect that a deadlock occurred during replay.
         if isinstance(scheduler._error, DeadlockError):
@@ -1074,7 +1093,10 @@ def explore_random(
             ):
                 return result
 
-            with clock_scope(attempt_clock):
+            with (
+                clock_scope(attempt_clock),
+                instrumentation_scope([(_patch_sleep, unpatch_sleep, patch_sleep)]),
+            ):
                 invariant_failed, assertion_msg = check_invariant(invariant, state)
             if invariant_failed:
                 result.property_holds = False
@@ -1084,7 +1106,9 @@ def explore_random(
                 # Replay the counterexample to measure reproducibility
                 if reproduce_on_failure > 0:
                     successes = 0
+                    attempts_run = 0
                     for _ in range(reproduce_on_failure):
+                        attempts_run += 1
                         try:
                             replay_clock = clock_config.new_clock()
                             replay_state = run_with_schedule(
@@ -1103,17 +1127,20 @@ def explore_random(
                                 # swallowing frontrun-internal replay-engine bugs.
                                 _worker_errors_as_findings=True,
                             )
-                            with clock_scope(replay_clock):
+                            with (
+                                clock_scope(replay_clock),
+                                instrumentation_scope([(_patch_sleep, unpatch_sleep, patch_sleep)]),
+                            ):
                                 replay_failed, _ = check_invariant(invariant, replay_state)
                             if replay_failed:
                                 successes += 1
-                        except (_WorkerExecutionError, DeadlockError, TimeoutError):
-                            # user worker crash / deadlock / timeout during replay
-                            # — not a reproduction.  ``_MaxOpsExhaustedError`` is a
-                            # ``TimeoutError`` subclass, so it is covered here too.
-                            # Frontrun-internal errors are intentionally NOT caught.
+                        except (_WorkerExecutionError, DeadlockError, _MaxOpsExhaustedError):
                             pass
-                    result.reproduction_attempts = reproduce_on_failure
+                        except TimeoutError:
+                            # Python threads cannot be killed safely; stop launching
+                            # further replays once a replay times out.
+                            break
+                    result.reproduction_attempts = attempts_run
                     result.reproduction_successes = successes
 
                 trace_explanation = format_trace(

@@ -29,7 +29,12 @@ use path::SearchStrategy;
 struct PyDporEngine {
     inner: DporEngine,
     execution: Option<Py<PyExecution>>,
+    engine_id: u64,
+    next_execution_id: u64,
+    active_execution_id: Option<u64>,
 }
+
+static NEXT_ENGINE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Per-execution state, exposed to Python.
 ///
@@ -39,6 +44,8 @@ struct PyDporEngine {
 #[pyclass]
 struct PyExecution {
     inner: Execution,
+    engine_id: u64,
+    execution_id: u64,
 }
 
 #[pymethods]
@@ -53,31 +60,62 @@ impl PyDporEngine {
         search: Option<&str>,
     ) -> PyResult<Self> {
         let strategy = Self::parse_search_strategy(search)?;
+        let engine_id = NEXT_ENGINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             inner: DporEngine::new(num_threads, preemption_bound, max_branches, max_executions, strategy),
             execution: None,
+            engine_id,
+            next_execution_id: 0,
+            active_execution_id: None,
         })
     }
 
     /// Start a new execution. Returns fresh per-execution state.
     fn begin_execution(&mut self, py: Python<'_>) -> PyResult<Py<PyExecution>> {
-        let execution = Py::new(py, PyExecution { inner: self.inner.begin_execution() })?;
+        if self.active_execution_id.is_some() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "cannot call begin_execution() while a previous execution is still active; \
+                 call next_execution() first",
+            ));
+        }
+        self.next_execution_id = self.next_execution_id.wrapping_add(1);
+        let execution_id = self.next_execution_id;
+        let execution = Py::new(
+            py,
+            PyExecution {
+                inner: self.inner.begin_execution(),
+                engine_id: self.engine_id,
+                execution_id,
+            },
+        )?;
         self.execution = Some(execution.clone_ref(py));
+        self.active_execution_id = Some(execution_id);
         Ok(execution)
     }
 
-    /// Pick which thread to run next. Returns thread ID or None (deadlock).
-    fn schedule(&mut self, execution: &mut PyExecution) -> Option<usize> {
-        self.inner.schedule(&mut execution.inner)
+    /// Pick which thread to run next. Returns thread ID or None (deadlock/truncation).
+    fn schedule(&mut self, execution: &mut PyExecution) -> PyResult<Option<usize>> {
+        self.check_execution(execution)?;
+        Ok(self.inner.schedule(&mut execution.inner))
+    }
+
+    /// Roll back a just-scheduled no-op transition from both the execution trace
+    /// and the engine's search path.
+    fn discard_last_schedule_step(&mut self, execution: &mut PyExecution, thread_id: usize) -> PyResult<()> {
+        self.check_execution_and_thread(execution, thread_id)?;
+        self.inner.discard_last_schedule_step(&mut execution.inner, thread_id);
+        Ok(())
     }
 
     /// Prefer a runnable thread at the next newly-created scheduling point.
     /// Replayed wakeup-tree choices remain authoritative.
-    fn prefer_next_thread(&mut self, thread_id: usize) {
+    fn prefer_next_thread(&mut self, thread_id: usize) -> PyResult<()> {
+        self.check_thread_id(thread_id)?;
         self.inner.prefer_next_thread(thread_id);
+        Ok(())
     }
 
-    /// Report a shared memory access. `kind` is "read", "write", or "weak_write".
+    /// Report a shared memory access. `kind` is "read", "write", "weak_write", or "weak_read".
     fn report_access(
         &mut self,
         execution: &mut PyExecution,
@@ -85,6 +123,7 @@ impl PyDporEngine {
         object_id: u64,
         kind: &str,
     ) -> PyResult<()> {
+        self.check_execution_and_thread(execution, thread_id)?;
         let access_kind = Self::parse_access_kind(kind)?;
         self.inner.process_access(&mut execution.inner, thread_id, object_id, access_kind);
         Ok(())
@@ -99,6 +138,8 @@ impl PyDporEngine {
         kind: &str,
         path_id: usize,
     ) -> PyResult<()> {
+        self.check_execution_and_thread(execution, thread_id)?;
+        self.check_path_id(path_id)?;
         let access_kind = Self::parse_access_kind(kind)?;
         self.inner.process_access_at(&mut execution.inner, thread_id, object_id, access_kind, path_id);
         Ok(())
@@ -114,6 +155,7 @@ impl PyDporEngine {
         object_id: u64,
         kind: &str,
     ) -> PyResult<()> {
+        self.check_execution_and_thread(execution, thread_id)?;
         let access_kind = Self::parse_access_kind(kind)?;
         self.inner.process_first_access(&mut execution.inner, thread_id, object_id, access_kind);
         Ok(())
@@ -128,6 +170,8 @@ impl PyDporEngine {
         kind: &str,
         path_id: usize,
     ) -> PyResult<()> {
+        self.check_execution_and_thread(execution, thread_id)?;
+        self.check_path_id(path_id)?;
         let access_kind = Self::parse_access_kind(kind)?;
         self.inner.process_first_access_at(&mut execution.inner, thread_id, object_id, access_kind, path_id);
         Ok(())
@@ -144,8 +188,25 @@ impl PyDporEngine {
         object_id: u64,
         kind: &str,
     ) -> PyResult<()> {
+        self.check_execution_and_thread(execution, thread_id)?;
         let access_kind = Self::parse_access_kind(kind)?;
         self.inner.process_synced_io_access(&mut execution.inner, thread_id, object_id, access_kind);
+        Ok(())
+    }
+
+    /// Report a Python-level I/O access (Redis, SQL) pinned to an explicit `path_id`.
+    fn report_synced_io_access_at(
+        &mut self,
+        execution: &mut PyExecution,
+        thread_id: usize,
+        object_id: u64,
+        kind: &str,
+        path_id: usize,
+    ) -> PyResult<()> {
+        self.check_execution_and_thread(execution, thread_id)?;
+        self.check_path_id(path_id)?;
+        let access_kind = Self::parse_access_kind(kind)?;
+        self.inner.process_synced_io_access_at(&mut execution.inner, thread_id, object_id, access_kind, path_id);
         Ok(())
     }
 
@@ -159,8 +220,25 @@ impl PyDporEngine {
         object_id: u64,
         kind: &str,
     ) -> PyResult<()> {
+        self.check_execution_and_thread(execution, thread_id)?;
         let access_kind = Self::parse_access_kind(kind)?;
         self.inner.process_io_access(&mut execution.inner, thread_id, object_id, access_kind);
+        Ok(())
+    }
+
+    /// Report an I/O access (file/socket) pinned to an explicit `path_id`.
+    fn report_io_access_at(
+        &mut self,
+        execution: &mut PyExecution,
+        thread_id: usize,
+        object_id: u64,
+        kind: &str,
+        path_id: usize,
+    ) -> PyResult<()> {
+        self.check_execution_and_thread(execution, thread_id)?;
+        self.check_path_id(path_id)?;
+        let access_kind = Self::parse_access_kind(kind)?;
+        self.inner.process_io_access_at(&mut execution.inner, thread_id, object_id, access_kind, path_id);
         Ok(())
     }
 
@@ -178,17 +256,29 @@ impl PyDporEngine {
         sync_id: u64,
         path_id: Option<usize>,
     ) -> PyResult<()> {
+        self.check_execution_and_thread(execution, thread_id)?;
+        if let Some(pid) = path_id {
+            self.check_path_id(pid)?;
+        }
         let event = match event_type {
             "lock_acquire" => SyncEvent::LockAcquire { lock_id: sync_id },
             "lock_release" => SyncEvent::LockRelease { lock_id: sync_id },
             "lock_attempt_ok" => SyncEvent::LockAttempt { lock_id: sync_id, acquired: true },
             "lock_attempt_fail" => SyncEvent::LockAttempt { lock_id: sync_id, acquired: false },
-            "thread_join" => SyncEvent::ThreadJoin {
-                joined_thread: sync_id as usize,
-            },
-            "thread_spawn" => SyncEvent::ThreadSpawn {
-                child_thread: sync_id as usize,
-            },
+            "thread_join" => {
+                let joined_thread = usize::try_from(sync_id).map_err(|_| {
+                    pyo3::exceptions::PyIndexError::new_err(format!("joined thread_id {sync_id} out of range"))
+                })?;
+                self.check_thread_id(joined_thread)?;
+                SyncEvent::ThreadJoin { joined_thread }
+            }
+            "thread_spawn" => {
+                let child_thread = usize::try_from(sync_id).map_err(|_| {
+                    pyo3::exceptions::PyIndexError::new_err(format!("child thread_id {sync_id} out of range"))
+                })?;
+                self.check_thread_id(child_thread)?;
+                SyncEvent::ThreadSpawn { child_thread }
+            }
             _ => {
                 return Err(pyo3::exceptions::PyValueError::new_err(
                     format!("Unknown event_type: '{event_type}'"),
@@ -201,8 +291,14 @@ impl PyDporEngine {
 
     /// Finish current execution and advance to next path. Returns True if more to explore.
     fn next_execution(&mut self, py: Python<'_>) -> PyResult<bool> {
-        let Some(execution) = &self.execution else { return Ok(false) };
-        Ok(self.inner.next_execution_after(&execution.try_borrow(py)?.inner))
+        let Some(execution) = self.execution.as_ref() else { return Ok(false) };
+        let has_more = {
+            let borrowed = execution.try_borrow(py)?;
+            self.inner.next_execution_after(&borrowed.inner)
+        };
+        self.execution = None;
+        self.active_execution_id = None;
+        Ok(has_more)
     }
 
     #[getter]
@@ -263,6 +359,47 @@ impl PyDporEngine {
 }
 
 impl PyDporEngine {
+    fn check_thread_id(&self, thread_id: usize) -> PyResult<()> {
+        let n = self.inner.num_threads();
+        if thread_id >= n {
+            return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                "thread_id {thread_id} out of range for engine with {n} threads"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_execution(&self, execution: &PyExecution) -> PyResult<()> {
+        if execution.engine_id != self.engine_id || Some(execution.execution_id) != self.active_execution_id {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "execution does not match this engine's active execution",
+            ));
+        }
+        let expected = self.inner.num_threads();
+        let actual = execution.inner.threads.len();
+        if actual != expected {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "execution has {actual} threads, expected {expected}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_execution_and_thread(&self, execution: &PyExecution, thread_id: usize) -> PyResult<()> {
+        self.check_execution(execution)?;
+        self.check_thread_id(thread_id)
+    }
+
+    fn check_path_id(&self, path_id: usize) -> PyResult<()> {
+        let pos = self.inner.path.current_position();
+        if path_id >= pos {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "path_id {path_id} out of range for current path position {pos}"
+            )));
+        }
+        Ok(())
+    }
+
     fn parse_access_kind(kind: &str) -> PyResult<AccessKind> {
         match kind {
             "read" => Ok(AccessKind::Read),
@@ -285,11 +422,11 @@ impl PyDporEngine {
     ///   - "round-robin:7"               → RoundRobin with seed=7
     ///   - "stride"                      → Stride with seed=0
     ///   - "stride:3"                    → Stride with seed=3
-    ///   - "conflict-first"              → ConflictFirst (deterministic priority by race depth)
+    ///   - "conflict-first"              → ConflictFirst (reverse DFS, highest thread ID first)
     fn parse_search_strategy(search: Option<&str>) -> PyResult<SearchStrategy> {
         match search {
             None | Some("dfs") => Ok(SearchStrategy::Dfs),
-            Some(s) if s == "bit-reversal" => Ok(SearchStrategy::BitReversal { seed: 0 }),
+            Some("bit-reversal") => Ok(SearchStrategy::BitReversal { seed: 0 }),
             Some(s) if s.starts_with("bit-reversal:") => {
                 let seed_str = &s["bit-reversal:".len()..];
                 let seed = seed_str.parse::<u64>().map_err(|e| {
@@ -297,7 +434,7 @@ impl PyDporEngine {
                 })?;
                 Ok(SearchStrategy::BitReversal { seed })
             }
-            Some(s) if s == "round-robin" => Ok(SearchStrategy::RoundRobin { seed: 0 }),
+            Some("round-robin") => Ok(SearchStrategy::RoundRobin { seed: 0 }),
             Some(s) if s.starts_with("round-robin:") => {
                 let seed_str = &s["round-robin:".len()..];
                 let seed = seed_str.parse::<u64>().map_err(|e| {
@@ -305,7 +442,7 @@ impl PyDporEngine {
                 })?;
                 Ok(SearchStrategy::RoundRobin { seed })
             }
-            Some(s) if s == "stride" => Ok(SearchStrategy::Stride { seed: 0 }),
+            Some("stride") => Ok(SearchStrategy::Stride { seed: 0 }),
             Some(s) if s.starts_with("stride:") => {
                 let seed_str = &s["stride:".len()..];
                 let seed = seed_str.parse::<u64>().map_err(|e| {
@@ -325,18 +462,24 @@ impl PyDporEngine {
 #[pymethods]
 impl PyExecution {
     /// Mark a thread as finished.
-    fn finish_thread(&mut self, thread_id: usize) {
+    fn finish_thread(&mut self, thread_id: usize) -> PyResult<()> {
+        self.check_thread_id(thread_id)?;
         self.inner.finish_thread(thread_id);
+        Ok(())
     }
 
     /// Mark a thread as blocked.
-    fn block_thread(&mut self, thread_id: usize) {
+    fn block_thread(&mut self, thread_id: usize) -> PyResult<()> {
+        self.check_thread_id(thread_id)?;
         self.inner.block_thread(thread_id);
+        Ok(())
     }
 
     /// Mark a thread as unblocked.
-    fn unblock_thread(&mut self, thread_id: usize) {
+    fn unblock_thread(&mut self, thread_id: usize) -> PyResult<()> {
+        self.check_thread_id(thread_id)?;
         self.inner.unblock_thread(thread_id);
+        Ok(())
     }
 
     /// Get the list of runnable thread IDs.
@@ -357,10 +500,34 @@ impl PyExecution {
         self.inner.schedule_trace.clone()
     }
 
-    /// Check if this execution was aborted.
+    /// Get the length of the schedule trace in O(1) without cloning.
+    #[getter]
+    fn schedule_len(&self) -> usize {
+        self.inner.schedule_trace.len()
+    }
+
+    /// Check if this execution was aborted (deadlock or max_branches).
     #[getter]
     fn aborted(&self) -> bool {
         self.inner.aborted
+    }
+
+    /// Check if this execution hit the `max_branches` truncation limit.
+    #[getter]
+    fn truncated(&self) -> bool {
+        self.inner.truncated
+    }
+}
+
+impl PyExecution {
+    fn check_thread_id(&self, thread_id: usize) -> PyResult<()> {
+        let n = self.inner.threads.len();
+        if thread_id >= n {
+            return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                "thread_id {thread_id} out of range for execution with {n} threads"
+            )));
+        }
+        Ok(())
     }
 }
 

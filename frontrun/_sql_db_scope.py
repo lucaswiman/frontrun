@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 import weakref
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -117,6 +118,62 @@ def _unregister_connection_db_scope(connection: Any) -> None:
         pass
 
 
+_DEFAULT_DRIVER_PORTS: dict[str, str] = {
+    "postgresql": "5432",
+    "mysql": "3306",
+}
+
+
+def _coerce_scope_str(value: Any) -> str | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        decoded = bytes(value).decode("utf-8", errors="surrogateescape")
+        return decoded if decoded else None
+    text = str(value)
+    return text if text else None
+
+
+def _parse_dsn_identity(dsn: str, default_driver: str | None = None) -> str | None:
+    """Parse a PostgreSQL/MySQL URI or libpq key=value DSN into a canonical identity."""
+    text = dsn.strip()
+    if not text:
+        return None
+    if "://" in text:
+        parsed = urlsplit(text)
+        scheme = parsed.scheme.lower().split("+", 1)[0]
+        driver = scheme or (default_driver or "")
+        dbname = unquote(parsed.path.lstrip("/")) or None
+        port = str(parsed.port) if parsed.port is not None else None
+        query = dict(parse_qsl(parsed.query, keep_blank_values=False))
+        if dbname is None:
+            dbname = query.get("dbname") or query.get("database") or query.get("db")
+        if port is None:
+            port = query.get("port")
+        return _normalize_db_identity("mapping", driver, {"port": port, "dbname": dbname})
+
+    # Libpq keyword=value DSN (e.g. "host=localhost port=5432 dbname=app")
+    import shlex
+
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        return None
+    kv: dict[str, str] = {}
+    for token in tokens:
+        if "=" not in token:
+            return None
+        k, v = token.split("=", 1)
+        kv[k.lower()] = v
+    if not kv:
+        return None
+    relevant = {
+        "port": kv.get("port"),
+        "dbname": kv.get("dbname") or kv.get("database") or kv.get("db"),
+    }
+    return _normalize_db_identity("mapping", default_driver or "postgresql", relevant)
+
+
 def _normalize_db_identity(kind: str, *args: Any, **kwargs: Any) -> str | None:
     """Build a canonical database identity string, dispatching on ``kind``.
 
@@ -135,7 +192,18 @@ def _normalize_db_identity(kind: str, *args: Any, **kwargs: Any) -> str | None:
         # Unix/TCP endpoints can reach one server.  Omitting it conservatively
         # merges same-driver/port/database resources across distinct servers,
         # which may add paths but cannot hide a real dependency.
-        items = [(k, v) for k, v in sorted(mapping.items()) if k != "host" and v not in (None, "")]
+        canonical: dict[str, str] = {}
+        for k, v in mapping.items():
+            if k == "host":
+                continue
+            coerced = _coerce_scope_str(v)
+            if coerced is None:
+                continue
+            norm_key = "dbname" if k in ("db", "database", "dbname") else k
+            canonical.setdefault(norm_key, coerced)
+        if "dbname" in canonical and "port" not in canonical and driver_name in _DEFAULT_DRIVER_PORTS:
+            canonical["port"] = _DEFAULT_DRIVER_PORTS[driver_name]
+        items = sorted(canonical.items())
         return f"{driver_name}:{repr(items)}" if items else None
     if kind == "sqlite":
         database = kwargs.get("database") or (args[0] if args else None)
@@ -164,20 +232,65 @@ def _normalize_db_identity(kind: str, *args: Any, **kwargs: Any) -> str | None:
         dsn_params = getattr(info, "dsn_parameters", None)
         if isinstance(dsn_params, dict):
             relevant = {k: dsn_params.get(k) for k in ("host", "port", "dbname") if dsn_params.get(k)}
-            if (identity := _normalize_db_identity("mapping", "postgres", relevant)) is not None:
+            if (identity := _normalize_db_identity("mapping", "postgresql", relevant)) is not None:
                 return identity
-        dsn = getattr(conn, "dsn", None)
+        # asyncpg connections expose _params (with .database) and _addr ((host, port) or socket path).
+        asyncpg_params = getattr(conn, "_params", None)
+        if asyncpg_params is not None and hasattr(asyncpg_params, "database"):
+            addr = getattr(conn, "_addr", None)
+            apg_port: Any = None
+            if isinstance(addr, tuple) and len(addr) >= 2:
+                apg_port = addr[1]
+            elif isinstance(addr, str):
+                marker = ".s.PGSQL."
+                idx = addr.rfind(marker)
+                if idx >= 0:
+                    suffix = addr[idx + len(marker) :]
+                    if suffix.isdigit():
+                        apg_port = suffix
+            relevant = {"port": apg_port, "dbname": getattr(asyncpg_params, "database", None)}
+            if (identity := _normalize_db_identity("mapping", "postgresql", relevant)) is not None:
+                return identity
+        # Infer driver name for default-port canonicalization when available
+        from frontrun._schema import _detect_driver
+
+        try:
+            detected_driver = _detect_driver(conn)
+        except ValueError:
+            detected_driver = "dbapi"
+        if detected_driver == "dbapi" and getattr(info, "dbname", None):
+            detected_driver = "postgresql"
         relevant = {
             "host": getattr(conn, "host", None),
-            "port": getattr(conn, "port", None),
+            "port": getattr(conn, "port", None) or getattr(info, "port", None),
             "database": getattr(conn, "database", None),
             "db": getattr(conn, "db", None),
             "dbname": getattr(info, "dbname", None),
         }
-        if (identity := _normalize_db_identity("mapping", "dbapi", relevant)) is not None:
+        if (identity := _normalize_db_identity("mapping", detected_driver, relevant)) is not None:
             return identity
+        dsn = getattr(conn, "dsn", None)
         if isinstance(dsn, str) and dsn:
-            return f"dsn:{dsn}"
+            # Parse URI or libpq key=value DSN into canonical identity; if
+            # uncanonicalizable, return None (conservative merge) rather than
+            # a raw DSN string that could under-merge equivalent connections.
+            return _parse_dsn_identity(dsn, default_driver=detected_driver if detected_driver != "dbapi" else None)
+        if isinstance(conn, sqlite3.Connection):
+            # Recover the main database file path for unpatched sqlite3.Connection
+            # objects via C-level cursor (bypassing row_factory and any tracing).
+            try:
+                cur = sqlite3.Connection.cursor(conn)
+                try:
+                    cur.row_factory = None
+                    cur.execute("PRAGMA database_list")
+                    sqlite_path = next((p for _, name, p in cur if name == "main"), None)
+                finally:
+                    cur.close()
+            except sqlite3.Error:
+                sqlite_path = None
+            if sqlite_path:
+                return _normalize_db_identity("sqlite", sqlite_path)
+            return None
         path = getattr(conn, "filename", None)
         if isinstance(path, str) and path:
             return f"sqlite-path:{os.path.realpath(os.path.abspath(path))}"

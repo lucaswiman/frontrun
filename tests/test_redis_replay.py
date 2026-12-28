@@ -81,7 +81,7 @@ class TestRedisReplay:
         )
 
         # DPOR should detect the race.
-        assert not result.property_holds, "DPOR should detect the TOCTOU race"
+        assert result.property_holds is False, "DPOR should detect the TOCTOU race"
 
         # With scheduler-owned IO anchors, replay should deterministically
         # reproduce the same Redis GET/CHECK/SET interleaving every time.
@@ -133,7 +133,7 @@ class TestRedisReplay:
             deadlock_timeout=15.0,
         )
 
-        assert not result.property_holds, "DPOR failed to detect the RMW lost update"
+        assert result.property_holds is False, "DPOR failed to detect the RMW lost update"
         assert result.reproduction_successes >= 8, (
             f"replay reproduced only {result.reproduction_successes}/"
             f"{result.reproduction_attempts} — IO anchors with run-specific "
@@ -171,5 +171,5 @@ class TestRedisReplay:
             deadlock_timeout=15.0,
         )
 
-        assert not result.property_holds
+        assert result.property_holds is False
         assert result.reproduction_successes >= 8

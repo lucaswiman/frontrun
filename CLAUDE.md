@@ -7,7 +7,7 @@ Deterministic concurrency testing library. Four exploration approaches:
 - **Trace markers** — `# frontrun: name` comments + line-level `sys.settrace` (`frontrun/trace_markers.py`, async: `async_trace_markers.py`)
 - **Marker schedule exploration** — exhaustive interleaving at the marker level (also in `trace_markers.py`)
 - **Random bytecode exploration** — opcode-level fuzzing with Hypothesis (`frontrun/bytecode.py`, async: `async_shuffler.py`)
-- **Systematic DPOR** — Rust engine, vector clocks, wakeup tree (sync: `frontrun/_dpor_runtime/` subpackage; async: `frontrun/async_dpor.py`, still a single ~1.3 kLOC module). Pure helpers shared by both live in `frontrun/_dpor_core/` (`engine.py`, `invariants.py`, `concurrency.py`, `failures.py`, `row_locks.py`, `utils.py`) — in-progress unification layer.
+- **Systematic DPOR** — Rust engine, vector clocks, wakeup tree (sync: `frontrun/_dpor_runtime/` subpackage; async: `frontrun/async_dpor.py`, still a single ~1.3 kLOC module). Pure helpers shared by both live in `frontrun/_dpor_core/` (`clock_actor.py`, `clock_port.py`, `concurrency.py`, `engine.py`, `failures.py`, `invariants.py`, `row_locks.py`, `scheduling.py`, `utils.py`, `worker.py`) — in-progress unification layer.
 
 Unified entry point is `frontrun.explore(strategy=...)`, which dispatches through the `Strategy` / `AsyncStrategy` Protocol registries in `frontrun/_strategy.py`. C-level I/O interception is handled by the `LD_PRELOAD` library in `crates/io/`.
 
@@ -31,8 +31,8 @@ The full statement lives in `docs/design-principles.rst` (rendered in the Sphinx
 ## Project layout
 
 - `frontrun/` — Python package (pure Python + compiled `_dpor` extension)
-  - `_dpor_core/` — pure helpers shared by sync + async DPOR (`engine.py`, `invariants.py`, `concurrency.py`, `failures.py`, `row_locks.py`, `scheduling.py`, `utils.py`, `worker.py` — the `WorkerSet` port)
-  - `_dpor_runtime/` — sync DPOR internals (`explore.py`, `scheduler.py`, `runner.py`, `worker_set.py`, `replay.py`, `preload_bridge.py`)
+  - `_dpor_core/` — pure helpers shared by sync + async DPOR (`clock_actor.py`, `clock_port.py`, `concurrency.py`, `engine.py`, `failures.py`, `invariants.py`, `row_locks.py`, `scheduling.py`, `utils.py`, `worker.py` — the `WorkerSet` port)
+  - `_dpor_runtime/` — sync DPOR internals (`_shared.py`, `explore.py`, `scheduler.py`, `runner.py`, `replay.py`, `preload_bridge.py`)
     - `xproc/` — cross-process exploration (`frontrun.explore(execution="process")`): schedules separate Python OS processes (spawned via `multiprocessing`/`subprocess`) contending on shared SQL/Redis state. Each worker runs frontrun's SQL/Redis patching and coordinates over a socket. `protocol.py` (wire framing), `proxy.py` (worker-side `SchedulerProxy`), `coordinator.py` (exhaustive), `dpor_coordinator.py` (engine-driven via per-worker relay threads that reuse `DporScheduler`), `launch.py`/`worker_main.py` (spawn + bootstrap). Public API in `frontrun/cross_process.py`.
   - `_strategy.py` — `Strategy` / `AsyncStrategy` Protocols + adapter registries used by `frontrun.explore()`
   - `contrib/django/`, `contrib/sqlalchemy/` — framework-specific helpers (`_sync.py`, `_async.py`, `_shared.py`)
@@ -76,7 +76,7 @@ Always use `make test-<version>` to run tests. This builds the DPOR extension an
 
 Integration tests require additional packages and services:
 
-- `make build-integration-3.14` / `make build-integration-3.11` — install redis, requests, sqlalchemy, psycopg2-binary
+- `make build-integration-3.14` / `make build-integration-3.11` — install redis, sqlalchemy, django, psycopg2-binary, psycopg[binary], asyncpg, greenlet, flask, flask-caching
 - `make test-integration-3.14` — run integration tests only
 - Redis and Postgres are available but not running by default. Start them with:
   - `redis-server --daemonize yes`
@@ -92,15 +92,15 @@ Integration tests require additional packages and services:
 ## Conventions
 
 - Python >=3.11, line length 120
-- ruff (E, F, W, I, N, UP, A, C4, ISC, PIE, Q, LOG, PERF), pyright strict
+- ruff (E, F, W, I, N, UP, A, C4, ISC, PIE, Q, LOG, PERF, B, PLE, SLOT, INT, TID, EXE, ICN, YTT, FA, T10), pyright strict
 - Tests: pytest + hypothesis
 - Rust extensions: maturin (PyO3) for DPOR (`crates/dpor/`), cargo for LD_PRELOAD library (`crates/io/`)
 
 ## Gotchas
 
-- 3.14t and 3.15t (free-threaded) route opcode tracing through `sys.monitoring` rather than `sys.settrace` (CPython #118415). The choice is encapsulated in `_opcode_observer.py::start_opcode_trace`; callers don't pick. If you need a new tracer hook, extend the API there rather than reaching for `sys.*` directly.
+- Python 3.12+ (including free-threaded 3.14t and 3.15t) routes opcode tracing through `sys.monitoring` rather than `sys.settrace` (CPython #118415); Python 3.11 falls back to `sys.settrace`. The choice is encapsulated in `_opcode_observer.py::start_opcode_trace`; callers don't pick. If you need a new tracer hook, extend the API there rather than reaching for `sys.*` directly.
 - `_cooperative.py` is sync-only by design: asyncio is already cooperative, so async paths use stock primitives. Don't try to add an async mirror.
-- The async DPOR pipeline still lives in a single `async_dpor.py` instead of mirroring `_dpor_runtime/`. The shared `_dpor_core/` package is the staging area for pulling more out of both — currently holds engine construction, serializability-baseline computation, and race-failure formatting. The next slice (worker/scheduler abstraction) is not yet done.
+- The async DPOR pipeline still lives in a single `async_dpor.py` instead of mirroring `_dpor_runtime/`. The shared `_dpor_core/` package is the staging area for pulling more out of both — currently holds engine construction, serializability-baseline computation, clock port/actor, worker sets, row locks, and race-failure formatting. The remaining scheduler unification is not yet done.
 - When adding a new exploration approach, register it as a `Strategy` / `AsyncStrategy` adapter in `frontrun/_strategy.py` so `frontrun.explore(strategy=...)` picks it up — don't add another branch in `explore.py`.
 - The package exposes `explore_random` / `explore_async_random` lazily via `frontrun.__getattr__` (PEP 562) to avoid importing the bytecode shuffler at startup. Add new lazy attributes by extending `_LAZY_IMPORTS` in `frontrun/__init__.py`.
 - Benchmarks live under `benchmarks/` only — there is no top-level bench script.

@@ -11,19 +11,8 @@ use crate::vv::VersionVec;
 pub enum ThreadStatus {
     Disabled,
     Pending,
-    Yield,
     Active,
     Visited,
-    Blocked,
-}
-
-impl ThreadStatus {
-    pub fn is_runnable(self) -> bool {
-        matches!(
-            self,
-            ThreadStatus::Pending | ThreadStatus::Yield | ThreadStatus::Active
-        )
-    }
 }
 
 #[derive(Clone, Debug)]

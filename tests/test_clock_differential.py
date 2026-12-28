@@ -274,7 +274,7 @@ def test_canary_seeded_lost_update_is_found_with_evidence() -> None:
     """A known lost-update race must fail under virtual-clock DPOR with a
     replayable counterexample — the harness is measuring something real."""
     result = _explore_dpor(_SEEDED_RACE, "virtual")
-    assert not result.property_holds
+    assert result.property_holds is False
     assert not _certified_pass(result)
     _assert_failure_evidence(result, "canary", _SEEDED_RACE)
     assert result.reproduction_attempts == 3
@@ -334,9 +334,9 @@ def test_canary_autojump_narrowing_is_the_documented_semantics() -> None:
     result_virtual = _explore_dpor(sleep_gated, "virtual", reproduce=0)
     assert result_virtual.property_holds and _certified_pass(result_virtual)
     result_explored = _explore_dpor(sleep_gated, "explored", reproduce=0)
-    assert not result_explored.property_holds
+    assert result_explored.property_holds is False
     result_real = _explore_dpor(sleep_gated, "real", reproduce=0)
-    assert not result_real.property_holds
+    assert result_real.property_holds is False
 
 
 # ---------------------------------------------------------------------------
@@ -353,7 +353,7 @@ _WAIT_SET_GAP = ProgramSpec(
 
 def test_explored_clock_keeps_timeout_branch_of_satisfied_event_wait() -> None:
     result_explored = _explore_dpor(_WAIT_SET_GAP, "explored")
-    assert not result_explored.property_holds, (
+    assert result_explored.property_holds is False, (
         f"clock='explored' certified a pass after {result_explored.num_explored} execution(s) despite the "
         "reachable wait-timeout lost-update race (real-clock DPOR finds and reproduces it)"
     )

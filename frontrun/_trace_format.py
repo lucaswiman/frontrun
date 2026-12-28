@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import dis
 import linecache
-from dataclasses import dataclass, replace
+import os
+import weakref
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-from frontrun._cooperative import real_lock
+from frontrun._real_threading import lock as real_lock
 
 # ---------------------------------------------------------------------------
 # Data structures
@@ -57,6 +59,7 @@ class SourceLineEvent:
     obj_type_name: str | None = None
     call_chain: list[str] | None = None
     detail: str | None = None
+    opcodes: list[tuple[str, str | None]] = field(default_factory=list, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------
@@ -191,7 +194,6 @@ class TraceRecorder:
         op = instr.opname
         access_type: str | None = None
         attr_name: str | None = None
-        obj: Any = None
 
         if op == "LOAD_ATTR":
             access_type = "read"
@@ -218,17 +220,15 @@ class TraceRecorder:
             opcode=op,
             access_type=access_type,
             attr_name=attr_name,
-            obj=obj,
         )
 
 
 # Lightweight instruction cache (separate from DPOR's to avoid cross-module coupling).
 #
-# Keyed by the code object itself (not ``id(code)``).  Using the code object as
-# the dict key keeps a strong reference, which prevents the object from being
-# garbage-collected while cached.  This eliminates the stale-cache bug where a
-# GC'd code object's id was reused by a new one.
-_instr_cache: dict[Any, dict[int, dis.Instruction]] = {}
+# Keyed weakly by the code object itself so GC'd dynamic code objects are evicted
+# automatically instead of leaking memory, while live code objects cannot collide
+# on reused id() values.
+_instr_cache: weakref.WeakKeyDictionary[Any, dict[int, dis.Instruction]] = weakref.WeakKeyDictionary()
 
 
 def _get_instruction(code: Any, offset: int) -> dis.Instruction | None:
@@ -280,21 +280,29 @@ def deduplicate_to_source_lines(events: list[TraceEvent]) -> list[SourceLineEven
         ev_key = (ev.obj_type_name, ev.attr_name)
         same_key = ev_key == prev_key
 
+        ev_opcode: str | None = getattr(ev, "opcode", None)
+        ev_opcodes: list[tuple[str, str | None]] = (
+            [(ev_opcode, ev.attr_name)] if ev_opcode is not None else list(getattr(ev, "opcodes", ()))
+        )
+
         if same_line and same_key and result:
             last = result[-1]
             # Merge access types
             if last.access_type != ev.access_type and ev.access_type is not None:
                 if last.access_type is None:
                     last.access_type = ev.access_type
-                elif last.access_type == "read" and ev.access_type == "write":
+                elif last.access_type == "read" and ev.access_type in ("write", "read+write"):
                     last.access_type = "read+write"
-                elif last.access_type == "write" and ev.access_type == "read":
+                elif last.access_type == "write" and ev.access_type in ("read", "read+write"):
                     last.access_type = "read+write"
-            # Prefer more specific attr info
+            # Prefer more specific attr/detail info
             if ev.attr_name is not None and last.attr_name is None:
                 last.attr_name = ev.attr_name
             if ev.obj_type_name is not None and last.obj_type_name is None:
                 last.obj_type_name = ev.obj_type_name
+            if ev.detail is not None and last.detail is None:
+                last.detail = ev.detail
+            last.opcodes.extend(ev_opcodes)
         else:
             source_line = linecache.getline(ev.filename, ev.lineno).strip()
             result.append(
@@ -309,6 +317,7 @@ def deduplicate_to_source_lines(events: list[TraceEvent]) -> list[SourceLineEven
                     obj_type_name=ev.obj_type_name,
                     call_chain=ev.call_chain,
                     detail=ev.detail,
+                    opcodes=ev_opcodes,
                 )
             )
             prev_tid = ev.thread_id
@@ -343,13 +352,25 @@ def classify_conflict(events: list[SourceLineEvent]) -> ConflictInfo:
     if not events:
         return ConflictInfo(pattern="unknown", summary="No shared-state accesses recorded.")
 
-    # Track per-attribute access sequences across threads
-    # Group by (obj_type, attr_name), look for cross-thread read-before-write patterns
+    # Track per-attribute access sequences across threads.
+    # Expand merged "read+write" source-line events (such as ``x += 1``) into
+    # ordered read/write steps so two threads executing an augmented assign on
+    # the same line are recognized as a lost update rather than write-write.
     attr_accesses: dict[tuple[str | None, str], list[tuple[int, str]]] = {}
     io_attrs: set[tuple[str | None, str]] = set()
     for ev in events:
         key = (ev.obj_type_name, ev.attr_name or "(unknown)")
-        attr_accesses.setdefault(key, []).append((ev.thread_id, ev.access_type or "unknown"))
+        seq = attr_accesses.setdefault(key, [])
+        atype = ev.access_type or "unknown"
+        if atype == "read+write":
+            if ev.opcodes and ev.opcodes[0][0].startswith(("STORE", "DELETE")):
+                seq.append((ev.thread_id, "write"))
+                seq.append((ev.thread_id, "read"))
+            else:
+                seq.append((ev.thread_id, "read"))
+                seq.append((ev.thread_id, "write"))
+        else:
+            seq.append((ev.thread_id, atype))
         if ev.obj_type_name == "IO":
             io_attrs.add(key)
 
@@ -390,14 +411,15 @@ def classify_conflict(events: list[SourceLineEvent]) -> ConflictInfo:
                     writes_start = min(w_a, w_b)
                     if r_a < writes_start and r_b < writes_start:
                         if is_io:
-                            io_fallback = io_fallback or ConflictInfo(
-                                pattern="lost_update",
-                                summary=(
-                                    f"Lost update via database I/O: threads {t_a} and {t_b} "
-                                    f"both queried {attr_display} before either committed."
-                                ),
-                                attr_name=attr_name,
-                            )
+                            if io_fallback is None or io_fallback.pattern != "lost_update":
+                                io_fallback = ConflictInfo(
+                                    pattern="lost_update",
+                                    summary=(
+                                        f"Lost update via database I/O: threads {t_a} and {t_b} "
+                                        f"both queried {attr_display} before either committed."
+                                    ),
+                                    attr_name=attr_name,
+                                )
                         else:
                             return ConflictInfo(
                                 pattern="lost_update",
@@ -518,16 +540,24 @@ def _merge_consecutive(events: list[SourceLineEvent]) -> list[SourceLineEvent]:
     """
     if not events:
         return []
-    result: list[SourceLineEvent] = [replace(events[0])]
+    result: list[SourceLineEvent] = [replace(events[0], opcodes=list(events[0].opcodes))]
     for ev in events[1:]:
         prev = result[-1]
-        if ev.thread_id == prev.thread_id and ev.lineno == prev.lineno and ev.filename == prev.filename:
+        if (
+            ev.thread_id == prev.thread_id
+            and ev.lineno == prev.lineno
+            and ev.filename == prev.filename
+            and (ev.obj_type_name, ev.attr_name) == (prev.obj_type_name, prev.attr_name)
+        ):
             if ev.access_type in ("write", "read+write") and prev.access_type == "read":
                 prev.access_type = "read+write"
             elif ev.access_type in ("read", "read+write") and prev.access_type == "write":
                 prev.access_type = "read+write"
+            if ev.detail is not None and prev.detail is None:
+                prev.detail = ev.detail
+            prev.opcodes.extend(ev.opcodes)
         else:
-            result.append(replace(ev))
+            result.append(replace(ev, opcodes=list(ev.opcodes)))
     return result
 
 
@@ -603,11 +633,11 @@ def format_trace(
     # Filter and deduplicate
     shared = filter_to_shared_accesses(events)
     if not shared:
-        return _format_no_shared_accesses(events, num_explored=num_explored)
+        return _format_no_shared_accesses(num_explored=num_explored)
 
     lines = deduplicate_to_source_lines(shared)
     if not lines:
-        return _format_no_shared_accesses(events, num_explored=num_explored)
+        return _format_no_shared_accesses(num_explored=num_explored)
 
     conflict = classify_conflict(lines)
 
@@ -628,7 +658,7 @@ def format_trace(
 
     # Interleaved trace
     parts.append("")
-    max_thread_label = max(len(name) for name in thread_names)
+    max_thread_label = max((len(name) for name in thread_names), default=8)
 
     for item in condensed:
         if isinstance(item, CollapsedRun):
@@ -682,15 +712,9 @@ def format_trace(
 
         # Optional opcode detail
         if show_opcodes:
-            # Show the raw opcodes that contributed to this source line
-            matching = [
-                ev
-                for ev in shared
-                if ev.thread_id == line_ev.thread_id and ev.lineno == line_ev.lineno and ev.filename == line_ev.filename
-            ]
-            for ev in matching:
-                attr_detail = f" .{ev.attr_name}" if ev.attr_name else ""
-                parts.append(f"  {'':>{max_thread_label}} |   {ev.opcode}{attr_detail}")
+            for op_name, op_attr in line_ev.opcodes:
+                attr_detail = f" .{op_attr}" if op_attr else ""
+                parts.append(f"  {'':>{max_thread_label}} |   {op_name}{attr_detail}")
 
     # Invariant description
     if invariant_desc:
@@ -707,7 +731,7 @@ def format_trace(
     return "\n".join(parts)
 
 
-def _format_no_shared_accesses(events: list[TraceEvent], *, num_explored: int = 0) -> str:
+def _format_no_shared_accesses(*, num_explored: int = 0) -> str:
     """Fallback when no shared-state accesses were detected."""
     if num_explored > 0:
         return f"Race condition found after {num_explored} interleavings (no shared-state accesses recorded).\n"
@@ -716,7 +740,4 @@ def _format_no_shared_accesses(events: list[TraceEvent], *, num_explored: int = 
 
 def _short_filename(path: str) -> str:
     """Convert an absolute path to a short display name."""
-    import os
-
-    basename = os.path.basename(path)
-    return basename
+    return os.path.basename(path)

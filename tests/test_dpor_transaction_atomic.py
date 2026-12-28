@@ -85,7 +85,7 @@ class TestDporSchedulesInsideTransactions:
             preemption_bound=2,
         )
 
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             "DPOR should find the lost-update race on shared Python state "
             "inside transaction.atomic(), but it reported the property holds. "
             "This means DPOR is still skipping all scheduling inside explicit "
@@ -141,7 +141,7 @@ class TestDporSchedulesInsideTransactions:
         )
 
         # Both threads could see count=0 if interleaved between len() and append()
-        assert not result.property_holds, (
+        assert result.property_holds is False, (
             "DPOR should find the race where both threads see len(items)==0 "
             "inside their transactions. If this fails, DPOR is still skipping "
             "scheduling inside explicit transactions."
@@ -199,7 +199,7 @@ class TestDporTransactionReproduction:
             preemption_bound=2,
         )
 
-        if not result.property_holds:
+        if result.property_holds is False:
             assert result.reproduction_successes > 0, (
                 f"DPOR found the race but reproduction failed: "
                 f"{result.reproduction_successes}/{result.reproduction_attempts}. "

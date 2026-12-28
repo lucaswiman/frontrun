@@ -36,11 +36,26 @@ except ImportError:
 import frontrun
 
 pytestmark = pytest.mark.integration
+from urllib.parse import unquote, urlparse
+
 from frontrun.common import Schedule, Step
 from frontrun.trace_markers import TraceExecutor
 
 _DB_NAME = os.environ.get("FRONTRUN_TEST_DB", "frontrun_test")
 _DB_URL = os.environ.get("DATABASE_URL", f"postgresql:///{_DB_NAME}")
+
+
+def _require_safe_test_db(db_url: str) -> None:
+    """Refuse to drop/recreate tables unless targeting a dedicated test database."""
+    if os.environ.get("FRONTRUN_ALLOW_DESTRUCTIVE_DB") == "1":
+        return
+    db_name = unquote(urlparse(db_url).path.lstrip("/")) or _DB_NAME
+    if "test" in db_name.lower():
+        return
+    raise RuntimeError(
+        f"Refusing to DROP tables in database {db_name!r} (from DATABASE_URL): point DATABASE_URL at "
+        "a dedicated test database containing 'test' in its name, or set FRONTRUN_ALLOW_DESTRUCTIVE_DB=1."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +92,7 @@ def engine():
             conn.exec_driver_sql("SELECT 1")
     except Exception:
         pytest.skip(f"Postgres not available at {_DB_URL}")
+    _require_safe_test_db(_DB_URL)
     Base.metadata.drop_all(eng)
     Base.metadata.create_all(eng)
     with Session(eng) as session:
@@ -195,7 +211,7 @@ class TestOrmBytecodeExploration:
             timeout_per_run=60.0,
             reproduce_on_failure=5,
         )
-        assert not result.property_holds, "Bytecode exploration should find the lost update"
+        assert result.property_holds is False, "Bytecode exploration should find the lost update"
 
 
 # ---------------------------------------------------------------------------
@@ -233,7 +249,7 @@ class TestOrmDpor:
             detect_io=True,
             deadlock_timeout=15.0,
         )
-        assert not result.property_holds, "DPOR should find the lost update"
+        assert result.property_holds is False, "DPOR should find the lost update"
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +317,7 @@ class TestOrmRowLockDeadlock:
         )
         engine.dispose()
 
-        assert not result.property_holds, "DPOR should detect the row-lock deadlock as an invariant violation"
+        assert result.property_holds is False, "DPOR should detect the row-lock deadlock as an invariant violation"
         assert result.explanation is not None
         assert "deadlock" in result.explanation.lower(), result.explanation
 
