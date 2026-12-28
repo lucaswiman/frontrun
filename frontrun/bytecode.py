@@ -47,10 +47,10 @@ from typing import Any, TypeVar
 
 from frontrun._certificate import PassEvidence, certify_pass
 from frontrun._cooperative import (
+    SchedulerCondition,
     clear_context,
     flush_pending_raw_lock_ops,
     patch_locks,
-    real_condition,
     real_lock,
     set_context,
     unpatch_locks,
@@ -74,6 +74,7 @@ from frontrun._opcode_observer import (
     ShadowStack,
     install_thread_opcode_trace,
     intercept_raw_lock_for_random,
+    random_shadow_limit,
     start_opcode_trace,
     stop_opcode_trace,
     uninstall_thread_opcode_trace,
@@ -174,8 +175,7 @@ class OpcodeScheduler:
         self._extend_rng = random.Random(hash(tuple(schedule)) & 0xFFFFFFFF)
         self._index = 0
         self._lock = real_lock()
-        self._condition = real_condition(self._lock)
-        self._condition._frontrun_internal = True  # type: ignore[attr-defined]
+        self._condition = SchedulerCondition(self._lock)
         # Shared virtual-clock protocol.  Random exploration has no DPOR engine,
         # so the block/unblock/sync callbacks default to no-ops; the port still
         # owns the single DeadlineCoordinator and the blocking-spin flags.
@@ -591,13 +591,16 @@ class BytecodeShuffler:
         only constructs the trace callback; per-thread activation happens
         in :meth:`_thread_runtime` via ``install_thread_opcode_trace``.
 
-        Uses the OPTIMIZER tool ID slot (DPOR uses PROFILER) and skips
-        PY_RETURN registration since BytecodeShuffler does not maintain a
-        shadow stack.
+        Uses the OPTIMIZER tool ID slot (DPOR uses PROFILER). Only the
+        portions of frames that can feed native calls need a shadow stack.
         """
         scheduler = self.scheduler
         recorder = scheduler.trace_recorder
         from frontrun._cooperative import _scheduler_tls
+
+        # Keep a single immutable snapshot. Different managed threads may
+        # switch frames between reading this cache and using its contents.
+        last: tuple[Any, int] = (None, -1)
 
         def _get_tid() -> int | None:
             tid = getattr(_scheduler_tls, "thread_id", None)
@@ -611,11 +614,17 @@ class BytecodeShuffler:
             return tid  # type: ignore[no-any-return]
 
         def _on_opcode(code: Any, offset: int, frame: Any, tid: int) -> bool:
+            nonlocal last
             if scheduler._clock_diagnostics:
                 warn_if_captured_time_reference(frame)
             scheduler.wait_for_turn(tid)
-            shadow = self.get_shadow_stack(id(frame))
-            intercept_raw_lock_for_random(code, offset, frame, shadow)
+            cached_code, limit = last
+            if code is not cached_code:
+                limit = random_shadow_limit(code)
+                last = (code, limit)
+            if offset <= limit:
+                shadow = self.get_shadow_stack(id(frame))
+                intercept_raw_lock_for_random(code, offset, frame, shadow)
             if recorder is not None:
                 recorder.record_from_opcode(tid, frame)
             # Signal "yielded" so make_settrace_callback applies the CPython

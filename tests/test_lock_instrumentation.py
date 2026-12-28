@@ -86,3 +86,44 @@ def test_random_does_not_walk_shadow_stack_in_simple_loop(worker, monkeypatch):
     assert s.value == (100 if worker is increment else 5)
     # range(...) in the prologue still needs checking, as globals can alias locks.
     assert calls < 20
+
+
+def test_random_still_intercepts_native_aliases_in_loops():
+    import frontrun
+
+    def worker(s):
+        take = s.lock.acquire
+        for _ in range(3):
+            take(timeout=0.01)
+            s.lock.release()
+
+    result = frontrun.explore(
+        CounterState, [worker], lambda s: True, strategy="random", detect_io=False, max_attempts=1
+    )
+    assert result.property_holds is None
+    assert "timed acquisition" in result.inconclusive_reason
+
+
+def test_random_preserves_unrelated_star_calls():
+    def worker(s):
+        s.lock.acquire()
+        try:
+            s.value = sum(*([1, 2, 3],))
+        finally:
+            s.lock.release()
+
+    s = run_with_schedule([0] * 500, CounterState, [worker], detect_io=False)
+    assert s.value == 6
+    assert not s.lock.locked()
+
+
+def test_equal_bytecode_from_different_files_keeps_its_source():
+    import types
+
+    def relocated(filename):
+        return types.FunctionType(explicit.__code__.replace(co_filename=filename), globals())
+
+    first = adapt_lock_calls(relocated("one.py"))
+    second = adapt_lock_calls(relocated("two.py"))
+    assert first.__code__.co_filename == "one.py"
+    assert second.__code__.co_filename == "two.py"

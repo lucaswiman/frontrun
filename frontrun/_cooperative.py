@@ -83,6 +83,19 @@ _ORIG_COND_WAIT_FOR = real_condition.wait_for
 _ORIG_COND_NOTIFY = real_condition.notify
 _ORIG_COND_NOTIFY_ALL = real_condition.notify_all
 
+
+class SchedulerCondition(real_condition):
+    """Internal conditions always use the original operations, even under the CLI."""
+
+    _frontrun_internal = True
+    __enter__ = _ORIG_COND_ENTER
+    __exit__ = _ORIG_COND_EXIT
+    wait = _ORIG_COND_WAIT
+    wait_for = _ORIG_COND_WAIT_FOR
+    notify = _ORIG_COND_NOTIFY
+    notify_all = _ORIG_COND_NOTIFY_ALL
+
+
 _ORIG_QUEUE_GET = real_queue.get
 _ORIG_QUEUE_PUT = real_queue.put
 _ORIG_QUEUE_QSIZE = real_queue.qsize
@@ -116,6 +129,10 @@ def get_context() -> tuple[Any, int] | None:
 
 def set_context(scheduler: Any, thread_id: int) -> None:
     """Store the active scheduler and thread id in TLS."""
+    # A missing attribute on threading.local takes the exception path on
+    # every opcode until the first handoff. Preserve any pending outer turn.
+    if not hasattr(_scheduler_tls, "_pending_raw_lock_ops"):
+        _scheduler_tls._pending_raw_lock_ops = None
     _scheduler_tls.scheduler = scheduler
     _scheduler_tls.thread_id = thread_id
 
@@ -3171,6 +3188,15 @@ _BRIDGES_LOCK = real_rlock()
 def _bridge_for(source: Any, factory: Callable[[Any], _Bridge], *, create: bool) -> _Bridge | None:
     """Share a bridge with unmanaged callers and keep it alive across worker turns."""
     key = id(source)
+    ctx = get_context() if create else None
+    if ctx is not None:
+        # A retained bridge owns its source, so a hit cannot be a recycled
+        # id. Only the first lookup needs the global weak registry and lock.
+        retained = getattr(ctx[0], "_sync_bridges", None)
+        if retained is not None:
+            existing = retained.get(key)
+            if existing is not None:
+                return existing
     with _BRIDGES_LOCK:
         bridge = _BRIDGES.get(key)
         if not create:
@@ -3178,7 +3204,6 @@ def _bridge_for(source: Any, factory: Callable[[Any], _Bridge], *, create: bool)
         if bridge is None:
             bridge = factory(source)
             _BRIDGES[key] = bridge
-        ctx = get_context()
         if ctx is not None:
             # A runner owns its bridges for one execution, even if the CLI
             # keeps stdlib patching installed for the entire pytest session.
