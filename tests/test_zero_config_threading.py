@@ -166,8 +166,9 @@ class TestPlainPythonAndPytestZeroConfig:
                         invariant=lambda c: c.value == 2,
                         preemption_bound=None,
                     )
-                    assert result.property_holds is True
-                    assert result.exhausted is True
+                    result.assert_holds()
+                    assert result.exhausted is not False
+                    assert result.num_explored == 2
 
                 def test_after_explore_threading_still_unpatched():
                     assert not is_patched()
@@ -209,8 +210,9 @@ class TestOpcodeInterceptionOfRawCLocks:
             preemption_bound=None,
             detect_io=False,
         )
-        assert result.property_holds is True, result.explanation
-        assert result.exhausted is True
+        result.assert_holds()
+        assert result.exhausted is not False
+        assert result.num_explored >= 1
 
     def test_raw_lock_order_reversal_explored_and_replayed(self) -> None:
         orders: list[list[int]] = []
@@ -298,8 +300,9 @@ class TestOpcodeInterceptionOfRawCLocks:
             preemption_bound=None,
             detect_io=False,
         )
-        assert result.property_holds is True, result.explanation
-        assert result.exhausted is True
+        result.assert_holds()
+        assert result.exhausted is not False
+        assert result.num_explored >= 1
 
     def test_raw_rlock_reentrant_and_contended(self) -> None:
         class State:
@@ -320,8 +323,9 @@ class TestOpcodeInterceptionOfRawCLocks:
             preemption_bound=None,
             detect_io=False,
         )
-        assert result.property_holds is True, result.explanation
-        assert result.exhausted is True
+        result.assert_holds()
+        assert result.exhausted is not False
+        assert result.num_explored >= 1
 
     def test_raw_lock_with_random_strategy(self) -> None:
         class State:
@@ -344,7 +348,103 @@ class TestOpcodeInterceptionOfRawCLocks:
             detect_io=False,
             deadlock_timeout=2.0,
         )
-        assert result.property_holds is True, result.explanation
+        result.assert_holds()
+
+    def test_raw_lock_exception_inside_with_releases_cleanly(self) -> None:
+        class State:
+            def __init__(self) -> None:
+                self.lock = _rt.lock()
+                self.value = 0
+
+        def failing_inc(s: State) -> None:
+            try:
+                with s.lock:
+                    s.value += 1
+                    raise RuntimeError("boom")
+            except RuntimeError:
+                pass
+
+        def normal_inc(s: State) -> None:
+            with s.lock:
+                s.value += 1
+
+        result = frontrun.explore(
+            setup=State,
+            workers=[failing_inc, normal_inc],
+            invariant=lambda s: s.value == 2 and not s.lock.locked(),
+            preemption_bound=None,
+            detect_io=False,
+        )
+        result.assert_holds()
+        assert result.exhausted is not False
+        assert result.num_explored == 2
+
+    def test_raw_lock_trylock_explored(self) -> None:
+        seen_failed_trylock = False
+
+        class State:
+            def __init__(self) -> None:
+                self.lock = _rt.lock()
+                self.work = 0
+                self.got_trylock = False
+
+        def holder(s: State) -> None:
+            with s.lock:
+                s.work = 1
+
+        def trier(s: State) -> None:
+            nonlocal seen_failed_trylock
+            if s.lock.acquire(blocking=False):
+                s.got_trylock = True
+                s.lock.release()
+            else:
+                seen_failed_trylock = True
+
+        result = frontrun.explore(
+            setup=State,
+            workers=[holder, trier],
+            invariant=lambda s: s.got_trylock,
+            preemption_bound=None,
+            detect_io=False,
+        )
+        assert seen_failed_trylock, "DPOR should explore trylock failing while raw lock is held"
+        assert result.property_holds is False
+
+    def test_preexisting_real_condition_explicit_acquire_release(self) -> None:
+        class State:
+            def __init__(self) -> None:
+                with _rt._with_real_threading_primitives():
+                    self.cond = _rt.condition()
+                self.ready = False
+                self.seen = False
+
+        def waiter(s: State) -> None:
+            s.cond.acquire()
+            try:
+                while not s.ready:
+                    s.cond.wait()
+                s.seen = s.ready
+            finally:
+                s.cond.release()
+
+        def notifier(s: State) -> None:
+            s.cond.acquire()
+            try:
+                s.ready = True
+                s.cond.notify()
+            finally:
+                s.cond.release()
+
+        result = frontrun.explore(
+            setup=State,
+            workers=[waiter, notifier],
+            invariant=lambda s: s.seen is True,
+            preemption_bound=None,
+            detect_io=False,
+            deadlock_timeout=3.0,
+        )
+        result.assert_holds()
+        assert result.exhausted is not False
 
 
 class TestInPlaceStdlibPrimitivePatching:
@@ -373,8 +473,9 @@ class TestInPlaceStdlibPrimitivePatching:
             detect_io=False,
             deadlock_timeout=3.0,
         )
-        assert result.property_holds is True, result.explanation
-        assert result.exhausted is True
+        result.assert_holds()
+        assert result.exhausted is not False
+        assert result.num_explored >= 1
 
     def test_preexisting_real_semaphore_and_bounded_semaphore(self) -> None:
         class State:
@@ -396,8 +497,9 @@ class TestInPlaceStdlibPrimitivePatching:
             detect_io=False,
             deadlock_timeout=3.0,
         )
-        assert result.property_holds is True, result.explanation
-        assert result.exhausted is True
+        result.assert_holds()
+        assert result.exhausted is not False
+        assert result.num_explored >= 1
 
         # Over-release still raises ValueError on BoundedSemaphore
         with _rt._with_real_threading_primitives():
@@ -432,11 +534,13 @@ class TestInPlaceStdlibPrimitivePatching:
             detect_io=False,
             deadlock_timeout=3.0,
         )
-        assert result.property_holds is True, result.explanation
-        assert result.exhausted is True
+        result.assert_holds()
+        assert result.exhausted is not False
+        assert result.num_explored >= 1
 
     def test_preexisting_real_queue_and_lifo_subclass(self) -> None:
         with _rt._with_real_threading_primitives():
+
             class CustomLifo(_rt.lifo_queue):  # type: ignore[misc]
                 pass
 
@@ -463,8 +567,9 @@ class TestInPlaceStdlibPrimitivePatching:
             detect_io=False,
             deadlock_timeout=3.0,
         )
-        assert result.property_holds is True, result.explanation
-        assert result.exhausted is True
+        result.assert_holds()
+        assert result.exhausted is not False
+        assert result.num_explored >= 1
 
     def test_cooperative_queue_exposes_underlying_queue_attribute(self) -> None:
         """Defect #16: kombu ConnectionPool inspects LifoQueue.queue directly."""

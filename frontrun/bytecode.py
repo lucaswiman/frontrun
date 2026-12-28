@@ -47,6 +47,7 @@ from typing import Any, TypeVar
 from frontrun._certificate import PassEvidence, certify_pass
 from frontrun._cooperative import (
     clear_context,
+    flush_pending_raw_lock_ops,
     patch_locks,
     real_condition,
     real_lock,
@@ -68,10 +69,13 @@ from frontrun._io_detection import (
 )
 from frontrun._opcode_observer import (
     OpcodeTraceHandle,
+    ShadowStack,
     install_thread_opcode_trace,
+    intercept_raw_lock_for_random,
     start_opcode_trace,
     stop_opcode_trace,
     uninstall_thread_opcode_trace,
+    unwind_shadow_stack_for_exception,
 )
 from frontrun._random_schedules import (
     burst_round,
@@ -91,7 +95,7 @@ from frontrun._virtual_clock import (
     clock_scope,
     warn_if_captured_time_reference,
 )
-from frontrun.cli import require_active as _require_frontrun_env
+from frontrun.cli import warn_if_unpatched_env as _warn_if_unpatched_env
 from frontrun.common import (
     InterleavingResult,
     _call_sync_setup,
@@ -169,6 +173,7 @@ class OpcodeScheduler:
         self._index = 0
         self._lock = real_lock()
         self._condition = real_condition(self._lock)
+        self._condition._frontrun_internal = True  # type: ignore[attr-defined]
         # Shared virtual-clock protocol.  Random exploration has no DPOR engine,
         # so the block/unblock/sync callbacks default to no-ops; the port still
         # owns the single DeadlineCoordinator and the blocking-spin flags.
@@ -546,6 +551,22 @@ class BytecodeShuffler:
         self.errors: dict[int, BaseException] = {}
         self.worker_originated_errors: dict[int, BaseException] = {}
         self._opcode_handle: OpcodeTraceHandle | None = None
+        self._shadow_stacks: dict[int, ShadowStack] = {}
+        self._shadow_stacks_lock = real_lock()
+
+    def get_shadow_stack(self, frame_id: int) -> ShadowStack:
+        stack = self._shadow_stacks.get(frame_id)
+        if stack is None:
+            with self._shadow_stacks_lock:
+                stack = self._shadow_stacks.get(frame_id)
+                if stack is None:
+                    stack = ShadowStack()
+                    self._shadow_stacks[frame_id] = stack
+        return stack
+
+    def remove_shadow_stack(self, frame_id: int) -> None:
+        with self._shadow_stacks_lock:
+            self._shadow_stacks.pop(frame_id, None)
 
     def patch_scope(self, *, patch_sleep: bool = True):
         # The time.* patch is owned by the caller's clock_scope, held once
@@ -591,6 +612,8 @@ class BytecodeShuffler:
             if scheduler._clock_diagnostics:
                 warn_if_captured_time_reference(frame)
             scheduler.wait_for_turn(tid)
+            shadow = self.get_shadow_stack(id(frame))
+            intercept_raw_lock_for_random(code, offset, frame, shadow)
             if recorder is not None:
                 recorder.record_from_opcode(tid, frame)
             # Signal "yielded" so make_settrace_callback applies the CPython
@@ -603,13 +626,18 @@ class BytecodeShuffler:
             # the settrace path; 3.12+ monitoring ignores this return value).
             return True
 
+        def _on_exception_handled(code: Any, offset: int, frame: Any, _tid: int) -> None:
+            unwind_shadow_stack_for_exception(code, offset, frame, self)
+
         self._opcode_handle = start_opcode_trace(
             get_thread_id=_get_tid,
             on_opcode=_on_opcode,
+            remove_shadow_stack=self.remove_shadow_stack,
+            on_exception_handled=_on_exception_handled,
             is_active=lambda: not (scheduler._finished or scheduler._error),
             tool_name="frontrun-bytecode",
             tool_kind="optimizer",
-            monitor_returns=False,
+            monitor_returns=True,
         )
 
     def _stop_opcode_trace(self) -> None:
@@ -677,6 +705,7 @@ class BytecodeShuffler:
         finally:
             if handle is not None:
                 uninstall_thread_opcode_trace(handle)
+            flush_pending_raw_lock_ops()
             self._teardown_io_reporter()
             set_dpor_scheduler(None)
             set_dpor_thread_id(None)
@@ -909,10 +938,12 @@ def explore_random(
 
     .. note::
 
-       When running under **pytest**, this function requires the
-       ``frontrun`` CLI wrapper (``frontrun pytest ...``) or the
-       ``--frontrun-patch-locks`` flag.  Without it, the test is
-       automatically skipped.
+       Pure-Python threading tests work directly under plain ``python`` or
+       ``pytest`` via scoped stdlib patching and opcode-level interception of
+       raw C locks.  When running without the ``frontrun`` CLI wrapper or
+       ``--frontrun-patch-locks``, frontrun emits a compatibility warning
+       recommending ``pytest --frontrun-patch-locks`` or ``frontrun pytest ...``
+       for pre-imported libraries and C-level I/O interception.
 
     Generates random opcode-level schedules and tests whether the invariant
     holds under each one. If a violation is found, returns immediately with
@@ -973,7 +1004,7 @@ def explore_random(
         field reports how many distinct execution orderings were observed,
         providing a lower bound on exploration coverage.
     """
-    _require_frontrun_env("explore_random")
+    _warn_if_unpatched_env("explore_random")
     clock_config = validate_random_exploration_params(
         max_attempts=max_attempts,
         total_timeout=total_timeout,

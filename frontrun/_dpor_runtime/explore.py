@@ -16,7 +16,7 @@ from frontrun._virtual_clock import ClockConfig, ClockMode, clock_scope
 from frontrun.common import _call_sync_setup, _reject_deferred_sync_result
 
 from ._shared import *
-from ._shared import _require_frontrun_env
+from ._shared import _warn_if_unpatched_env
 from .preload_bridge import _PreloadBridge
 from .replay import _reproduce_dpor_counterexample_with_status
 from .runner import DporBytecodeRunner
@@ -159,12 +159,14 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
 
     .. note::
 
-       When running under **pytest**, this function requires the
-       ``frontrun`` CLI wrapper (``frontrun pytest ...``) or the
-       ``--frontrun-patch-locks`` flag.  Without it, the test is
-       automatically skipped.
+       Pure-Python threading tests work directly under plain ``python`` or
+       ``pytest`` via scoped stdlib patching and opcode-level interception of
+       raw C locks.  When running without the ``frontrun`` CLI wrapper or
+       ``--frontrun-patch-locks``, frontrun emits a compatibility warning
+       recommending ``pytest --frontrun-patch-locks`` or ``frontrun pytest ...``
+       for pre-imported libraries and C-level I/O interception.
     """
-    _require_frontrun_env("frontrun.explore")
+    _warn_if_unpatched_env("frontrun.explore")
     clock_config = ClockConfig(mode=clock, diagnostics=clock_diagnostics).validate(
         patch_sleep=patch_sleep,
         serializable_invariant=serializable_invariant,

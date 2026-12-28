@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
+from frontrun._cooperative import flush_pending_raw_lock_ops as _flush_pending_raw_lock_ops
 from frontrun._cooperative import patch_sleep as _patch_sleep
 from frontrun._dpor_core import event_wake_sync_id as _event_wake_sync_id
 from frontrun._dpor_core.utils import stable_str_key as _stable_str_key
@@ -204,8 +205,9 @@ class DporBytecodeRunner:
             # DPOR executions (each execution creates fresh state via setup(),
             # so raw id() values change).  This is the same mechanism used for
             # shared-object access tracking.
-            stable_lock_id = scheduler._stable_ids.get(lock_obj)
-            _register_lock_in_reverse_map(stable_lock_id, lock_obj)
+            id_target = getattr(lock_obj, "_stable_id_target", lock_obj)
+            stable_lock_id = scheduler._stable_ids.get(id_target)
+            _register_lock_in_reverse_map(stable_lock_id, id_target)
 
             # Set reentrancy guard so that GC-triggered __del__ chains
             # (e.g., redis.Redis.__del__) that acquire cooperative locks
@@ -543,6 +545,7 @@ class DporBytecodeRunner:
 
     def _teardown_dpor_tls(self) -> None:
         """Clean up both shared and DPOR-specific TLS."""
+        _flush_pending_raw_lock_ops()
         _tid = getattr(_dpor_tls, "thread_id", None)
         _native_tid = threading.get_native_id()
 

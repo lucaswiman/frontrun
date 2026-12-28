@@ -12,18 +12,24 @@ Register via the ``pytest11`` entry point.  Two key behaviors:
    without the CLI wrapper, patching is **off** unless explicitly
    requested with ``--frontrun-patch-locks``.
 
-2. **Skip guard** — ``frontrun.explore`` and related entry points
-   raise ``pytest.skip`` when called outside the ``frontrun`` CLI
-   environment.  This prevents confusing failures when tests are run
-   without the required monkey-patching and LD_PRELOAD setup.
+2. **Compatibility warning** — ``frontrun.explore`` and
+   ``frontrun.explore_random`` work directly under plain ``pytest`` via
+   scoped stdlib method patching and opcode-level interception of raw C
+   locks, emitting a ``UserWarning`` recommending ``pytest --frontrun-patch-locks``
+   or ``frontrun pytest`` for pre-imported libraries and C-level I/O.
+   Patching remains **off** by default under plain ``pytest`` so unrelated
+   tests are never affected.
 
 Usage::
 
-    # Preferred: run pytest through the frontrun CLI
-    frontrun pytest -vv tests/
+    # Zero-config for pure-Python threading tests
+    pytest -vv tests/
 
-    # Or explicitly enable patching without the CLI wrapper
+    # Full compatibility with pre-imported libraries (no LD_PRELOAD)
     pytest --frontrun-patch-locks
+
+    # Full compatibility including C-level I/O interception (LD_PRELOAD)
+    frontrun pytest -vv tests/
 """
 
 from __future__ import annotations

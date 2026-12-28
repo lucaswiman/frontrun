@@ -29,8 +29,16 @@ from collections.abc import Callable
 from itertools import chain, dropwhile, islice
 from typing import Any, Literal
 
+from frontrun._cooperative import (
+    _RAW_LOCK_TYPES,
+    _scheduler_tls,
+    flush_pending_raw_lock_ops,
+    intercept_raw_lock_acquire,
+    queue_raw_lock_release,
+    real_lock,
+    report_raw_lock_locked,
+)
 from frontrun._cooperative import CooperativeLock as _CooperativeLock
-from frontrun._cooperative import real_lock
 from frontrun._tracing import is_cmdline_user_code as _is_cmdline_user_code
 from frontrun._tracing import is_dynamic_code as _is_dynamic_code
 from frontrun._tracing import should_trace_file as _should_trace_file
@@ -58,6 +66,7 @@ __all__ = [
     "get_object_key_reverse_map",
     "install_thread_line_trace",
     "install_thread_opcode_trace",
+    "intercept_raw_lock_for_random",
     "make_monitoring_callbacks",
     "make_settrace_callback",
     "process_opcode_with_coarsening",
@@ -317,8 +326,10 @@ _IO_WRAPPER_TYPES: tuple[type, ...] = (
 _io_client_types: list[type] = [
     # socket objects: per-connection, tracked by I/O detection layer
     __import__("socket").socket,
-    # Cooperative lock: tracked by report_sync, not Python attributes
+    # Cooperative and raw C locks: tracked by report_sync / raw lock interception,
+    # not Python attribute/C-method writes.
     _CooperativeLock,
+    *_RAW_LOCK_TYPES,
 ]
 try:
     import redis as _redis_module  # type: ignore[import-untyped]
@@ -1486,6 +1497,18 @@ def _process_opcode(
             shadow.push(None)
         shadow.push(None)
 
+    elif op == "BEFORE_WITH":
+        cm = shadow.pop()
+        if cm is not None:
+            try:
+                exit_fn = _safe_getattr(cm, "__exit__")
+            except Exception:
+                exit_fn = None
+            shadow.push(exit_fn)
+        else:
+            shadow.push(None)
+        shadow.push(None)
+
     # === Subscript access ===
 
     elif op == "BINARY_SUBSCR":
@@ -2206,6 +2229,286 @@ def teardown_opcode_monitoring(tool_id: int | None) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Raw C lock opcode detection (for unpatched _thread.lock / _thread.RLock)
+# ---------------------------------------------------------------------------
+
+_RAW_LOCK_SPECIAL_OPS = frozenset({"BEFORE_WITH", "WITH_EXCEPT_START"})
+
+
+def _parse_raw_lock_acquire_args(
+    shadow: ShadowStack,
+    opname: str,
+    arg: int,
+    *,
+    pos_offset: int = 0,
+) -> tuple[bool, float]:
+    """Extract ``(blocking, timeout)`` for ``raw_lock.acquire(...)`` from the shadow stack."""
+    stack = shadow.stack
+    slen = len(stack)
+    _, arg_top_offset, eff_argc = _call_stack_layout(opname, arg, slen)
+    pos_args: list[Any] = []
+    kw_args: dict[str, Any] = {}
+
+    if opname == "CALL":
+        for idx in range(eff_argc):
+            depth = eff_argc - idx + arg_top_offset
+            pos_args.append(stack[-depth] if arg_top_offset < depth <= slen else None)
+    elif opname == "CALL_KW":
+        kwnames: tuple[Any, ...] = stack[-1] if slen >= 1 and isinstance(stack[-1], tuple) else ()
+        n_kw = len(kwnames)
+        n_pos = max(0, eff_argc - n_kw)
+        for idx in range(n_pos):
+            depth = eff_argc - idx + arg_top_offset
+            pos_args.append(stack[-depth] if arg_top_offset < depth <= slen else None)
+        for k_i, kname in enumerate(kwnames):
+            depth = eff_argc - (n_pos + k_i) + arg_top_offset
+            if isinstance(kname, str) and arg_top_offset < depth <= slen:
+                kw_args[kname] = stack[-depth]
+    elif opname == "CALL_FUNCTION_EX":
+        star = stack[-arg_top_offset] if 0 < arg_top_offset <= slen else None
+        if isinstance(star, (tuple, list)):
+            pos_args = list(star)
+        if arg_top_offset >= 2 and slen >= 1 and isinstance(stack[-1], dict):
+            kw_args = {k: v for k, v in stack[-1].items() if isinstance(k, str)}
+
+    if pos_offset > 0:
+        pos_args = pos_args[pos_offset:]
+
+    blocking_val: Any = True
+    timeout_val: Any = -1.0
+    if len(pos_args) >= 1 and pos_args[0] is not None:
+        blocking_val = pos_args[0]
+    if len(pos_args) >= 2 and pos_args[1] is not None:
+        timeout_val = pos_args[1]
+    if "blocking" in kw_args and kw_args["blocking"] is not None:
+        blocking_val = kw_args["blocking"]
+    if "timeout" in kw_args and kw_args["timeout"] is not None:
+        timeout_val = kw_args["timeout"]
+    return blocking_val, timeout_val
+
+
+def _detect_raw_lock_op(opname: str, arg: int, shadow: ShadowStack) -> tuple[Any, str, Any, Any] | None:
+    """Return ``(raw_lock, op_kind, blocking, timeout)`` if this opcode targets a raw C lock."""
+    if opname == "BEFORE_WITH":
+        cm = shadow.peek(0)
+        if type(cm) in _RAW_LOCK_TYPES:
+            return cm, "acquire", True, -1.0
+        return None
+
+    if opname == "WITH_EXCEPT_START":
+        stack = shadow.stack
+        slen = len(stack)
+        for depth in (5, 4, 6):
+            if depth <= slen:
+                cand = stack[-depth]
+                cand_type = type(cand)
+                if (
+                    (cand_type is _BUILTIN_METHOD_TYPE or cand_type is _METHOD_WRAPPER_TYPE)
+                    and getattr(cand, "__name__", None) == "__exit__"
+                    and type(getattr(cand, "__self__", None)) in _RAW_LOCK_TYPES
+                ):
+                    return cand.__self__, "release", True, -1.0
+        return None
+
+    if opname not in _CALL_OPCODES:
+        return None
+
+    for item in _iter_call_callable_candidates(shadow, opname, arg):
+        item_type = type(item)
+        if item_type is _BUILTIN_METHOD_TYPE or item_type is _METHOD_WRAPPER_TYPE:
+            self_obj = getattr(item, "__self__", None)
+            if type(self_obj) in _RAW_LOCK_TYPES:
+                mname = getattr(item, "__name__", None)
+                if mname == "__enter__":
+                    return self_obj, "acquire", True, -1.0
+                if mname == "acquire":
+                    blocking, timeout = _parse_raw_lock_acquire_args(shadow, opname, arg)
+                    return self_obj, "acquire", blocking, timeout
+                if mname in ("release", "__exit__"):
+                    return self_obj, "release", True, -1.0
+                if mname == "locked":
+                    return self_obj, "locked", True, -1.0
+                return None
+        elif item_type is _WRAPPER_DESCRIPTOR_TYPE or item_type is _METHOD_DESCRIPTOR_TYPE:
+            objclass = getattr(item, "__objclass__", None)
+            if objclass in _RAW_LOCK_TYPES:
+                mname = getattr(item, "__name__", None)
+                _, arg_top_offset, eff_argc = _call_stack_layout(opname, arg, len(shadow.stack))
+                target = None
+                if opname == "CALL_FUNCTION_EX":
+                    star = shadow.stack[-arg_top_offset] if 0 < arg_top_offset <= len(shadow.stack) else None
+                    if isinstance(star, (tuple, list)) and star:
+                        target = star[0]
+                elif eff_argc >= 1:
+                    depth = eff_argc + arg_top_offset
+                    if arg_top_offset < depth <= len(shadow.stack):
+                        target = shadow.stack[-depth]
+                if type(target) in _RAW_LOCK_TYPES:
+                    if mname == "__enter__":
+                        return target, "acquire", True, -1.0
+                    if mname == "acquire":
+                        blocking, timeout = _parse_raw_lock_acquire_args(shadow, opname, arg, pos_offset=1)
+                        return target, "acquire", blocking, timeout
+                    if mname in ("release", "__exit__"):
+                        return target, "release", True, -1.0
+                    if mname == "locked":
+                        return target, "locked", True, -1.0
+                return None
+    return None
+
+
+def _advance_lightweight_shadow_stack(code: Any, offset: int, frame: Any, shadow: ShadowStack) -> None:
+    """Update *shadow* without reporting accesses (used by BytecodeShuffler)."""
+    fast = _get_fast_instructions(code).get(offset)
+    if fast is None:
+        return
+    op, instr_arg, instr_argval, _, precomputed_effect, is_subscr_binop, _ = fast
+    pending_pop_offset = shadow.pending_fallthrough_pop_offset
+    if pending_pop_offset is not None:
+        shadow.pending_fallthrough_pop_offset = None
+        if offset == pending_pop_offset:
+            shadow.pop()
+    previous_opcode = shadow.last_opcode
+    shadow.last_opcode = op
+
+    if op in ("LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_BORROW", "LOAD_FAST_AND_CLEAR", "LOAD_DEREF"):
+        shadow.push(frame.f_locals.get(instr_argval))
+    elif op in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"):
+        if isinstance(instr_argval, tuple) and len(instr_argval) == 2:
+            shadow.push(frame.f_locals.get(instr_argval[0]))
+            shadow.push(frame.f_locals.get(instr_argval[1]))
+        else:
+            shadow.push(None)
+            shadow.push(None)
+    elif op == "LOAD_GLOBAL":
+        val = frame.f_globals.get(instr_argval)
+        if val is None:
+            fb = getattr(frame, "f_builtins", None)
+            if isinstance(fb, dict):
+                val = fb.get(instr_argval)
+        if instr_arg & 1:
+            if _PY_VERSION >= (3, 13):
+                shadow.push(val)
+                shadow.push(None)
+            else:
+                shadow.push(None)
+                shadow.push(val)
+        else:
+            shadow.push(val)
+    elif op == "LOAD_NAME":
+        val = frame.f_locals.get(instr_argval)
+        if val is None:
+            val = frame.f_globals.get(instr_argval)
+        if val is None:
+            fb = getattr(frame, "f_builtins", None)
+            if isinstance(fb, dict):
+                val = fb.get(instr_argval)
+        shadow.push(val)
+    elif op in ("LOAD_CONST", "LOAD_CONST_IMMORTAL", "LOAD_CONST_MORTAL", "LOAD_COMMON_CONSTANT"):
+        shadow.push(instr_argval)
+    elif op == "LOAD_SMALL_INT":
+        shadow.push(instr_arg)
+    elif op == "COPY":
+        if instr_arg > 0 and len(shadow.stack) >= instr_arg:
+            shadow.push(shadow.stack[-instr_arg])
+        else:
+            shadow.push(None)
+    elif op == "SWAP":
+        if instr_arg > 0 and len(shadow.stack) >= instr_arg:
+            shadow.stack[-1], shadow.stack[-instr_arg] = shadow.stack[-instr_arg], shadow.stack[-1]
+    elif op == "LOAD_ATTR":
+        obj = shadow.pop()
+        val = _safe_getattr(obj, instr_argval) if obj is not None else None
+        shadow.push(val)
+        if _PY_VERSION >= (3, 12) and instr_arg & 1:
+            if _PY_VERSION >= (3, 13):
+                shadow.push(None)
+            elif shadow.stack:
+                shadow.stack.insert(-1, None)
+            else:
+                shadow.push(None)
+    elif op == "LOAD_METHOD":
+        obj = shadow.pop()
+        shadow.push(_safe_getattr(obj, instr_argval) if obj is not None else None)
+        shadow.push(None)
+    elif op == "LOAD_SPECIAL":
+        attr = _SPECIAL_NAMES.get(instr_arg, f"__special_{instr_arg}__")
+        obj = shadow.pop()
+        shadow.push(_safe_getattr(obj, attr) if obj is not None else None)
+        shadow.push(None)
+    elif op == "BEFORE_WITH":
+        cm = shadow.pop()
+        shadow.push(_safe_getattr(cm, "__exit__") if cm is not None else None)
+        shadow.push(None)
+    elif op == "BINARY_SUBSCR" or (op == "BINARY_OP" and is_subscr_binop):
+        key = shadow.pop()
+        container = shadow.pop()
+        shadow.push(_safe_subscr_get(container, key))
+    elif op == "BUILD_TUPLE":
+        argc = instr_arg or 0
+        tuple_items: list[Any] = [shadow.pop() for _ in range(argc)]
+        tuple_items.reverse()
+        shadow.push(tuple(tuple_items))
+    elif op in _PEEK_BOOL_JUMP_OPCODES:
+        shadow.pending_fallthrough_pop_offset = _next_instruction_offset(code, offset)
+    elif op == "POP_ITER":
+        if previous_opcode == "FOR_ITER":
+            shadow.pop()
+        shadow.pop()
+        if _PY_VERSION >= (3, 15):
+            shadow.pop()
+    elif op == "STORE_FAST_LOAD_FAST":
+        shadow.pop()
+        if isinstance(instr_argval, tuple) and len(instr_argval) == 2:
+            shadow.push(frame.f_locals.get(instr_argval[1]))
+        else:
+            shadow.push(None)
+    elif op == "PRECALL":
+        pass
+    elif op in _CALL_OPCODES:
+        if precomputed_effect is not None:
+            effect = precomputed_effect
+            if _PY_VERSION[:2] == (3, 11) and op == "CALL" and instr_arg > 0:
+                effect -= instr_arg
+            for _ in range(max(0, -effect)):
+                shadow.pop()
+            for _ in range(max(0, effect)):
+                shadow.push(None)
+        else:
+            shadow.clear()
+        if shadow.stack:
+            shadow.stack[-1] = None
+        else:
+            shadow.push(None)
+    elif precomputed_effect is not None:
+        for _ in range(max(0, -precomputed_effect)):
+            shadow.pop()
+        for _ in range(max(0, precomputed_effect)):
+            shadow.push(None)
+    else:
+        shadow.clear()
+
+
+def intercept_raw_lock_for_random(code: Any, offset: int, frame: Any, shadow: ShadowStack) -> None:
+    """Detect and cooperatively intercept raw C lock ops for random bytecode exploration."""
+    fast = _get_fast_instructions(code).get(offset)
+    if fast is None:
+        return
+    opname, arg = fast[0], fast[1]
+    if opname in _CALL_OPCODES or opname in _RAW_LOCK_SPECIAL_OPS:
+        raw_op = _detect_raw_lock_op(opname, arg, shadow)
+        if raw_op is not None:
+            raw_lock, kind, blocking, timeout = raw_op
+            if kind == "acquire":
+                intercept_raw_lock_acquire(raw_lock, blocking=blocking, timeout=timeout)
+            elif kind == "release":
+                queue_raw_lock_release(raw_lock)
+            elif kind == "locked":
+                report_raw_lock_locked(raw_lock)
+    _advance_lightweight_shadow_stack(code, offset, frame, shadow)
+
+
+# ---------------------------------------------------------------------------
 # Scheduling coarsening helper
 # ---------------------------------------------------------------------------
 
@@ -2223,6 +2526,23 @@ def process_opcode_with_coarsening(
     if fast is None:
         return False
     opname, arg, _, is_direct_shared, _, _, is_inplace = fast
+    if opname in _CALL_OPCODES or opname in _RAW_LOCK_SPECIAL_OPS:
+        shadow = scheduler.get_shadow_stack(id(frame))
+        raw_op = _detect_raw_lock_op(opname, arg, shadow)
+        if raw_op is not None:
+            raw_lock, kind, blocking, timeout = raw_op
+            if kind == "acquire":
+                intercept_raw_lock_acquire(raw_lock, blocking=blocking, timeout=timeout)
+                _process_opcode(frame, scheduler, thread_id)
+                return True
+            if kind == "release":
+                queue_raw_lock_release(raw_lock)
+                _process_opcode(frame, scheduler, thread_id)
+                return False
+            if kind == "locked":
+                report_raw_lock_locked(raw_lock)
+                _process_opcode(frame, scheduler, thread_id)
+                return False
     if is_direct_shared:
         scheduler.report_and_wait(frame, thread_id)
         return True
@@ -2273,6 +2593,8 @@ def make_settrace_callback(
     pending_exc_frames: set[int] = set()
 
     def trace(frame: Any, event: str, arg: Any) -> Any:
+        if getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+            flush_pending_raw_lock_ops()
         if is_active is not None and not is_active():
             return None
 
@@ -2348,6 +2670,8 @@ def make_monitoring_callbacks(
         return None
 
     def handle_py_return(code: Any, instruction_offset: int, retval: Any) -> Any:
+        if getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+            flush_pending_raw_lock_ops()
         if not _should_trace_file(code.co_filename):
             return mon.DISABLE  # type: ignore[attr-defined]
         thread_id = get_thread_id()
@@ -2357,6 +2681,8 @@ def make_monitoring_callbacks(
         return None
 
     def handle_py_unwind(code: Any, instruction_offset: int, exc: Any) -> Any:
+        if getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+            flush_pending_raw_lock_ops()
         if not _should_trace_file(code.co_filename):
             return None
         thread_id = get_thread_id()
@@ -2366,6 +2692,8 @@ def make_monitoring_callbacks(
         return None
 
     def handle_instruction(code: Any, instruction_offset: int) -> Any:
+        if getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+            flush_pending_raw_lock_ops()
         if not _should_trace_file(code.co_filename):
             return mon.DISABLE  # type: ignore[attr-defined]
         if is_active is not None and not is_active():
@@ -2533,6 +2861,8 @@ def start_opcode_trace(
         if on_exception_handled is not None:
 
             def _handle_exc(code: Any, instruction_offset: int, exc: Any) -> Any:
+                if getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+                    flush_pending_raw_lock_ops()
                 if not _should_trace_file(code.co_filename):
                     return None
                 if _is_dynamic_code(code.co_filename):

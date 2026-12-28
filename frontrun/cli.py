@@ -27,6 +27,7 @@ import signal
 import subprocess
 import sys
 import threading
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -282,6 +283,42 @@ def require_active(caller: str) -> None:
         pytest.skip(msg)
     else:
         raise RuntimeError(msg)
+
+
+def warn_if_unpatched_env(caller: str) -> None:
+    """Warn if running without initial lock patching or the ``frontrun`` CLI.
+
+    Pure-Python threading exploration works without the CLI via scoped
+    in-place stdlib method patching and opcode-level interception of raw C
+    locks, so we proceed rather than skipping or raising.  Emits a
+    ``UserWarning`` recommending ``pytest --frontrun-patch-locks`` or
+    ``frontrun pytest`` for best compatibility with pre-imported libraries
+    and C-level I/O interception.
+    """
+    if is_active():
+        return
+
+    from frontrun._cooperative import is_patched
+
+    if is_patched():
+        return
+
+    # Point the warning at the first caller frame outside the frontrun package.
+    stacklevel = 2
+    frame = sys._getframe(1)
+    frontrun_dir = str(Path(__file__).resolve().parent)
+    while frame is not None and str(Path(frame.f_code.co_filename).resolve()).startswith(frontrun_dir):
+        stacklevel += 1
+        frame = frame.f_back
+
+    warnings.warn(
+        f"{caller}() is running without initial lock patching or C-level I/O interception. "
+        "Pure-Python concurrency tests work automatically, but for best compatibility with "
+        "pre-imported libraries and C-level I/O run with `pytest --frontrun-patch-locks` "
+        "or `frontrun pytest ...`.",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
 
 
 if __name__ == "__main__":

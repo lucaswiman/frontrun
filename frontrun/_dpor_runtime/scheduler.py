@@ -130,6 +130,7 @@ class DporScheduler:
         self._engine_lock: threading.Lock = engine_lock if engine_lock is not None else real_lock()
         self._lock = real_lock()
         self._condition = _MachineryCondition(self._lock)
+        self._condition._frontrun_internal = True  # type: ignore[attr-defined]
         # Shared virtual-clock protocol (single source of deadline membership +
         # blocking-spin flags).  DPOR wires the engine block/unblock + clock-actor
         # sync into it; the callbacks run under the engine_lock the port holds.
