@@ -23,8 +23,9 @@ some workers, and an invariant.  By default it runs **DPOR** (Dynamic Partial
 Order Reduction) with `preemption_bound=2`, systematically exploring
 meaningfully different interleavings up to that bound without re-running
 redundant orderings.  For a completeness proof over the entire modeled space,
-pass `preemption_bound=None` (on cross-process/marker modes check
-`result.exhausted is True`; on thread mode verify `result.exhausted is not False`).
+pass `preemption_bound=None` (on `execution="process"` / `explore_processes()`
+check `result.exhausted is True`; on thread, async, and marker modes verify
+`result.exhausted is not False`).
 
 | Selector | Values | Use when |
 |----------|--------|----------|
@@ -291,13 +292,17 @@ working around the error:
 
 | Options | Apply to |
 |---------|----------|
-| `max_executions`, `preemption_bound`, `max_branches`, `stop_on_first`, `lock_timeout` | DPOR only |
-| `search` | sync DPOR and process execution only |
-| `track_dunder_dict_accesses` | sync DPOR only |
+| `max_executions`, `preemption_bound`, `max_branches`, `stop_on_first`, `error_on_any_race` | DPOR (`execution="thread"` and `"process"`; `error_on_any_race=True` rejected by random) |
+| `lock_timeout` | thread/async DPOR only (rejected by `execution="process"`) |
+| `search` | sync DPOR and `execution="process"` only (rejected by async DPOR) |
+| `track_dunder_dict_accesses` | sync DPOR (`execution="thread"`) only |
+| `reproduce_on_failure`, `warn_nondeterministic_sql` | sync DPOR, async DPOR, and sync random (rejected by async random and `execution="process"`) |
+| `reuse_workers` | `execution="process"` only |
 | `max_attempts`, `max_ops`, `seed` | random only |
 | `debug` | sync random only |
 | `detect_sql` | async workers only |
-| `clock`, `clock_diagnostics`, `timeout_per_run`, `total_timeout`, `detect_io`, `patch_sleep`, `trace_packages`, `serializable_invariant` | both strategies |
+| `deadlock_timeout`, `total_timeout` | all modes (`thread`, async, and `process`) |
+| `clock`, `clock_diagnostics`, `timeout_per_run`, `detect_io`, `patch_sleep`, `trace_packages`, `serializable_invariant` | `execution="thread"` (both strategies; rejected by `execution="process"`; on async random, `detect_io` only gates SQL patching) |
 
 ### Step 8 — Pin a Regression Test
 

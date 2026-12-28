@@ -32,8 +32,9 @@ the two threads touch completely different keys.
 With Redis detection enabled, the data flows through three stages:
 
 **Stage 1 -- Command classification** (``_redis_parsing.py``).
-``parse_redis_access(command, args)`` returns ``(read_keys, write_keys,
-is_transaction_control, keyspace)`` --- the last field flags keyspace-wide
+``parse_redis_access(cmd_name, cmd_args)`` returns a ``RedisAccessResult``
+named tuple ``(read_keys, write_keys, is_transaction_control, keyspace)`` ---
+the last field flags keyspace-wide
 commands like ``FLUSHDB``.  The parser covers all major Redis command groups:
 
 - String commands: ``GET`` (read), ``SET`` (write), ``INCR``/``INCRBY`` (read+write),
@@ -78,7 +79,8 @@ if present) so unknown mutations are never silently dropped.
 
 1. Calls ``parse_redis_access()`` on the command and arguments.
 2. Suppresses the coarser endpoint-level socket I/O report for this call
-   (sets a thread-local flag that the socket monkey-patch checks).
+   (via ``EndpointIOSuppression``, backed by a task-aware ``ContextVar`` that
+   the socket monkey-patch checks).
 3. Calls the real ``execute_command()`` to execute the command on Redis.
 4. Reports each read key as a ``"read"`` and each write key as a ``"write"``
    via the active ``IOReporter`` callback, on resource ID

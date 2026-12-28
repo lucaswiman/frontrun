@@ -6,7 +6,7 @@ Deterministic concurrency testing for Python.
 pip install frontrun
 ```
 
-Frontrun runs your concurrent code under a scheduler it controls, explores the ways threads (or asyncio tasks, or OS processes) can interleave, and — when an interleaving breaks your invariant — hands you a deterministic, replayable counterexample plus a causal explanation of exactly which operations conflicted. Races either reproduce every time or are absent within the explored granularity and bounds (default `preemption_bound=2`; pass `preemption_bound=None` and check `exhausted=True` for unbounded completeness over modeled accesses): no `sleep()` tuning, no stress loops, no flaky retries. In the spirit of Rust's [loom](https://github.com/tokio-rs/loom), for Python.
+Frontrun runs your concurrent code under a scheduler it controls, explores the ways threads (or asyncio tasks, or OS processes) can interleave, and — when an interleaving breaks your invariant — hands you a deterministic, replayable counterexample plus a causal explanation of exactly which operations conflicted. Races either reproduce every time or are absent within the explored granularity and bounds (default `preemption_bound=2`; pass `preemption_bound=None` for unbounded coverage over modeled accesses, checking `result.exhausted is not False` in thread/async mode or `result.exhausted is True` in `execution="process"` mode): no `sleep()` tuning, no stress loops, no flaky retries. In the spirit of Rust's [loom](https://github.com/tokio-rs/loom), for Python.
 
 ## Sixty seconds: find a race and prove it
 
@@ -139,7 +139,7 @@ The timeline shows each thread's lock acquisitions (green), context switches (pi
 
 ### 2. Bytecode Exploration (Random Strategy)
 
-Bytecode exploration generates random opcode-level schedules and checks an invariant under each one, in the style of [Hypothesis](https://hypothesis.readthedocs.io/). Each thread fires a [`sys.settrace`](https://docs.python.org/3/library/sys.html#sys.settrace) callback at every bytecode instruction, pausing to wait for its scheduler turn. No markers or annotations needed.
+Bytecode exploration generates random opcode-level schedules and checks an invariant under each one, in the style of [Hypothesis](https://hypothesis.readthedocs.io/). Each thread fires an opcode callback via [`sys.monitoring`](https://docs.python.org/3/library/sys.monitoring.html) on Python 3.12+ (falling back to [`sys.settrace`](https://docs.python.org/3/library/sys.html#sys.settrace) on 3.11) at every bytecode instruction, pausing to wait for its scheduler turn. No markers or annotations needed.
 
 The random strategy often finds races very quickly — sometimes on the first attempt. It can also find races that are invisible to DPOR, because it doesn't need to understand *why* a schedule is bad; it just checks whether the invariant holds after the threads finish. If a C extension mutates shared state in a way that breaks your invariant, random exploration will stumble into it. DPOR won't, because it can't see the C-level mutation.
 
@@ -259,8 +259,8 @@ def test_transfer_has_no_lost_update():
 Both the bytecode explorer and DPOR automatically detect socket and file I/O operations (enabled by default via `detect_io=True`). When two threads access the same network endpoint or file path, the operation is reported as a conflict so the scheduler explores their reorderings.
 
 **Python-level detection** (monkey-patching):
-- **Sockets:** `connect`, `send`, `sendall`, `sendto`, `recv`, `recv_into`, `recvfrom`
-- **Files:** `open()` (read vs write determined by mode)
+- **Sockets:** `connect`, `connect_ex`, `send`, `sendall`, `sendto`, `sendmsg`, `recv`, `recv_into`, `recvfrom`, `recvfrom_into`, `recvmsg`, `recvmsg_into`
+- **Files:** `open()` and `io.open()` (read vs write determined by mode)
 
 Resource identity is derived from the socket's peer address (`host:port`) or the file's resolved path — two threads hitting the same endpoint or file conflict; different endpoints are independent.
 
@@ -446,7 +446,7 @@ Works for sync and async workers with both `strategy="dpor"` and `strategy="rand
 
 ### C-Level I/O Interception
 
-When run under the `frontrun` CLI, a native `LD_PRELOAD` library (`libfrontrun_io.so`) intercepts libc I/O functions directly — `connect`, `send`, `sendto`, `sendmsg`, `write`, `writev`, `recv`, `recvfrom`, `recvmsg`, `read`, `readv`, `close`. This covers opaque C extensions that Python-level patching can't see: database drivers (libpq, mysqlclient), Redis clients, HTTP libraries, and anything else that does its own I/O in C.
+When run under the `frontrun` CLI, a native `LD_PRELOAD` library (`libfrontrun_io.so`) intercepts libc I/O functions directly — `connect`, `send`, `sendto`, `sendmsg`, `write`, `writev`, `recv`, `recvfrom`, `recvmsg`, `read`, `readv`, `close`, `close_range`, `dup2`, `dup3`. This covers opaque C extensions that Python-level patching can't see: database drivers (libpq, mysqlclient), Redis clients, HTTP libraries, and anything else that does its own I/O in C.
 
 The library maintains a process-global map from file descriptor to resource ID (e.g. `connect(fd, 127.0.0.1:5432)` records `fd=7 → "socket:127.0.0.1:5432"`), so every subsequent `send`/`recv` on that descriptor is reported as a read or write on a stable resource the scheduler can reason about. Events stream to the Python side over a pipe in arrival order. See [How It Works Under the Hood](docs/internals.rst) for the transport details and the `IOEventDispatcher` API.
 
@@ -461,11 +461,11 @@ result = frontrun.explore(
     setup=make_state,
     workers=[thread_a, thread_b],
     invariant=check_invariant,
-    trace_packages=["mylib.*", "django_filters.*"],
+    trace_packages=["mylib", "mylib.*", "django_filters", "django_filters.*"],
 )
 ```
 
-Patterns use [`fnmatch`](https://docs.python.org/3/library/fnmatch.html) syntax and are matched against dotted module names (e.g. `django_filters.views`). All exploration entry points (`explore`, `explore_random`, and their async variants) accept this parameter. See [trace filtering docs](docs/trace_filtering.rst) for details.
+Patterns use [`fnmatch`](https://docs.python.org/3/library/fnmatch.html) syntax and are matched against dotted module names (e.g. `django_filters.views`; include both `"mylib"` and `"mylib.*"` to cover `__init__.py`). Thread and async exploration entry points (`explore`, `explore_random`, and their async variants) accept this parameter; `execution="process"` rejects `trace_packages=`. See [trace filtering docs](docs/trace_filtering.rst) for details.
 
 ## Async Support
 

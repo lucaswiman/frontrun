@@ -1,6 +1,6 @@
 """Pass-certificate chokepoint: the only sanctioned producer of ``property_holds=True``.
 
-A pass is a certificate, not a default (see :doc:`docs/design-principles`,
+A pass is a certificate, not a default (see :doc:`design-principles`,
 "Fail closed").  Every exploration strategy routes its "no failure found"
 endpoint through :func:`certify_pass` with the evidence it actually gathered;
 the chokepoint decides between the three verdicts:

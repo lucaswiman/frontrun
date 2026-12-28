@@ -149,7 +149,7 @@ The ``frontrun.explore()`` function is the main entry point:
        invariant=lambda c: c.value == 2,
    )
 
-   assert result.property_holds, result.explanation
+   result.assert_holds()
 
 **Parameters:**
 
@@ -199,8 +199,9 @@ The ``frontrun.explore()`` function is the main entry point:
     count and percentage appear in ``result.explanation``. Set to 0 to
     skip.
 
-``search`` *(default: None)*
-    Controls the order in which wakeup-tree branches are explored.
+``search`` *(default: None; sync DPOR and ``execution="process"`` only)*
+    Controls the order in which wakeup-tree branches are explored (async DPOR
+    raises ``ValueError`` if ``search`` is explicitly set).
     All strategies visit the same set of Mazurkiewicz trace equivalence
     classes; only the *order* differs.
 
@@ -327,7 +328,7 @@ a lock eliminates it:
            workers=[lambda c: c.increment(), lambda c: c.increment()],
            invariant=lambda c: c.value == 2,
        )
-       assert result.property_holds, result.explanation  # fails — has a race!
+       result.assert_holds()  # fails — has a race!
 
    def test_safe_counter_is_correct():
        result = frontrun.explore(
@@ -335,7 +336,7 @@ a lock eliminates it:
            workers=[lambda c: c.increment(), lambda c: c.increment()],
            invariant=lambda c: c.value == 2,
        )
-       assert result.property_holds, result.explanation
+       result.assert_holds()
 
 
 Example: multiple shared objects
@@ -365,7 +366,7 @@ detected separately:
            workers=[lambda b: b.transfer(50), lambda b: b.transfer(50)],
            invariant=lambda b: b.a + b.b == 200,
        )
-       assert result.property_holds, result.explanation  # fails — total is not conserved
+       result.assert_holds()  # fails — total is not conserved
 
 
 C-level I/O interception via ``LD_PRELOAD``
@@ -431,19 +432,23 @@ wrappers that handle this automatically.
        invariant=lambda s: s.login_count == 2,
        lock_timeout=500,  # optional, milliseconds
    )
-   assert result.property_holds, result.explanation
+   result.assert_holds()
 
-``django_dpor`` wraps ``frontrun.explore`` and:
+``django_dpor`` wraps the DPOR engine and:
 
 * Calls ``connections.close_all()`` before each execution so threads open
   fresh connections (avoids sharing a stale connection across DPOR replays).
 * Calls ``conn.close()`` / ``conn.ensure_connection()`` at the start of each
   thread so every thread has its own independent connection.
+* Defaults ``trace_packages`` to ``DJANGO_TRACE_PACKAGES``
+  (``["django_*", "django.contrib.sites.*"]``) so third-party Django apps are
+  traced automatically.
 * Optionally executes ``SET lock_timeout = '<N>ms'`` on each connection,
   converting C-level row-lock blocking into a fast PostgreSQL error rather than
   a hang.
 
-All extra keyword arguments are forwarded to ``frontrun.explore``.
+All extra keyword arguments are forwarded to the DPOR engine (not
+``explore()``-only dispatch options such as ``strategy=`` or ``execution=``).
 
 ``sqlalchemy_dpor``
 ~~~~~~~~~~~~~~~~~~~
@@ -459,9 +464,9 @@ All extra keyword arguments are forwarded to ``frontrun.explore``.
        invariant=lambda s: _read_count() == 2,
        lock_timeout=500,  # optional, milliseconds
    )
-   assert result.property_holds, result.explanation
+   result.assert_holds()
 
-``sqlalchemy_dpor`` wraps ``frontrun.explore`` and:
+``sqlalchemy_dpor`` wraps the DPOR engine and:
 
 * Calls ``engine.dispose()`` before each execution to close pooled connections.
 * Opens a fresh ``engine.connect()`` connection for each thread and stores it
@@ -480,8 +485,9 @@ Inside a thread function, retrieve the per-thread connection with:
        result = conn.execute(text("SELECT login_count FROM users WHERE id = 1"))
        ...
 
-Both helpers accept ``detect_io=True`` (the default) and all other
-``frontrun.explore`` keyword arguments.
+Both helpers accept ``detect_io=True`` (the default) and all other DPOR
+engine keyword arguments (such as ``preemption_bound``, ``max_executions``,
+``reproduce_on_failure``, ``trace_packages``, and ``warn_nondeterministic_sql``).
 
 Async usage
 ~~~~~~~~~~~
@@ -500,7 +506,7 @@ result:
        invariant=lambda s: s.login_count == 2,
        lock_timeout=500,
    )
-   assert result.property_holds, result.explanation
+   result.assert_holds()
 
 .. code-block:: python
 

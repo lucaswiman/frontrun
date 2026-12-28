@@ -63,6 +63,7 @@ These entry points accept ``trace_packages``:
 
 - :func:`frontrun.explore`
 - :func:`frontrun.explore_random`
+- :func:`frontrun.explore_async_random`
 - :func:`frontrun.contrib.django.django_dpor` (has Django-specific defaults)
 
 

@@ -12,7 +12,8 @@ Optional extras
 
 The ergonomic ``frontrun.explore(execution="process")`` entry point serialises
 worker callables and ``setup()`` state with `dill
-<https://pypi.org/project/dill/>`_, shipped as the ``process`` extra:
+<https://pypi.org/project/dill/>`_ (and installs ``sqlglot`` for SQL
+interception in workers), shipped as the ``process`` extra:
 
 .. code-block:: bash
 

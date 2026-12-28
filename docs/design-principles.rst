@@ -101,10 +101,9 @@ names the cause and the remedy in one line.  The failure mode this
 guards against is the CI job whose budget silently degrades until it is
 testing nothing while staying green.  A test that wants a
 budget-bounded smoke lane where zero work is acceptable must opt into
-the weaker claim *by name at the call site* (e.g.
-``assert_holds(allow_inconclusive=True)`` or a separately named
-``assert_no_failure_found()``) so the test reads as the weaker claim it
-makes.
+the weaker claim *by name at the call site*
+(``assert_holds(allow_inconclusive=True)``) so the test reads as the weaker
+claim it makes.
 
 Encoding: ``property_holds`` is ``bool | None`` with ``None`` meaning
 inconclusive.  This is fail-closed for existing callers for free ---
@@ -164,7 +163,11 @@ link, so any event that degrades coverage demotes it:
 
 A demoted result still reports what was explored --- "no failure found
 within bounds" is useful and honest.  Claiming exhaustion after a
-truncated search is a false proof.
+truncated search is a false proof.  (Currently, ``execution="process"`` and
+``explore_processes()`` populate ``exhausted=True`` when unbounded and
+untruncated, whereas thread, async, and marker modes leave ``exhausted=None``
+on normal completion and set ``exhausted=False`` whenever coverage is
+degraded.)
 
 
 Oracles over review

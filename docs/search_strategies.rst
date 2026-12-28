@@ -377,7 +377,9 @@ API usage
 ---------
 
 The search strategy is set via the ``search`` parameter to
-``frontrun.explore()`` --- a single string, with the optional seed appended
+``frontrun.explore()`` (supported by sync DPOR and ``execution="process"``;
+async DPOR raises ``ValueError`` if ``search`` is set) --- a single string,
+with the optional seed appended
 after a colon.  Unknown spellings raise ``ValueError`` (note the hyphens:
 ``"bit-reversal"``, not ``"bit_reversal"``).  This is distinct from the
 ``strategy`` parameter, which selects the exploration approach

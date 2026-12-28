@@ -1,7 +1,8 @@
 """
 Bytecode-level deterministic concurrency testing.
 
-Uses sys.settrace with f_trace_opcodes to intercept execution at every
+Uses sys.monitoring on Python 3.12+ (falling back to sys.settrace with
+f_trace_opcodes on Python 3.11) to intercept execution at every
 bytecode instruction, enabling fine-grained control over thread interleaving.
 
 This pairs naturally with property-based testing: rather than specifying exact

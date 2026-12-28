@@ -8,8 +8,10 @@ The front door is :func:`frontrun.explore`: hand it a way to build shared
 state, some workers, and an invariant, and DPOR systematically explores
 meaningfully different thread interleavings (up to ``preemption_bound=2`` by
 default) until one breaks the invariant or the explored space is clean. Pass
-``preemption_bound=None`` and check ``result.exhausted is True`` for an
-unbounded proof over modeled accesses. No annotations needed:
+``preemption_bound=None`` for an unbounded proof over modeled accesses
+(verify ``result.exhausted is not False`` in thread/async mode, or
+``result.exhausted is True`` with ``execution="process"``). No annotations
+needed:
 
 .. code-block:: python
 

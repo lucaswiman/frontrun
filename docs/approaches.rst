@@ -12,8 +12,11 @@ DPOR (Systematic Exploration)
 DPOR (Dynamic Partial Order Reduction) *systematically* explores meaningfully
 different thread interleavings without re-running redundant orderings. By
 default it bounds exploration to ``preemption_bound=2``; for completeness over
-the entire modeled space, pass ``preemption_bound=None`` and verify
-``result.exhausted is True``.
+the entire modeled space, pass ``preemption_bound=None`` (checking
+``result.exhausted is True`` in ``execution="process"`` mode, or
+``result.exhausted is not False`` in thread/async mode, which currently leaves
+``exhausted=None`` on normal completion and sets ``False`` on truncation or
+divergence).
 
 Like the bytecode explorer, DPOR instruments at the opcode level and needs no
 manual markers. It automatically detects attribute reads/writes, subscript
@@ -57,8 +60,9 @@ clients (hiredis) are covered --- see :ref:`c-level-io-interception`
 below.
 
 DPOR *does* detect many C-level operations: ``list.append``,
-``dict.__setitem__``, and similar mutating methods are seen via
-``sys.setprofile``; builtins like ``sorted()``, ``sum()``, ``min()``,
+``dict.__setitem__``, and similar mutating methods are seen in the opcode
+observer's ``CALL`` handler (``_opcode_observer.py``); builtins like
+``sorted()``, ``sum()``, ``min()``,
 ``max()``, and ``str.join()`` are registered as passthrough reads on
 their arguments; and container constructors (``list()``, ``dict()``,
 ``enumerate()``, ``zip()``, etc.) are tracked as reads on their inputs.
@@ -88,8 +92,9 @@ level --- no markers needed.
 
 **How It Works:**
 
-Each thread is run with a ``sys.settrace`` callback that sets
-``f_trace_opcodes = True`` on every frame, so the callback fires at every
+Each thread fires an opcode callback via ``sys.monitoring`` on Python 3.12+
+(falling back to ``sys.settrace`` with ``f_trace_opcodes = True`` on Python
+3.11), so the callback fires at every
 *bytecode instruction* rather than every source line. At each opcode the thread
 calls ``scheduler.wait_for_turn()``, which blocks until the schedule says it's
 that thread's turn. Only user code is traced --- stdlib and threading internals
@@ -100,10 +105,12 @@ that happens in C code (like ``threading.Lock.acquire()``) would deadlock --- th
 blocked thread holds a scheduler turn but can't make progress. To prevent this,
 all standard threading and queue primitives (``Lock``, ``RLock``,
 ``Semaphore``, ``BoundedSemaphore``, ``Event``, ``Condition``, ``Queue``,
-``LifoQueue``, ``PriorityQueue``) are monkey-patched with cooperative versions
-that spin-yield via the scheduler instead of blocking. The patching is scoped
-to each test run: primitives are replaced before ``setup()`` and restored
-afterwards.
+``LifoQueue``, ``PriorityQueue``) are cooperatively bridged so they yield via
+the scheduler instead of blocking. Under plain ``python``/``pytest``, patching
+is scoped to each exploration call (and raw C locks are intercepted at the
+opcode layer); under ``pytest --frontrun-patch-locks`` or ``frontrun pytest``,
+patching is installed session-wide at startup so pre-imported libraries get
+cooperative primitives too.
 
 Random exploration (``strategy="random"``) does property-based exploration in the style of
 `Hypothesis <https://hypothesis.readthedocs.io/>`_: it generates random
@@ -414,9 +421,10 @@ report resource accesses to the scheduler.
 
 **Python-level detection (monkey-patching):**
 
-- **Sockets:** ``connect``, ``send``, ``sendall``, ``sendto``, ``recv``,
-  ``recv_into``, ``recvfrom``
-- **Files:** ``open()`` (read vs write determined by mode)
+- **Sockets:** ``connect``, ``connect_ex``, ``send``, ``sendall``, ``sendto``,
+  ``sendmsg``, ``recv``, ``recv_into``, ``recvfrom``, ``recvfrom_into``,
+  ``recvmsg``, ``recvmsg_into``
+- **Files:** ``open()`` and ``io.open()`` (read vs write determined by mode)
 
 Resource identity is derived from the socket's peer address
 (``host:port``) or the file's resolved path. Two threads accessing the
@@ -446,7 +454,7 @@ Redis clients, HTTP libraries, and anything else that calls libc's
 
 **Intercepted functions:** ``connect``, ``send``, ``sendto``, ``sendmsg``,
 ``write``, ``writev``, ``recv``, ``recvfrom``, ``recvmsg``, ``read``,
-``readv``, ``close``
+``readv``, ``close``, ``close_range``, ``dup2``, ``dup3``
 
 The library maintains a process-global file-descriptor → resource map:
 
@@ -473,8 +481,10 @@ engine for conflict analysis.
 
 .. code-block:: bash
 
-   frontrun pytest -vv tests/           # I/O interception + monkey-patching
-   frontrun python examples/orm_race.py  # same, for scripts
+   pytest -vv tests/                        # pure-Python threading works directly (with warning)
+   pytest --frontrun-patch-locks -vv tests/ # startup lock patching, no LD_PRELOAD
+   frontrun pytest -vv tests/               # full LD_PRELOAD I/O interception + startup lock patching
+   frontrun python examples/orm_race.py     # same, for scripts
 
 Prefer ``assert_holds()`` over manual asserts
 ---------------------------------------------
