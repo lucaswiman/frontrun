@@ -2283,10 +2283,28 @@ def setup_opcode_monitoring(
     return tool_id
 
 
-def _force_free_tool_id(tool_id: int) -> None:
-    """Unregister all callbacks and free *tool_id* (caller verified staleness)."""
+def _force_free_tool_id(
+    tool_id: int,
+    *,
+    enabled_codes: dict[int, Any] | None = None,
+    enabled_lock: Any = None,
+) -> None:
+    """Unregister all callbacks, clear local events, and free *tool_id*."""
     mon = sys.monitoring
     mon.set_events(tool_id, 0)  # type: ignore[attr-defined]
+    if enabled_codes is not None:
+        if enabled_lock is not None:
+            with enabled_lock:
+                codes = list(enabled_codes.values())
+                enabled_codes.clear()
+        else:
+            codes = list(enabled_codes.values())
+            enabled_codes.clear()
+        for code in codes:
+            try:
+                mon.set_local_events(tool_id, code, 0)  # type: ignore[attr-defined]
+            except ValueError:
+                pass
     mon.register_callback(tool_id, mon.events.PY_START, None)  # type: ignore[attr-defined]
     mon.register_callback(tool_id, mon.events.PY_RESUME, None)  # type: ignore[attr-defined]
     mon.register_callback(tool_id, mon.events.PY_RETURN, None)  # type: ignore[attr-defined]
@@ -2296,7 +2314,12 @@ def _force_free_tool_id(tool_id: int) -> None:
     mon.free_tool_id(tool_id)  # type: ignore[attr-defined]
 
 
-def teardown_opcode_monitoring(tool_id: int | None) -> None:
+def teardown_opcode_monitoring(
+    tool_id: int | None,
+    *,
+    enabled_codes: dict[int, Any] | None = None,
+    enabled_lock: Any = None,
+) -> None:
     """Tear down sys.monitoring for opcode tracing."""
     if tool_id is None:
         return
@@ -2307,7 +2330,7 @@ def teardown_opcode_monitoring(tool_id: int | None) -> None:
         if owner is not None and owner[0] == threading.get_ident():
             del _TOOL_OWNERS[tool_id]
             if sys.monitoring.get_tool(tool_id) == owner[1]:  # type: ignore[attr-defined]
-                _force_free_tool_id(tool_id)
+                _force_free_tool_id(tool_id, enabled_codes=enabled_codes, enabled_lock=enabled_lock)
 
 
 # ---------------------------------------------------------------------------
@@ -2903,7 +2926,7 @@ class OpcodeTraceHandle:
     backend) and to tear down the global monitoring tool (monitoring backend).
     """
 
-    __slots__ = ("_settrace_callback", "_tool_id", "using_monitoring")
+    __slots__ = ("_enabled_codes", "_enabled_lock", "_settrace_callback", "_tool_id", "using_monitoring")
 
     def __init__(
         self,
@@ -2911,10 +2934,14 @@ class OpcodeTraceHandle:
         using_monitoring: bool,
         tool_id: int | None,
         settrace_callback: Any,
+        enabled_codes: dict[int, Any] | None = None,
+        enabled_lock: Any = None,
     ) -> None:
         self.using_monitoring = using_monitoring
         self._tool_id = tool_id
         self._settrace_callback = settrace_callback
+        self._enabled_codes = enabled_codes
+        self._enabled_lock = enabled_lock
 
 
 def start_opcode_trace(
@@ -2948,6 +2975,14 @@ def start_opcode_trace(
         tool_id_val = _resolve_tool_id(tool_kind)
         local_events = mon.events.INSTRUCTION | (mon.events.PY_RETURN if monitor_returns else 0)  # type: ignore[attr-defined]
         enabled_lock = real_lock()
+        # Track code objects by identity (holding a reference until teardown so
+        # id() cannot be reused mid-session).  Using id(code) avoids CodeType.__eq__
+        # conflating distinct exec()/eval() code objects with identical bytecode,
+        # and calling set_local_events() unconditionally on first entry avoids a
+        # CPython 3.12 bug where freeing another tool (e.g. OPTIMIZER_ID)
+        # de-instruments bytecode while leaving stale get_local_events() bits on
+        # PROFILER_ID.
+        enabled_codes: dict[int, Any] = {}
 
         _, handle_py_return, handle_py_unwind, handle_instruction = make_monitoring_callbacks(
             get_thread_id=get_thread_id,
@@ -2969,17 +3004,15 @@ def start_opcode_trace(
                     caller = frame.f_back
                     if caller is None or not _should_trace_file(caller.f_code.co_filename):
                         return None
-            # Query per-code local events directly rather than tracking seen codes in a
-            # Python set: PyCodeObject.__eq__ compares by bytecode value, so two distinct
-            # exec()/eval()/compile() code objects with identical source compare equal and
-            # a set would skip enabling local events on the second code object.
-            try:
-                if (mon.get_local_events(tool_id_val, code) & local_events) != local_events:  # type: ignore[attr-defined]
-                    with enabled_lock:
-                        if (mon.get_local_events(tool_id_val, code) & local_events) != local_events:  # type: ignore[attr-defined]
+            cid = id(code)
+            if cid not in enabled_codes:
+                with enabled_lock:
+                    if cid not in enabled_codes:
+                        try:
                             mon.set_local_events(tool_id_val, code, local_events)  # type: ignore[attr-defined]
-            except ValueError:
-                return None
+                            enabled_codes[cid] = code
+                        except ValueError:
+                            return None
             return None
 
         def handle_py_start(code: Any, instruction_offset: int) -> Any:
@@ -3032,7 +3065,13 @@ def start_opcode_trace(
             monitor_returns=monitor_returns,
             local_instruction_events=True,
         )
-        return OpcodeTraceHandle(using_monitoring=True, tool_id=tool_id, settrace_callback=None)
+        return OpcodeTraceHandle(
+            using_monitoring=True,
+            tool_id=tool_id,
+            settrace_callback=None,
+            enabled_codes=enabled_codes,
+            enabled_lock=enabled_lock,
+        )
 
     trace_callback = make_settrace_callback(
         get_thread_id=get_thread_id,
@@ -3071,7 +3110,11 @@ def uninstall_thread_opcode_trace(handle: OpcodeTraceHandle) -> None:
 def stop_opcode_trace(handle: OpcodeTraceHandle) -> None:
     """Stop opcode tracing and free any backend resources."""
     if handle.using_monitoring:
-        teardown_opcode_monitoring(handle._tool_id)
+        teardown_opcode_monitoring(
+            handle._tool_id,
+            enabled_codes=handle._enabled_codes,
+            enabled_lock=handle._enabled_lock,
+        )
 
 
 def install_thread_line_trace(trace_fn: Any) -> None:

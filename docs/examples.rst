@@ -305,15 +305,15 @@ making it easy to pinpoint exactly which access caused the conflict.
 - `Dining philosophers (3) <_static/dpor_dining_philosophers.html>`_:
   Three philosophers always grab the left fork first, creating a circular wait.
 
-Run any example directly to regenerate its report (for pure-Python examples,
-plain ``python`` also works; the ``frontrun`` CLI adds C-level ``LD_PRELOAD``
-I/O interception and startup lock patching)::
+Run any example directly to regenerate its report (the ``frontrun`` wrapper
+enables C-level ``LD_PRELOAD`` I/O interception and startup lock patching;
+pure-Python scripts also run directly under plain ``python``)::
 
-    python examples/dpor_bank_transfer.py my_report.html
-    python examples/dpor_bank_transfer_locked.py my_report.html
+    frontrun python examples/dpor_bank_transfer.py my_report.html
+    frontrun python examples/dpor_bank_transfer_locked.py my_report.html
     frontrun python examples/dpor_sqlite_counter.py my_report.html
     frontrun python examples/dpor_sqlite_counter.py my_report.html fixed
-    python examples/dpor_dining_philosophers.py my_report.html
+    frontrun python examples/dpor_dining_philosophers.py my_report.html
 
 
 Locking and path reduction
