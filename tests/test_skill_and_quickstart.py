@@ -49,3 +49,39 @@ def test_readme_has_early_skill_install_with_gh_claude_codex_agy() -> None:
     assert "antigravity" in early.lower() or "agy" in early.lower(), (
         "README early skill install must include Antigravity (agy) example"
     )
+
+
+def test_readme_and_quickstart_opening_pitch_is_concise() -> None:
+    readme = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    intro = readme.split("## Sixty seconds", 1)[0]
+    assert "preemption_bound" not in intro, "README opening pitch should not be cluttered with preemption_bound"
+    assert "exhausted" not in intro, "README opening pitch should not be cluttered with exhausted caveats"
+
+    after_example = readme.split("## Sixty seconds", 1)[1].split("## Use with AI Coding Agents", 1)[0]
+    assert "preemption_bound=None" in after_example
+    assert "result.exhausted is True" in after_example
+    assert "exhausted is not False" not in readme
+    assert "django_dpor" in readme and "sqlalchemy_dpor" in readme, "README should mention frontrun.contrib ORM helpers"
+
+    quickstart = (_REPO_ROOT / "docs" / "quickstart.rst").read_text(encoding="utf-8")
+    qs_intro = quickstart.split(".. code-block:: python", 1)[0]
+    assert "preemption_bound" not in qs_intro, "quickstart opening paragraph should not be cluttered with bounds"
+    assert "exhausted" not in qs_intro
+    assert "result.exhausted is True" in quickstart
+    assert "exhausted is not False" not in quickstart
+
+
+def test_skill_includes_orm_and_redis_recipes_and_updated_guidance() -> None:
+    skill = (_REPO_ROOT / "skills" / "frontrun" / "SKILL.md").read_text(encoding="utf-8")
+    for token in (
+        "django_dpor",
+        "sqlalchemy_dpor",
+        "get_connection",
+        "lock_timeout",
+        "warn_nondeterministic_sql=False",
+        "detect_io=True",
+        "FrontrunEnvironmentWarning",
+        "result.exhausted is True",
+    ):
+        assert token in skill, f"skills/frontrun/SKILL.md should document {token!r}"
+    assert "exhausted is not False" not in skill

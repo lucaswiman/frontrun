@@ -188,6 +188,90 @@ class TestPlainPythonAndPytestZeroConfig:
         assert "4 passed" in proc.stdout
         assert "skipped" not in proc.stdout
 
+    def test_environment_warning_subclass_and_emitted_once_per_process(self) -> None:
+        script = textwrap.dedent("""\
+            import warnings
+            import frontrun
+            from frontrun.cli import FrontrunEnvironmentWarning
+
+            assert frontrun.FrontrunEnvironmentWarning is FrontrunEnvironmentWarning
+            assert issubclass(FrontrunEnvironmentWarning, UserWarning)
+
+            class Counter:
+                def __init__(self):
+                    self.value = 0
+                def increment(self):
+                    temp = self.value
+                    self.value = temp + 1
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                frontrun.explore(
+                    setup=Counter,
+                    workers=Counter.increment,
+                    count=2,
+                    invariant=lambda c: c.value == 2,
+                    reproduce_on_failure=0,
+                )
+                frontrun.explore(
+                    setup=Counter,
+                    workers=Counter.increment,
+                    count=2,
+                    invariant=lambda c: c.value == 2,
+                    reproduce_on_failure=0,
+                )
+
+            env_warnings = [w for w in caught if issubclass(w.category, FrontrunEnvironmentWarning)]
+            assert len(env_warnings) == 1, f"expected warning once per process, got {len(env_warnings)}: {env_warnings}"
+            assert env_warnings[0].category is FrontrunEnvironmentWarning
+            print("ENV_WARNING_ONCE_OK")
+        """)
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(_REPO_ROOT),
+            env=_clean_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        assert "ENV_WARNING_ONCE_OK" in proc.stdout
+
+        # Dedicated subclass must be filterable under -W error.
+        strict_script = textwrap.dedent("""\
+            import warnings
+            import frontrun
+
+            warnings.filterwarnings("ignore", category=frontrun.FrontrunEnvironmentWarning)
+
+            class Counter:
+                def __init__(self):
+                    self.value = 0
+                def increment(self):
+                    temp = self.value
+                    self.value = temp + 1
+
+            result = frontrun.explore(
+                setup=Counter,
+                workers=Counter.increment,
+                count=2,
+                invariant=lambda c: c.value == 2,
+                reproduce_on_failure=0,
+            )
+            assert result.property_holds is False
+            print("ENV_WARNING_FILTERABLE_OK")
+        """)
+        strict_proc = subprocess.run(
+            [sys.executable, "-W", "error", "-c", strict_script],
+            cwd=str(_REPO_ROOT),
+            env=_clean_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert strict_proc.returncode == 0, f"stdout:\n{strict_proc.stdout}\nstderr:\n{strict_proc.stderr}"
+        assert "ENV_WARNING_FILTERABLE_OK" in strict_proc.stdout
+
 
 class TestOpcodeInterceptionOfRawCLocks:
     """Opcode-level cooperative handling of unpatched C _thread.lock and _thread.RLock."""
