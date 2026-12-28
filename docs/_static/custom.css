@@ -26,3 +26,21 @@ li code,
 td code {
     font-family: "Atkinson Hyperlegible Mono", "Courier New", monospace;
 }
+
+/* Keep the SEO html_title readable in Furo's sidebar and mobile header */
+.sidebar-brand-text {
+    font-size: 1.15rem;
+    line-height: 1.3;
+}
+
+.mobile-header {
+    min-height: var(--header-height);
+    height: auto;
+}
+
+.mobile-header .header-center .brand {
+    font-size: 0.9rem;
+    line-height: 1.25;
+    padding: 0.35rem 0;
+    text-align: center;
+}
