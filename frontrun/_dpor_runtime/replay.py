@@ -107,7 +107,9 @@ def _run_dpor_schedule(
 
             return thread_wrapper
 
-        funcs: list[Callable[[], None]] = [make_thread_func(adapt_lock_calls(t), state) for t in threads]
+        if runner.inspect_native_locks:
+            threads = [adapt_lock_calls(t) for t in threads]
+        funcs: list[Callable[[], None]] = [make_thread_func(t, state) for t in threads]
         try:
             runner.run(funcs, timeout=timeout)
         except TimeoutError:

@@ -300,8 +300,7 @@ def warn_if_unpatched_env(caller: str) -> None:
     locks, so we proceed rather than skipping or raising.  Emits a
     :class:`FrontrunEnvironmentWarning` (a :class:`UserWarning` subclass)
     recommending ``pytest --frontrun-patch-locks`` or ``frontrun pytest``
-    for best compatibility with pre-imported libraries and C-level I/O
-    interception.
+    for startup patching and C-level I/O interception.
     """
     global _unpatched_env_warned
     if _unpatched_env_warned:
@@ -327,9 +326,9 @@ def warn_if_unpatched_env(caller: str) -> None:
 
     warnings.warn(
         f"{caller}() is running without initial lock patching or C-level I/O interception. "
-        "Pure-Python concurrency tests work automatically, but for best compatibility with "
-        "pre-imported libraries and C-level I/O run with `pytest --frontrun-patch-locks` "
-        "or `frontrun pytest ...` (emitted once per process; filter FrontrunEnvironmentWarning to silence).",
+        "Use `pytest --frontrun-patch-locks` to patch before conftest imports and skip native "
+        "lock inspection, or `frontrun pytest ...` to also intercept C-level I/O "
+        "(emitted once per process, filter FrontrunEnvironmentWarning to silence).",
         FrontrunEnvironmentWarning,
         stacklevel=stacklevel,
     )

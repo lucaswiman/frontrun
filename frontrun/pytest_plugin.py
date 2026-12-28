@@ -4,8 +4,8 @@ Register via the ``pytest11`` entry point.  Two key behaviors:
 
 1. **Cooperative lock patching** — replaces ``threading.Lock``,
    ``queue.Queue``, etc. with cooperative versions that yield scheduler
-   turns instead of blocking in C.  This is required for bytecode-level
-   and DPOR exploration.
+   turns instead of blocking in C. This happens before pytest imports
+   initial conftest files. In this mode workers skip native lock inspection.
 
    Patching is **on by default only when running under the ``frontrun``
    CLI** (i.e. ``FRONTRUN_ACTIVE=1``).  When running plain ``pytest``
@@ -16,7 +16,7 @@ Register via the ``pytest11`` entry point.  Two key behaviors:
    ``frontrun.explore_random`` work directly under plain ``pytest`` via
    scoped stdlib method patching and opcode-level interception of raw C
    locks, emitting a ``UserWarning`` recommending ``pytest --frontrun-patch-locks``
-   or ``frontrun pytest`` for pre-imported libraries and C-level I/O.
+   or ``frontrun pytest`` for early patching and C-level I/O.
    Patching remains **off** by default under plain ``pytest`` so unrelated
    tests are never affected.
 
@@ -25,10 +25,10 @@ Usage::
     # Zero-config for pure-Python threading tests
     pytest -vv tests/
 
-    # Full compatibility with pre-imported libraries (no LD_PRELOAD)
+    # Patch before importing conftest files and tests (no LD_PRELOAD)
     pytest --frontrun-patch-locks
 
-    # Full compatibility including C-level I/O interception (LD_PRELOAD)
+    # Also enable C-level I/O interception (LD_PRELOAD)
     frontrun pytest -vv tests/
 """
 
@@ -63,23 +63,23 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
-def _should_patch(config: pytest.Config) -> bool:
-    """Determine whether to apply cooperative lock patching."""
-    # Explicit disable always wins
-    if config.getoption("--no-frontrun-patch-locks", default=False):
-        return False
-
-    # Explicit enable
-    if config.getoption("--frontrun-patch-locks", default=False):
-        return True
-
-    # Auto-enable when running under the frontrun CLI
+def _should_patch(enable: bool, disable: bool) -> bool:
     from frontrun.cli import is_active
 
-    return is_active()
+    return not disable and (enable or is_active())
 
 
 _PATCHED_ATTR = "_frontrun_patched"
+
+
+def pytest_load_initial_conftests(early_config: pytest.Config) -> None:
+    # Pytest's own implementation runs trylast. getoption() still has
+    # defaults here, but the early parse includes addopts and plugin flags.
+    options = early_config.known_args_namespace
+    if _should_patch(options.frontrun_patch_locks, options.no_frontrun_patch_locks):
+        _patch(early_config)
+        # A failing conftest can abort startup before pytest_unconfigure.
+        early_config.add_cleanup(lambda: _unpatch(early_config))
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -90,9 +90,15 @@ def pytest_configure(config: pytest.Config) -> None:
 
         frontrun._report._global_report_path = report_path
 
-    if not _should_patch(config):
-        return
+    # A plugin registered after the initial conftests misses the early hook.
+    if not getattr(config, _PATCHED_ATTR, False) and _should_patch(
+        bool(config.getoption("--frontrun-patch-locks", default=False)),
+        bool(config.getoption("--no-frontrun-patch-locks", default=False)),
+    ):
+        _patch(config)
 
+
+def _patch(config: pytest.Config) -> None:
     # Warm SQL parsers BEFORE patching locks.  sqlglot.dialects uses a
     # module-level _import_lock = threading.RLock() for lazy dialect loading.
     # If patch_locks() runs first, that lock becomes a CooperativeRLock which
@@ -125,9 +131,14 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 
         frontrun._report._global_report_path = None
 
+    _unpatch(config)
+
+
+def _unpatch(config: pytest.Config) -> None:
     if not getattr(config, _PATCHED_ATTR, False):
         return
 
     from frontrun._cooperative import unpatch_locks
 
     unpatch_locks()
+    setattr(config, _PATCHED_ATTR, False)

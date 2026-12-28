@@ -176,10 +176,10 @@ def test_increment_is_atomic():
 pytest test_counter.py
 python find_bug.py
 
-# Pre-imported third-party libraries (patches locks before test collection)
+# Patch threading and queue before initial conftest.py imports
 pytest --frontrun-patch-locks test_counter.py
 
-# Best compatibility — adds C-level LD_PRELOAD I/O interception (SQL/Redis/C drivers)
+# Add C-level LD_PRELOAD I/O interception (SQL/Redis/C drivers)
 frontrun pytest test_counter.py
 frontrun python find_bug.py
 ```
@@ -400,15 +400,18 @@ markers.
 
 ## Common Pitfalls
 
-### Pitfall 1 — Pre-imported libraries and C-level I/O without `--frontrun-patch-locks` / `frontrun` CLI
+### Pitfall 1 — Choosing when to patch locks
 
-Plain `pytest` and `python` work out of the box for pure-Python threading via
-scoped stdlib method patching and opcode-level interception of raw C locks, and
-emit a once-per-process `FrontrunEnvironmentWarning` (a `UserWarning` subclass,
-filterable via `ignore::frontrun.FrontrunEnvironmentWarning`) when initial
-patching is off.  If your test exercises untraced third-party locks (created at
-import time inside untraced libraries) or C-extension I/O (libpq, sqlite3/C
-sockets), run with `pytest --frontrun-patch-locks` or `frontrun pytest ...`.
+Use `threading` and `queue` primitives. Direct use of `_thread` is unsupported.
+`pytest --frontrun-patch-locks` patches constructors before initial `conftest.py`
+imports and skips native lock inspection. `frontrun pytest` also intercepts
+C-level I/O. Locks captured by earlier plugins are outside this mode's coverage.
+
+For pre-existing `threading.Lock` or `threading.RLock` instances, use plain
+`pytest`, `python`, or `frontrun pytest --no-frontrun-patch-locks`. These modes
+intercept native lock calls in traced Python code. Plain runs emit a
+once-per-process `FrontrunEnvironmentWarning` (filterable via
+`ignore::frontrun.FrontrunEnvironmentWarning`).
 
 If a helper makes a timed or unresolved native lock call and exploration is
 inconclusive, create the lock with `threading.Lock()` or `threading.RLock()`
@@ -510,7 +513,7 @@ can interleave around the C-level block.
 ## Template: Complete Test File
 
 Run with `pytest test_mylib_races.py` (or `frontrun pytest test_mylib_races.py`
-for full compatibility with pre-imported libraries and C-level I/O).
+for startup lock patching and C-level I/O).
 
 ```python
 """

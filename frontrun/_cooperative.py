@@ -32,6 +32,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Callable
+from functools import partial
 from typing import Any, TypeVar
 
 from frontrun import _real_threading as _rt
@@ -3500,6 +3501,7 @@ _patched = False
 # Reference count protects against concurrent patch/unpatch from
 # parallel test runners (e.g. pytest-xdist in-process parallelism).
 _patch_count = 0
+_startup_patch_count = 0
 _patch_count_lock = real_lock()
 
 
@@ -3508,21 +3510,35 @@ def is_patched() -> bool:
     return _patched
 
 
-def patch_locks() -> None:
+def inspect_native_locks() -> bool:
+    """Only startup patching covers constructors imported by application code.
+
+    A runner also patches during setup and execution. That scope can still be
+    active during replay, so is_patched() cannot tell us which mode to use.
+    """
+    return _startup_patch_count == 0
+
+
+def patch_locks(*, startup: bool = True) -> None:
     """Replace threading and queue primitives with cooperative versions.
 
     Safe to call from multiple concurrent test runners: uses reference
     counting so the first call patches and subsequent calls increment
     the count.  ``unpatch_locks()`` only restores the originals when
     the count drops to zero.
+
+    Call before importing user code. The scoped runner hooks pass
+    ``startup=False`` to preserve inspection of pre-existing locks.
     """
     # Pre-import modules that grab threading.Lock at module level so their
     # internal lock objects are created with the real C-level lock before we
     # monkey-patch threading.Lock with a cooperative version.
     import concurrent.futures.thread  # noqa: F401
 
-    global _patched, _patch_count  # noqa: PLW0603
+    global _patched, _patch_count, _startup_patch_count  # noqa: PLW0603
     with _patch_count_lock:
+        if startup:
+            _startup_patch_count += 1
         _patch_count += 1
         if _patch_count > 1:
             return  # Already patched by another runner
@@ -3539,16 +3555,20 @@ def patch_locks() -> None:
         _patched = True
 
 
-def unpatch_locks() -> None:
+def unpatch_locks(*, startup: bool = True) -> None:
     """Restore the original threading and queue primitives.
 
     Only actually restores when all paired ``patch_locks()`` calls
     have been balanced by ``unpatch_locks()`` calls.
     """
-    global _patched, _patch_count  # noqa: PLW0603
+    global _patched, _patch_count, _startup_patch_count  # noqa: PLW0603
     with _patch_count_lock:
-        if _patch_count <= 0:
-            return  # Not patched — nothing to do
+        if startup:
+            if not _startup_patch_count:
+                return
+            _startup_patch_count -= 1
+        elif _patch_count == _startup_patch_count:
+            return
         _patch_count -= 1
         if _patch_count > 0:
             return  # Still in use by another runner
@@ -3563,6 +3583,10 @@ def unpatch_locks() -> None:
         queue.LifoQueue = real_lifo_queue  # type: ignore[assignment]
         queue.PriorityQueue = real_priority_queue  # type: ignore[assignment]
         _patched = False
+
+
+patch_locks_for_run = partial(patch_locks, startup=False)
+unpatch_locks_for_run = partial(unpatch_locks, startup=False)
 
 
 # ---------------------------------------------------------------------------

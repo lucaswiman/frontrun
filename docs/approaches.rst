@@ -105,10 +105,11 @@ all standard threading and queue primitives (``Lock``, ``RLock``,
 ``Semaphore``, ``BoundedSemaphore``, ``Event``, ``Condition``, ``Queue``,
 ``LifoQueue``, ``PriorityQueue``) are cooperatively bridged so they yield via
 the scheduler instead of blocking. Under plain ``python``/``pytest``, patching
-is scoped to each exploration call (and raw C locks are intercepted at the
-opcode layer); under ``pytest --frontrun-patch-locks`` or ``frontrun pytest``,
-patching is installed session-wide at startup so pre-imported libraries get
-cooperative primitives too.
+is scoped to each exploration call. Frontrun intercepts pre-existing
+``threading.Lock`` and ``threading.RLock`` objects at the opcode level in
+traced Python code. Under ``pytest --frontrun-patch-locks`` or ``frontrun pytest``,
+patching starts before initial ``conftest.py`` imports. This mode skips native
+lock inspection, so locks captured before patching are outside its coverage.
 
 Random exploration (``strategy="random"``) does property-based exploration in the style of
 `Hypothesis <https://hypothesis.readthedocs.io/>`_: it generates random

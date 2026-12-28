@@ -2674,13 +2674,14 @@ def process_opcode_with_coarsening(
     scheduler: Any,
     thread_id: int,
     detect_io: bool,
+    inspect_locks: bool = True,
 ) -> bool:
     """Process an opcode with scheduling coarsening, returning whether we yielded."""
     fast = _get_fast_instructions(code).get(offset)
     if fast is None:
         return False
     opname, arg, _, is_direct_shared, _, _, is_inplace = fast
-    if opname in _CALL_OPCODES or opname in _RAW_LOCK_SPECIAL_OPS:
+    if inspect_locks and (opname in _CALL_OPCODES or opname in _RAW_LOCK_SPECIAL_OPS):
         shadow = scheduler.get_shadow_stack(id(frame))
         raw_op = _detect_raw_lock_op(opname, arg, shadow, code)
         if raw_op is not None:
@@ -2742,12 +2743,13 @@ def make_settrace_callback(
     on_exception_handled: Any = None,
     detect_io: bool = False,
     is_active: Any = None,
+    inspect_locks: bool = True,
 ) -> Any:
     """Create a ``sys.settrace`` callback for opcode tracing."""
     pending_exc_frames: set[int] = set()
 
     def trace(frame: Any, event: str, arg: Any) -> Any:
-        if getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+        if inspect_locks and getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
             flush_pending_raw_lock_ops()
         if is_active is not None and not is_active():
             return None
@@ -2771,9 +2773,10 @@ def make_settrace_callback(
             return trace
 
         if event == "opcode":
-            consts = frame.f_code.co_consts
-            if consts and type(consts[-1]) is LockCallPlan and frame.f_lasti in consts[-1].hidden:
-                return trace
+            if inspect_locks:
+                consts = frame.f_code.co_consts
+                if consts and type(consts[-1]) is LockCallPlan and frame.f_lasti in consts[-1].hidden:
+                    return trace
             thread_id = get_thread_id()
             if thread_id is not None:
                 fid = id(frame)
@@ -2790,6 +2793,8 @@ def make_settrace_callback(
         if event == "return":
             fid = id(frame)
             pending_exc_frames.discard(fid)
+            if remove_shadow_stack is None:
+                return trace
             # Do not wipe shadow stack when a generator/coroutine yields (3.11).
             fast = _get_fast_instructions(frame.f_code).get(frame.f_lasti)
             if fast is None or fast[0] not in ("YIELD_VALUE", "RETURN_GENERATOR"):
@@ -2808,6 +2813,7 @@ def make_monitoring_callbacks(
     remove_shadow_stack: Any,
     detect_io: bool = False,
     is_active: Any = None,
+    inspect_locks: bool = True,
 ) -> tuple[Any, Any, Any, Any]:
     """Create ``sys.monitoring`` callbacks for opcode tracing."""
     mon = sys.monitoring
@@ -2827,7 +2833,7 @@ def make_monitoring_callbacks(
         return None
 
     def handle_py_return(code: Any, instruction_offset: int, retval: Any) -> Any:
-        if getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+        if inspect_locks and getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
             flush_pending_raw_lock_ops()
         if not _should_trace_file(code.co_filename):
             return mon.DISABLE  # type: ignore[attr-defined]
@@ -2838,7 +2844,7 @@ def make_monitoring_callbacks(
         return None
 
     def handle_py_unwind(code: Any, instruction_offset: int, exc: Any) -> Any:
-        if getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+        if inspect_locks and getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
             flush_pending_raw_lock_ops()
         if not _should_trace_file(code.co_filename):
             return None
@@ -2849,13 +2855,14 @@ def make_monitoring_callbacks(
         return None
 
     def handle_instruction(code: Any, instruction_offset: int) -> Any:
-        if getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
-            flush_pending_raw_lock_ops()
-        consts = code.co_consts
-        if consts and type(consts[-1]) is LockCallPlan and instruction_offset in consts[-1].hidden:
-            # Local instruction events can be disabled per offset. These
-            # instructions implement a lookup, never a user scheduling point.
-            return mon.DISABLE  # type: ignore[attr-defined]
+        if inspect_locks:
+            if getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+                flush_pending_raw_lock_ops()
+            consts = code.co_consts
+            if consts and type(consts[-1]) is LockCallPlan and instruction_offset in consts[-1].hidden:
+                # Local instruction events can be disabled per offset. These
+                # instructions implement a lookup, never a user scheduling point.
+                return mon.DISABLE  # type: ignore[attr-defined]
         if not _should_trace_file(code.co_filename):
             return mon.DISABLE  # type: ignore[attr-defined]
         if is_active is not None and not is_active():
@@ -2955,6 +2962,7 @@ def start_opcode_trace(
     tool_name: str = "frontrun",
     tool_kind: ToolKind = "profiler",
     monitor_returns: bool = True,
+    inspect_locks: bool = True,
 ) -> OpcodeTraceHandle:
     """Start opcode-level tracing using the appropriate backend.
 
@@ -2990,6 +2998,7 @@ def start_opcode_trace(
             remove_shadow_stack=_remove_shadow_stack,
             detect_io=detect_io,
             is_active=is_active,
+            inspect_locks=inspect_locks,
         )
 
         def _enable_local_for_code(code: Any) -> Any:
@@ -3033,7 +3042,7 @@ def start_opcode_trace(
         if on_exception_handled is not None:
 
             def _handle_exc(code: Any, instruction_offset: int, exc: Any) -> Any:
-                if getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+                if inspect_locks and getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
                     flush_pending_raw_lock_ops()
                 if not _should_trace_file(code.co_filename):
                     return None
@@ -3076,10 +3085,11 @@ def start_opcode_trace(
     trace_callback = make_settrace_callback(
         get_thread_id=get_thread_id,
         on_opcode=on_opcode,
-        remove_shadow_stack=_remove_shadow_stack,
+        remove_shadow_stack=remove_shadow_stack,
         on_exception_handled=on_exception_handled,
         detect_io=detect_io,
         is_active=is_active,
+        inspect_locks=inspect_locks,
     )
     return OpcodeTraceHandle(using_monitoring=False, tool_id=None, settrace_callback=trace_callback)
 

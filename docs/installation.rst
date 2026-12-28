@@ -61,32 +61,46 @@ This compiles ``libfrontrun_io.so`` (Linux) or ``libfrontrun_io.dylib``
 (macOS) and copies it into the ``frontrun`` package directory where the
 CLI can find it.
 
+.. _pytest-plugin:
+
 Pytest Plugin
---------------
+-------------
 
 Installing frontrun registers a pytest plugin via the ``pytest11`` entry point.
 When enabled, the plugin patches ``threading.Lock``, ``threading.RLock``,
-``queue.Queue``, and related primitives with cooperative versions **before test
-collection**.
-
-Patching is **off by default under plain ``pytest``** so unrelated tests in
-your suite never see patched threading internals, and **on by default when
-running under the ``frontrun`` CLI**:
+``queue.Queue``, and related primitives with cooperative versions before pytest
+imports the initial ``conftest.py`` files and test modules.
 
 .. code-block:: bash
 
-   pytest                             # zero-config for pure-Python threading tests (warns about stronger modes)
-   pytest --frontrun-patch-locks      # patch locks before collection without CLI
-   frontrun pytest                    # lock patching + C-level LD_PRELOAD I/O interception (best compatibility)
-   pytest --no-frontrun-patch-locks   # explicitly disable even under CLI
+   pytest                                      # patch during exploration
+   pytest --frontrun-patch-locks               # patch at startup
+   frontrun pytest                             # startup patching and C-level I/O
+   frontrun pytest --no-frontrun-patch-locks   # scoped patching and C-level I/O
 
-Pure-Python ``frontrun.explore()`` and ``frontrun.explore_random()`` tests run
-directly under plain ``pytest`` via scoped in-place stdlib method patching and
-opcode-level interception of raw C locks, emitting a once-per-process
+Choosing when to patch locks
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With startup patching, DPOR and random exploration skip native lock inspection
+during exploration and replay. Use the high-level ``threading`` and ``queue`` APIs.
+A lock created or a constructor saved before the plugin runs, for example by
+pytest itself or another plugin, falls outside this mode's coverage. Direct
+use of ``_thread`` is unsupported.
+
+If your workers use such early ``threading.Lock`` or ``threading.RLock`` instances,
+run with plain ``pytest`` or pass ``--no-frontrun-patch-locks``. Frontrun then
+patches only during exploration and intercepts native lock calls in traced
+Python code. Plain runs emit a once-per-process
 :class:`~frontrun.FrontrunEnvironmentWarning` (a ``UserWarning`` subclass,
-filterable with ``ignore::frontrun.FrontrunEnvironmentWarning``) recommending
-``pytest --frontrun-patch-locks`` or ``frontrun pytest ...`` for pre-imported
-third-party libraries and C-level I/O interception.
+filterable with ``ignore::frontrun.FrontrunEnvironmentWarning``).
+
+For pre-existing native locks, call ``lock.acquire(...)`` directly in the
+Python worker when using a timeout or computed arguments. Frontrun adapts
+a private copy of the worker so Python evaluates the arguments once and the
+scheduler controls the wait. In a separate helper, a timed acquisition or
+one whose arguments or receiver cannot be resolved can make the search
+inconclusive. To keep the helper, create the lock in ``setup()`` with
+``threading.Lock()`` or ``threading.RLock()`` so it is cooperative from the start.
 
 AI Coding Agent Skill
 ---------------------

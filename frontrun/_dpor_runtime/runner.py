@@ -53,6 +53,7 @@ class DporBytecodeRunner:
         preload_bridge: _PreloadBridge | None = None,
     ) -> None:
         self.scheduler = scheduler
+        self.inspect_native_locks = inspect_native_locks()
         self.detect_io = detect_io
         self._preload_bridge = preload_bridge
         self.threads: list[threading.Thread] = []
@@ -67,7 +68,7 @@ class DporBytecodeRunner:
         return instrumentation_scope(
             [
                 (install_wait_for_graph, uninstall_wait_for_graph, True),
-                (patch_locks, unpatch_locks, True),
+                (patch_locks_for_run, unpatch_locks_for_run, True),
                 (patch_io, unpatch_io, self.detect_io),
                 (patch_sql, unpatch_sql, self.detect_io),
                 (patch_redis, unpatch_redis, self.detect_io),
@@ -78,6 +79,7 @@ class DporBytecodeRunner:
     def _start_opcode_trace(self) -> None:
         scheduler = self.scheduler
         _detect_io = scheduler._detect_io
+        inspect_locks = self.inspect_native_locks
 
         def _get_tid() -> int | None:
             tid = getattr(_dpor_tls, "thread_id", None)
@@ -88,7 +90,7 @@ class DporBytecodeRunner:
         def _on_opcode(code: Any, offset: int, frame: Any, tid: int) -> bool:
             if scheduler._clock_diagnostics:
                 warn_if_captured_time_reference(frame)
-            return process_opcode_with_coarsening(code, offset, frame, scheduler, tid, _detect_io)
+            return process_opcode_with_coarsening(code, offset, frame, scheduler, tid, _detect_io, inspect_locks)
 
         def _on_exception_handled(code: Any, offset: int, frame: Any, _tid: int) -> None:
             unwind_shadow_stack_for_exception(code, offset, frame, scheduler)
@@ -98,6 +100,7 @@ class DporBytecodeRunner:
             on_opcode=_on_opcode,
             remove_shadow_stack=scheduler.remove_shadow_stack,
             on_exception_handled=_on_exception_handled,
+            inspect_locks=inspect_locks,
             detect_io=_detect_io,
             is_active=lambda: not (scheduler._finished or scheduler._error),
             tool_name="frontrun._dpor",
@@ -545,7 +548,8 @@ class DporBytecodeRunner:
 
     def _teardown_dpor_tls(self) -> None:
         """Clean up both shared and DPOR-specific TLS."""
-        _flush_pending_raw_lock_ops()
+        if self.inspect_native_locks:
+            _flush_pending_raw_lock_ops()
         _tid = getattr(_dpor_tls, "thread_id", None)
         _native_tid = threading.get_native_id()
 

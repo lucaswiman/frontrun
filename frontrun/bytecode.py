@@ -50,10 +50,11 @@ from frontrun._cooperative import (
     SchedulerCondition,
     clear_context,
     flush_pending_raw_lock_ops,
-    patch_locks,
+    inspect_native_locks,
+    patch_locks_for_run,
     real_lock,
     set_context,
-    unpatch_locks,
+    unpatch_locks_for_run,
     unpatch_sleep,
 )
 from frontrun._cooperative import (
@@ -548,6 +549,7 @@ class BytecodeShuffler:
 
     def __init__(self, scheduler: OpcodeScheduler, detect_io: bool = True):
         self.scheduler = scheduler
+        self.inspect_native_locks = inspect_native_locks()
         self.detect_io = detect_io
         self.threads: list[threading.Thread] = []
         self.errors: dict[int, BaseException] = {}
@@ -576,7 +578,7 @@ class BytecodeShuffler:
         return instrumentation_scope(
             [
                 (install_wait_for_graph, uninstall_wait_for_graph, True),
-                (patch_locks, unpatch_locks, True),
+                (patch_locks_for_run, unpatch_locks_for_run, True),
                 (patch_io, unpatch_io, self.detect_io),
                 (patch_sql, unpatch_sql, self.detect_io),
                 (_patch_sleep, unpatch_sleep, patch_sleep),
@@ -596,6 +598,7 @@ class BytecodeShuffler:
         """
         scheduler = self.scheduler
         recorder = scheduler.trace_recorder
+        inspect_locks = self.inspect_native_locks
         from frontrun._cooperative import _scheduler_tls
 
         # Keep a single immutable snapshot. Different managed threads may
@@ -618,13 +621,14 @@ class BytecodeShuffler:
             if scheduler._clock_diagnostics:
                 warn_if_captured_time_reference(frame)
             scheduler.wait_for_turn(tid)
-            cached_code, limit = last
-            if code is not cached_code:
-                limit = random_shadow_limit(code)
-                last = (code, limit)
-            if offset <= limit:
-                shadow = self.get_shadow_stack(id(frame))
-                intercept_raw_lock_for_random(code, offset, frame, shadow)
+            if inspect_locks:
+                cached_code, limit = last
+                if code is not cached_code:
+                    limit = random_shadow_limit(code)
+                    last = (code, limit)
+                if offset <= limit:
+                    shadow = self.get_shadow_stack(id(frame))
+                    intercept_raw_lock_for_random(code, offset, frame, shadow)
             if recorder is not None:
                 recorder.record_from_opcode(tid, frame)
             # Signal "yielded" so make_settrace_callback applies the CPython
@@ -643,12 +647,13 @@ class BytecodeShuffler:
         self._opcode_handle = start_opcode_trace(
             get_thread_id=_get_tid,
             on_opcode=_on_opcode,
-            remove_shadow_stack=self.remove_shadow_stack,
-            on_exception_handled=_on_exception_handled,
+            remove_shadow_stack=self.remove_shadow_stack if inspect_locks else None,
+            on_exception_handled=_on_exception_handled if inspect_locks else None,
             is_active=lambda: not (scheduler._finished or scheduler._error),
             tool_name="frontrun-bytecode",
             tool_kind="optimizer",
-            monitor_returns=True,
+            monitor_returns=inspect_locks,
+            inspect_locks=inspect_locks,
         )
 
     def _stop_opcode_trace(self) -> None:
@@ -716,7 +721,8 @@ class BytecodeShuffler:
         finally:
             if handle is not None:
                 uninstall_thread_opcode_trace(handle)
-            flush_pending_raw_lock_ops()
+            if self.inspect_native_locks:
+                flush_pending_raw_lock_ops()
             self._teardown_io_reporter()
             set_dpor_scheduler(None)
             set_dpor_thread_id(None)
@@ -885,9 +891,9 @@ def run_with_schedule(
 
             return thread_wrapper
 
-        funcs: list[Callable[[], None]] = [
-            make_thread_func(i, adapt_lock_calls(t), state) for i, t in enumerate(threads)
-        ]
+        if runner.inspect_native_locks:
+            threads = [adapt_lock_calls(t) for t in threads]
+        funcs: list[Callable[[], None]] = [make_thread_func(i, t, state) for i, t in enumerate(threads)]
         timed_out = False
         try:
             runner.run(funcs, timeout=timeout)
@@ -951,12 +957,10 @@ def explore_random(
 
     .. note::
 
-       Pure-Python threading tests work directly under plain ``python`` or
-       ``pytest`` via scoped stdlib patching and opcode-level interception of
-       raw C locks.  When running without the ``frontrun`` CLI wrapper or
-       ``--frontrun-patch-locks``, frontrun emits a compatibility warning
-       recommending ``pytest --frontrun-patch-locks`` or ``frontrun pytest ...``
-       for pre-imported libraries and C-level I/O interception.
+       Plain ``python`` and ``pytest`` use scoped patching and intercept native
+       lock calls in traced Python code. With ``pytest --frontrun-patch-locks``
+       or ``frontrun pytest``, patching starts before initial ``conftest.py``
+       imports and workers skip native lock inspection.
 
     Generates random opcode-level schedules and tests whether the invariant
     holds under each one. If a violation is found, returns immediately with
@@ -1034,7 +1038,8 @@ def explore_random(
         serial_valid_states, serial_hash_fn = compute_serializable_baseline_sync(setup, threads, serializable_invariant)
         # Assemble once for all attempts. run_with_schedule also accepts
         # unprepared workers when invoked directly.
-        threads = [adapt_lock_calls(t) for t in threads]
+        if inspect_native_locks():
+            threads = [adapt_lock_calls(t) for t in threads]
 
         rng = random.Random(seed)
         num_threads = len(threads)

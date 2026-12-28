@@ -14,13 +14,14 @@ from typing import Any, TypeVar
 
 from frontrun._cooperative import (
     clear_context,
-    patch_locks,
+    inspect_native_locks,
+    patch_locks_for_run,
     patch_sleep,
     real_condition,
     real_lock,
     set_context,
     set_sync_reporter,
-    unpatch_locks,
+    unpatch_locks_for_run,
     unpatch_sleep,
 )
 from frontrun._deadlock import DeadlockError, SchedulerAbort, install_wait_for_graph, uninstall_wait_for_graph

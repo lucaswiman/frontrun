@@ -160,12 +160,10 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
 
     .. note::
 
-       Pure-Python threading tests work directly under plain ``python`` or
-       ``pytest`` via scoped stdlib patching and opcode-level interception of
-       raw C locks.  When running without the ``frontrun`` CLI wrapper or
-       ``--frontrun-patch-locks``, frontrun emits a compatibility warning
-       recommending ``pytest --frontrun-patch-locks`` or ``frontrun pytest ...``
-       for pre-imported libraries and C-level I/O interception.
+       Plain ``python`` and ``pytest`` use scoped patching and intercept native
+       lock calls in traced Python code. With ``pytest --frontrun-patch-locks``
+       or ``frontrun pytest``, patching starts before initial ``conftest.py``
+       imports and workers skip native lock inspection.
     """
     _warn_if_unpatched_env("frontrun.explore")
     clock_config = ClockConfig(mode=clock, diagnostics=clock_diagnostics).validate(
@@ -395,7 +393,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
         # deadlocks / stalls under a virtual clock).
         baseline_threads = [t for t in threading.enumerate() if t.is_alive()]
         with trace_filter_scope(trace_packages):
-            prepared_threads = [adapt_lock_calls(t) for t in threads]
+            prepared_threads = [adapt_lock_calls(t) for t in threads] if inspect_native_locks() else threads
             for step in dpor_exploration_iter(
                 engine=engine,
                 engine_lock=engine_lock,

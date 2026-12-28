@@ -61,8 +61,6 @@ Race condition found after 2 interleavings.
 Behind that output: frontrun detected the shared-memory accesses at the bytecode level, used DPOR (dynamic partial order reduction, powered by a Rust engine with vector clocks), stopped on the first failing interleaving (execution 2 of 6 total; with `stop_on_first=False` and `preemption_bound=None`, DPOR explores 4 distinct traces out of 6, or 6 under the default `preemption_bound=2`), and replayed the counterexample schedule 10 more times to confirm it reproduces deterministically. For a detailed walkthrough of how this works, see the [DPOR algorithm documentation](docs/dpor.rst).
 
 > **Coverage & bounds:** By default, DPOR explores up to `preemption_bound=2` preemptions per execution — enough to catch almost all real bugs quickly. Pass `preemption_bound=None` for unbounded coverage over all modeled accesses and check `result.exhausted is True` (reported consistently as a `bool` across thread, async, marker, and cross-process modes).
->
-> **Tip:** Plain `pytest` and `python` work out of the box for pure-Python concurrency tests (frontrun emits a once-per-process `FrontrunEnvironmentWarning`, a `UserWarning` subclass, reminding you of the stronger modes). For pre-imported third-party libraries that hold locks inside untraced code, pass `pytest --frontrun-patch-locks`; for C-level I/O interception (Postgres/libpq, SQLite, Redis C clients), run `frontrun pytest test_counter.py`.
 
 ## Use with AI Coding Agents (Skill)
 
@@ -607,35 +605,9 @@ The CLI:
 
 ## Pytest Plugin
 
-Frontrun ships a pytest plugin (registered via the `pytest11` entry point) that
-can patch `threading.Lock`, `threading.RLock`, `queue.Queue`, and related
-primitives with cooperative versions **before test collection**.
-
-Patching is **off by default under plain `pytest`** so unrelated tests in your
-suite never see patched threading internals, and **on by default under the
-`frontrun` CLI**:
-
-```bash
-pytest                             # zero-config for pure-Python threading tests (warns about stronger modes)
-pytest --frontrun-patch-locks      # patch locks before collection (for pre-imported libraries, no LD_PRELOAD)
-frontrun pytest                    # lock patching + C-level LD_PRELOAD I/O interception (best compatibility)
-pytest --no-frontrun-patch-locks   # explicitly disable lock patching even under CLI
-```
-
-Pure-Python `frontrun.explore()` and `frontrun.explore_random()` tests run
-directly under plain `pytest` via scoped in-place stdlib method patching and
-opcode-level interception of raw C locks, emitting a once-per-process
-`FrontrunEnvironmentWarning` (a `UserWarning` subclass, filterable with
-`ignore::frontrun.FrontrunEnvironmentWarning`) recommending
-`pytest --frontrun-patch-locks` or `frontrun pytest ...` when initial patching
-is not enabled.
-
-For a pre-existing native lock, put timed calls and calls with computed
-arguments directly in the Python worker. Frontrun adapts a private copy of
-the worker to run those calls cooperatively. A helper that makes a timed or
-unresolved native lock call can make the search inconclusive. To keep the
-helper, construct the lock with `threading.Lock()` or `threading.RLock()`
-inside `setup()`.
+Pure-Python tests run with plain `pytest`. For C-level I/O interception, use
+`frontrun pytest`. See the [pytest plugin guide](docs/installation.rst#pytest-plugin)
+for configuration and coverage.
 
 ## Platform Compatibility
 

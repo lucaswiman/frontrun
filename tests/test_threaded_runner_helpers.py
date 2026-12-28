@@ -95,7 +95,7 @@ def test_notify_scheduler_timeout_preserves_first_error():
 
 _COMMON_PATCHES = [
     ("install_wait_for_graph", "uninstall_wait_for_graph", "graph"),
-    ("patch_locks", "unpatch_locks", "locks"),
+    ("patch_locks_for_run", "unpatch_locks_for_run", "locks"),
     ("patch_io", "unpatch_io", "io"),
     ("patch_sql", "unpatch_sql", "sql"),
 ]
