@@ -157,6 +157,7 @@ def test_sdist_contains_io_crate_sources(tmp_path: Path) -> None:
     def _has(suffix: str) -> bool:
         return any(name.endswith(suffix) for name in names)
 
+    assert _has("frontrun/py.typed"), f"frontrun/py.typed missing from sdist: {names}"
     assert _has("crates/io/Cargo.toml"), f"crates/io/Cargo.toml missing from sdist: {names}"
     assert _has("crates/io/Cargo.lock"), f"crates/io/Cargo.lock missing from sdist: {names}"
     assert _has("build_backend.py"), f"build_backend.py missing from sdist: {names}"
@@ -179,6 +180,9 @@ def test_wheel_from_sdist_bundles_preload_library(tmp_path: Path) -> None:
 
     with zipfile.ZipFile(wheel) as zf:
         members = zf.namelist()
+    assert any(name.endswith("frontrun/py.typed") for name in members), (
+        f"frontrun/py.typed missing from wheel built from sdist: {members}"
+    )
     assert any(name.endswith(_LIB_NAME) for name in members), (
         f"{_LIB_NAME} missing from wheel built from sdist: {members}"
     )
