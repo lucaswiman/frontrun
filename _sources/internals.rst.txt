@@ -118,41 +118,6 @@ alternative to ``sys.settrace`` for opcode-level events.  Frontrun
 uses it where available, falling back to ``sys.settrace`` on 3.11.
 
 
-``sys.setprofile``: detecting C-level calls
----------------------------------------------
-
-``sys.settrace`` only fires for Python bytecode.  When a C extension
-function is *called* from Python, ``sys.settrace`` sees the ``'call'``
-event for the Python caller, but the C function itself executes without
-any trace events --- it's opaque.
-
-``sys.setprofile`` fills this gap.  It fires ``'c_call'``, ``'c_return'``,
-and ``'c_exception'`` events for calls into C code:
-
-.. code-block:: python
-
-   def profile_func(frame, event, arg):
-       if event == 'c_call':
-           # arg is the C function object (e.g. socket.socket.send)
-           qualname = getattr(arg, '__qualname__', '')
-           if qualname == 'socket.send':
-               # This thread is about to call socket.send() in C
-               ...
-
-   sys.setprofile(profile_func)
-
-Frontrun uses this as "Layer 1.5" of I/O detection: it installs a
-per-thread profile function that watches for C-level socket calls
-(``send``, ``recv``, ``connect``, etc.) and reports them to the
-scheduler.  This coexists with ``sys.settrace`` without interference ---
-the two mechanisms are independent and both can be active simultaneously.
-
-The limitation is that ``sys.setprofile`` only sees calls *from Python
-to C*.  If a C extension calls another C function internally (e.g.
-libpq calling libc's ``send()``), the profile callback never fires.
-That's where ``LD_PRELOAD`` comes in.
-
-
 Monkey-patching: cooperative primitives and I/O detection
 ----------------------------------------------------------
 
@@ -186,10 +151,17 @@ scheduler turn between each attempt:
                if self._real_lock.acquire(blocking=False):
                    return True
 
-The patching is scoped to each test run: ``patch_locks()`` replaces the
-threading module's classes before ``setup()`` runs, and
-``unpatch_locks()`` restores them afterward.  Originals are saved at
-import time in ``_real_threading.py`` to avoid circular imports.
+Both startup and scoped patching install cooperative module classes and
+in-place method bridges on pure-Python stdlib classes (``Event``,
+``Semaphore``, ``BoundedSemaphore``, ``Condition``, ``Queue``).  Under
+``frontrun pytest`` or ``pytest --frontrun-patch-locks``, ``patch_locks()``
+runs eagerly before initial ``conftest.py`` and test imports (and restores
+the originals on teardown), letting workers skip native-lock opcode
+inspection.  Under plain ``python`` or ``pytest``, patching is scoped to each
+exploration call and pre-existing raw C ``_thread.lock`` / ``_thread.RLock``
+instances are cooperatively intercepted at the opcode layer in
+``_opcode_observer.py``.  Originals are saved at import time in
+``_real_threading.py`` to avoid circular imports.
 
 **I/O detection (Layer 1):**
 
@@ -227,7 +199,7 @@ libc ``send()`` directly).
 
 The deepest layer.  When Python code calls a C extension, and that C
 extension calls libc functions like ``send()`` or ``recv()``, neither
-``sys.settrace`` nor ``sys.setprofile`` nor monkey-patching can see it.
+Python bytecode tracing nor monkey-patching can see it.
 The call goes from the C extension directly to libc, bypassing Python
 entirely.
 
@@ -295,8 +267,8 @@ HTTP libraries, and anything else that calls libc I/O functions.
 
 **Intercepted libc functions:** ``connect``, ``send``, ``sendto``,
 ``sendmsg``, ``write``, ``writev``, ``recv``, ``recvfrom``, ``recvmsg``,
-``read``, ``readv``, ``close``, plus ``dup2``/``dup3`` (to drop the stale
-fd-map entry for the overwritten target descriptor).
+``read``, ``readv``, ``close``, ``close_range``, plus ``dup2``/``dup3`` (to
+drop the stale fd-map entry for the overwritten target descriptor).
 
 **Platform notes:**
 
@@ -321,16 +293,17 @@ proceeds past each marker; between markers, threads run freely.  This is
 the lightest-weight approach --- the overhead is one dict lookup per
 source line.
 
-**Bytecode exploration** uses ``sys.settrace`` in opcode-level mode,
-plus monkey-patched cooperative threading primitives (to prevent
+**Bytecode exploration** uses opcode-level tracing via ``sys.monitoring`` on
+Python 3.12+ (falling back to ``sys.settrace`` on 3.11) through
+``_opcode_observer.py``,
+plus cooperative threading primitives (to prevent
 deadlocks) and optionally monkey-patched I/O (to detect socket/file
 conflicts).  The scheduler controls every single bytecode instruction.
 High overhead, but complete control over interleaving.
 
 ``frontrun.explore(..., strategy="dpor")`` uses the same opcode-level
 ``sys.monitoring`` / ``sys.settrace`` and cooperative primitives as bytecode
-exploration.  The difference is the scheduling policy:
-policy: DPOR uses a Rust engine (``crates/dpor/``) that tracks
+exploration.  The difference is the scheduling policy: DPOR uses a Rust engine (``crates/dpor/``) that tracks
 shared-memory accesses via dual vector clocks (``dpor_vv`` for
 lock-aware happens-before, ``io_vv`` for lock-oblivious I/O tracking)
 and only explores alternative orderings at conflict points.  The engine
@@ -338,8 +311,8 @@ implements a hybrid of classic and Optimal DPOR (Abdulla et al., JACM
 2017): wakeup trees guide exploration order, sleep set propagation with
 step-count-indexed trace caching eliminates equivalent interleavings of
 independent operations, and deferred race detection computes ``notdep``
-wakeup sequences for better coverage.  Optionally adds
-``sys.setprofile`` for C-call detection and monkey-patched I/O.  See
+wakeup sequences for better coverage, plus monkey-patched I/O and
+``_opcode_observer.py`` C-method call detection.  See
 `The DPOR algorithm in detail`_ below for the full description.
 
 **Async shuffler** does *not* use opcode tracing.  It stays entirely in a
@@ -382,50 +355,38 @@ from the Rust interception library are available via
 
 .. list-table:: Mechanism usage by approach
    :header-rows: 1
-   :widths: 30 14 14 14 14 14
+   :widths: 36 16 16 16 16
 
    * - Mechanism
      - Trace markers
      - Bytecode
      - DPOR
      - LD_PRELOAD
-     - sys.setprofile
    * - sys.settrace (line)
      - Yes
      -
      -
      -
-     -
-   * - sys.settrace (opcode)
+   * - sys.monitoring / sys.settrace (opcode)
      -
      - Yes
      - Yes
-     -
      -
    * - Cooperative locks
      -
      - Yes
      - Yes
      -
-     -
    * - I/O monkey-patching
      -
      - Optional
      - Optional
      -
-     -
-   * - C-call profiling
-     -
-     -
-     - Optional
-     -
-     - Yes
    * - LD_PRELOAD / DYLD
      -
      -
      -
      - Yes
-     -
 
 .. list-table:: Mechanism usage by async approach
    :header-rows: 1
@@ -481,7 +442,8 @@ how much they observe and how they choose schedules.
 
 **Async DPOR** (``frontrun.async_dpor``):
 
-- User tasks are wrapped in ``_AutoPauseCoroutine``.  Before each step of
+- User tasks are wrapped in ``_AutoPauseCoroutine`` (defined in
+  ``frontrun._async_autopause``).  Before each step of
   the inner coroutine, the wrapper drives ``scheduler.pause(task_id)``,
   so every natural coroutine suspension becomes a scheduling boundary.
 - While a task is running between two such boundaries, opcode-level
@@ -496,9 +458,10 @@ how much they observe and how they choose schedules.
 - Tasks are still atomic *between* awaits from the scheduler's point of
   view.  Async DPOR does not create new mid-block preemption points; the
   tracing only informs reduction.
-- ``asyncio.Lock`` is monkey-patched to a cooperative version that adds
-  explicit acquisition scheduling points, reports lock acquire/release
-  synchronization to the engine, and uses a wait-for graph for deadlock
+- ``asyncio`` synchronization primitives (``Lock``, ``Event``, ``Queue``,
+  ``Condition``, ``Semaphore``, and ``Barrier``) are monkey-patched to
+  cooperative versions that add explicit scheduling points, report
+  synchronization to the engine, and use a wait-for graph for deadlock
   detection.
 - Async SQL interception buffers I/O/resource accesses and flushes them
   at the next scheduling boundary, so SQL conflicts participate in the
@@ -521,13 +484,13 @@ and bytecode exploration both see these.
 Both DPOR and bytecode exploration can detect these.
 
 **C-extension socket calls from Python** (e.g.
-``socket.socket.send(data)``):  Invisible to ``sys.settrace`` (the C
-function runs atomically from Python's perspective).  Visible to
-``sys.setprofile`` (fires ``'c_call'`` before the C function runs) and
-to ``LD_PRELOAD`` (intercepts the underlying libc call).
+``socket.socket.send(data)``):  Invisible to opcode tracing inside C (the C
+function runs atomically from Python's perspective).  Visible to Python-level
+socket monkey-patching and to ``LD_PRELOAD`` (which intercepts the underlying
+libc call).
 
 **C-extension internal calls** (e.g. libpq calling libc ``send()``
-inside ``PQexec()``):  Invisible to ``sys.settrace``, ``sys.setprofile``,
+inside ``PQexec()``):  Invisible to Python opcode tracing
 and monkey-patching.  Visible *only* to ``LD_PRELOAD``, which intercepts
 at the libc level regardless of who called it.  DPOR consumes these
 events via ``IOEventDispatcher`` → ``_PreloadBridge`` (see note above).
@@ -646,7 +609,7 @@ Because ``DeadlockError`` is not a subclass of ``TimeoutError``, it is
 reported directly as a verified deadlock failure (``property_holds=False``)
 rather than taking the timeout path (where scheduler timeouts fail closed
 as inconclusive ``property_holds=None`` with ``exhausted=False``, and
-worker-originated ``TimeoutError``s surface as worker crashes).
+worker-originated ``TimeoutError`` exceptions surface as worker crashes).
 
 **What is NOT covered:**
 
@@ -677,13 +640,14 @@ for I/O conflict detection.
 Rust engine / Python scheduler interaction
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The Rust extension exposes two PyO3 classes: ``DporEngine`` (persistent
-across executions) and ``Execution`` (per-execution state).  The Python
+The Rust extension exposes two PyO3 classes: ``PyDporEngine`` (wrapping the
+internal ``DporEngine``, persistent across executions) and ``PyExecution``
+(wrapping ``Execution``, per-execution state).  The Python
 scheduler drives exploration via a loop:
 
 .. code-block:: text
 
-   engine = DporEngine(num_threads, preemption_bound, max_branches)
+   engine = PyDporEngine(num_threads, preemption_bound, max_branches)
    while True:
        execution = engine.begin_execution()
        # ... start threads ...
@@ -716,21 +680,21 @@ the wakeup tree (minimum thread ID as a deterministic proxy for the
 paper's ordering).
 
 
-Three vector clocks: ``dpor_vv``, ``io_vv``, ``causality``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Two vector clocks: ``dpor_vv`` and ``io_vv``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. seealso::
 
    :doc:`vector-clocks` for the full explanation of the ``VersionVec`` data
-   structure, all three clocks, synchronization event handling, and worked
+   structure, both clocks, synchronization event handling, and worked
    examples showing exactly how races are detected or suppressed.
 
-Each thread maintains three vector clocks (``VersionVec``, indexed by
+Each thread maintains two vector clocks (``VersionVec``, indexed by
 thread ID):
 
 **``dpor_vv``** --- the primary happens-before clock.  Incremented on
 each scheduling step and joined on synchronization events (lock
-acquire, lock release, thread spawn, thread join).  Used by
+acquire, thread spawn, thread join; stored on lock release).  Used by
 ``process_access()`` and ``process_synced_io_access()`` to detect races
 between shared-memory accesses.  Two accesses race when their
 ``dpor_vv`` values are *incomparable* (neither is component-wise less
@@ -741,17 +705,13 @@ two accesses protected by the same lock will appear ordered and will
 **``io_vv``** --- the I/O-specific clock.  Incremented on each scheduling
 step (same as ``dpor_vv``) and joined on thread spawn/join, but
 **not** joined on lock acquire/release.  Used by ``process_io_access()``
-for file and socket operations (``LD_PRELOAD`` events, C-call profiling).
+for file and socket operations (``LD_PRELOAD`` events and Python-level I/O
+monkey-patching).
 Because ``io_vv`` omits lock edges, I/O accesses from different threads
 *always* appear potentially concurrent --- even when they occur inside
 separate critical sections of the same lock.  This conservative treatment
 ensures DPOR explores interleavings around I/O operations and catches
 TOCTOU races that lock-aware tracking would suppress.
-
-**``causality``** --- a general causal ordering clock.  Joined on lock
-acquire, thread spawn, and thread join (same events as ``dpor_vv``).
-It is not incremented on scheduling steps.  It serves as a shared
-clock for propagating causal information across synchronization points.
 
 The dual-clock design is a pragmatic extension not in the original paper.
 The paper's Algorithms 3--4 (JACM'17 p.27--28) handle locks by tracking
@@ -764,33 +724,28 @@ tracking would miss.
 
 .. list-table::
    :header-rows: 1
-   :widths: 28 16 18 18 20
+   :widths: 30 18 20 32
 
    * - API
      - Clock used
      - Recording mode
-     - Origin tag
      - Typical use
    * - ``report_access``
      - ``dpor_vv``
      - last-write-wins
-     - ``PythonMemory``
      - Python attribute/subscript accesses
    * - ``report_first_access``
      - ``dpor_vv``
      - first-and-last span
-     - ``PythonMemory``
      - container-level keys (earliest position for wakeup insertion)
    * - ``report_synced_io_access``
      - ``dpor_vv``
      - first-and-last span
-     - ``IoDirect``
      - Python-level I/O (Redis, SQL) ordered by Python locks
    * - ``report_io_access``
      - ``io_vv``
      - first-and-last span
-     - ``IoDirect``
-     - file/socket I/O (``LD_PRELOAD``, C-call detection)
+     - file/socket I/O (``LD_PRELOAD``, socket/file monkey-patching)
 
 The "last-write-wins" recording mode (``record_access``) overwrites the
 per-thread access entry with the latest access.  Span recording keeps both
@@ -815,29 +770,6 @@ The engine tracks per-object, per-thread access history in
 per-thread-write, per-thread-weak-write, per-thread-weak-read).  When a
 new access arrives, ``dependent_accesses()`` returns all prior accesses
 from other threads that conflict with the new access's kind.
-
-Each access also carries an ``AccessOrigin`` tag indicating how it was
-generated:
-
-- ``PythonMemory`` --- observed via Python shared-memory tracing
-  (``sys.settrace`` opcode events).  Used by ``report_access`` and
-  ``report_first_access``.
-- ``LockSynthetic`` --- synthetic access for lock acquire/release conflict
-  tracking.  Generated in ``process_sync()`` for lock events.
-- ``IoDirect`` --- I/O access intercepted from database, Redis, file, or
-  socket operations.  Used by ``report_synced_io_access`` and
-  ``report_io_access``.
-
-Provenance tags are threaded through the sleep-set propagation layer
-(``active_accesses``, ``explored_accesses``, ``propagated_sleep_accesses``,
-and the step-count-indexed future access cache all carry
-``(AccessKind, AccessOrigin)`` tuples).  When merging accesses with
-different origins, the "stronger" origin wins
-(``IoDirect`` > ``LockSynthetic`` > ``PythonMemory``).  Currently
-the independence check only examines ``AccessKind`` (provenance does not
-affect conflict semantics), but the tags enable future per-origin merge
-strategies --- for example, relaxing Python-memory merges while keeping
-I/O origins conservative.
 
 **Access kinds and conflict rules:**
 
@@ -948,7 +880,8 @@ Exploration structure
 The exploration tree is a stack of ``Branch`` nodes (one per scheduling
 point).  Each branch records:
 
-- Thread statuses (Disabled, Pending, Active, Visited, Blocked, Yield)
+- Thread statuses (``Disabled``, ``Pending``, ``Active``, ``Visited``;
+  blocking is tracked separately via ``Thread.blocked``)
 - The active (chosen) thread
 - The wakeup tree for this position
 - The sleep set (local + propagated)

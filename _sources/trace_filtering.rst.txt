@@ -17,9 +17,14 @@ the filter to include specific installed packages.
 ``trace_packages`` parameter
 -----------------------------
 
-All exploration entry points accept an optional ``trace_packages``
-argument — a list of package-name patterns using :mod:`fnmatch` syntax
-(``*`` matches any string, ``?`` matches one character).
+All thread and async exploration entry points accept an optional
+``trace_packages`` argument — a list of package names or :mod:`fnmatch`
+patterns (``*`` matches any string, ``?`` matches one character).
+(``execution="process"`` rejects ``trace_packages=``.)  Plain dotted package
+names without glob characters (e.g. ``"mylib"`` or ``"django.contrib.sites"``)
+automatically match both the package itself (``__init__.py``) and all
+submodules (``mylib.*``), without matching sibling prefixes like
+``mylib_other``.
 
 .. code-block:: python
 
@@ -29,7 +34,7 @@ argument — a list of package-name patterns using :mod:`fnmatch` syntax
        setup=make_state,
        workers=[thread_a, thread_b],
        invariant=check_invariant,
-       trace_packages=["mylib.*", "django_filters.*"],
+       trace_packages=["mylib", "django_filters"],
    )
 
 Patterns are matched against the **dotted module name** derived from the
@@ -50,20 +55,24 @@ file's path inside ``site-packages``.  For example, a file at
 
    * - Pattern
      - Matches
+   * - ``mylib``
+     - ``mylib`` (``__init__.py``) and all submodules ``mylib.*`` (does **not** match ``mylib_other``)
+   * - ``django.contrib.sites``
+     - ``django.contrib.sites`` and ``django.contrib.sites.*``
    * - ``django_*``
-     - ``django_filters``, ``django_filters.views``, ``django_rest_framework``, etc. (top-level + all submodules)
+     - ``django_filters``, ``django_filters.views``, ``django_rest_framework``, etc. (glob match across dots)
    * - ``django_filters.*``
-     - ``django_filters.views``, ``django_filters.filters``, etc. (submodules only, not ``django_filters`` itself)
-   * - ``myapp.*``
-     - ``myapp.models``, ``myapp.views``, ``myapp.utils.helpers``, etc.
+     - ``django_filters.views``, ``django_filters.filters``, etc. (submodules only, exact fnmatch)
    * - ``*``
      - Everything in site-packages (not recommended — very slow)
 
 These entry points accept ``trace_packages``:
 
-- :func:`frontrun.explore`
+- :func:`frontrun.explore` (thread and async modes; rejected with ``execution="process"``)
 - :func:`frontrun.explore_random`
+- :func:`frontrun.explore_async_random`
 - :func:`frontrun.contrib.django.django_dpor` (has Django-specific defaults)
+- :func:`frontrun.contrib.sqlalchemy.sqlalchemy_dpor`
 
 
 Django integration

@@ -308,7 +308,7 @@ wrong tool to prove it: the marker executor serializes execution between
 markers, so a thread that blocks on the lock while its peer is paused at a
 marker stalls the schedule (the run fails with a <code class="docutils literal notranslate"><span class="pre">TimeoutError</span></code> rather
 than certifying anything). Use DPOR instead — it understands lock blocking
-and explores every meaningfully different interleaving:</p>
+and explores alternative lock acquisition orders:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">threading</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">frontrun</span>
 
@@ -333,8 +333,8 @@ and explores every meaningfully different interleaving:</p>
 </section>
 <section id="automatic-race-finding-with-dpor">
 <h2>Automatic Race Finding with DPOR<a class="headerlink" href="#automatic-race-finding-with-dpor" title="Link to this heading">¶</a></h2>
-<p>DPOR systematically explores all meaningfully different interleavings.
-No markers needed — it detects shared-memory conflicts automatically:</p>
+<p>DPOR automatically detects shared-memory conflicts and explores alternative
+orderings without markers:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">frontrun</span>
 
 <span class="k">class</span><span class="w"> </span><span class="nc">Counter</span><span class="p">:</span>
@@ -351,7 +351,7 @@ No markers needed — it detects shared-memory conflicts automatically:</p>
     <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">c</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="n">value</span> <span class="o">==</span> <span class="mi">2</span><span class="p">,</span>
 <span class="p">)</span>
 
-<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span><span class="p">,</span> <span class="n">result</span><span class="o">.</span><span class="n">explanation</span>
+<span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>
 </pre></div>
 </div>
 <p>Output when the race is found:</p>
@@ -399,10 +399,10 @@ state in C extensions), but the error traces are less interpretable:</p>
     <span class="n">seed</span><span class="o">=</span><span class="mi">42</span><span class="p">,</span>
 <span class="p">)</span>
 
-<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span><span class="p">,</span> <span class="n">result</span><span class="o">.</span><span class="n">explanation</span>
+<span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>
 </pre></div>
 </div>
-<p>Output:</p>
+<p>Example output (random bytecode schedules can vary across Python versions):</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>Race condition found after 1 interleavings.
 
   Lost update: threads 0 and 1 both read value before either wrote it back.
@@ -475,9 +475,11 @@ reporting success without executing anything.</p>
 <p><code class="docutils literal notranslate"><span class="pre">frontrun.explore()</span></code> can write a self-contained interactive HTML report that
 lets you step through every explored execution, inspect thread switch-points,
 and see the conflicting attribute accesses that caused each reordering.</p>
-<p><strong>Generating a report from pytest</strong> — pass <code class="docutils literal notranslate"><span class="pre">--frontrun-report</span> <span class="pre">PATH</span></code> to the
-<code class="docutils literal notranslate"><span class="pre">frontrun</span></code> test runner:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>frontrun<span class="w"> </span>pytest<span class="w"> </span>tests/<span class="w"> </span>--frontrun-report<span class="w"> </span>dpor_report.html
+<p><strong>Generating a report from pytest</strong> — pass <code class="docutils literal notranslate"><span class="pre">--frontrun-report</span> <span class="pre">PATH</span></code> to
+<code class="docutils literal notranslate"><span class="pre">pytest</span></code> (or <code class="docutils literal notranslate"><span class="pre">frontrun</span> <span class="pre">pytest</span></code> when C-level <code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code> I/O interception
+is needed):</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pytest<span class="w"> </span>tests/<span class="w"> </span>--frontrun-report<span class="w"> </span>dpor_report.html
+frontrun<span class="w"> </span>pytest<span class="w"> </span>tests/<span class="w"> </span>--frontrun-report<span class="w"> </span>dpor_report.html
 </pre></div>
 </div>
 <p><strong>Generating a report from a script</strong> — set <code class="docutils literal notranslate"><span class="pre">_global_report_path</span></code> before
@@ -535,7 +537,9 @@ A single <code class="docutils literal notranslate"><span class="pre">UPDATE</sp
 <li><p><a class="reference external" href="_static/dpor_dining_philosophers.html">Dining philosophers (3)</a>:
 Three philosophers always grab the left fork first, creating a circular wait.</p></li>
 </ul>
-<p>Run any example directly to regenerate its report:</p>
+<p>Run any example directly to regenerate its report (the <code class="docutils literal notranslate"><span class="pre">frontrun</span></code> wrapper
+enables C-level <code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code> I/O interception and startup lock patching;
+pure-Python scripts also run directly under plain <code class="docutils literal notranslate"><span class="pre">python</span></code>):</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">frontrun</span> <span class="n">python</span> <span class="n">examples</span><span class="o">/</span><span class="n">dpor_bank_transfer</span><span class="o">.</span><span class="n">py</span> <span class="n">my_report</span><span class="o">.</span><span class="n">html</span>
 <span class="n">frontrun</span> <span class="n">python</span> <span class="n">examples</span><span class="o">/</span><span class="n">dpor_bank_transfer_locked</span><span class="o">.</span><span class="n">py</span> <span class="n">my_report</span><span class="o">.</span><span class="n">html</span>
 <span class="n">frontrun</span> <span class="n">python</span> <span class="n">examples</span><span class="o">/</span><span class="n">dpor_sqlite_counter</span><span class="o">.</span><span class="n">py</span> <span class="n">my_report</span><span class="o">.</span><span class="n">html</span>
@@ -642,7 +646,7 @@ interception via <code class="docutils literal notranslate"><span class="pre">LD
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

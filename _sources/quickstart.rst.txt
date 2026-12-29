@@ -6,10 +6,9 @@ Finding a race automatically
 
 The front door is :func:`frontrun.explore`: hand it a way to build shared
 state, some workers, and an invariant, and DPOR systematically explores
-meaningfully different thread interleavings (up to ``preemption_bound=2`` by
-default) until one breaks the invariant or the explored space is clean. Pass
-``preemption_bound=None`` and check ``result.exhausted is True`` for an
-unbounded proof over modeled accesses. No annotations needed:
+meaningfully different thread interleavings until one breaks the invariant or
+the explored space is clean --- no annotations, no ``sleep()`` tuning, and no
+flaky retries:
 
 .. code-block:: python
 
@@ -32,12 +31,32 @@ unbounded proof over modeled accesses. No annotations needed:
        )
        result.assert_holds()
 
-Run it through the ``frontrun`` CLI wrapper --- plain ``pytest`` skips
-``frontrun.explore()`` tests (see :doc:`installation`):
+Run it directly with plain ``pytest`` --- no wrapper or special flags needed
+for pure-Python threading code:
 
 .. code-block:: bash
 
-   frontrun pytest test_counter.py
+   pytest test_counter.py
+
+For pre-imported libraries or timed acquires on pre-existing locks, pass
+``pytest --frontrun-patch-locks`` to patch ``threading`` and ``queue`` before
+``conftest.py`` and test imports (and skip native-lock inspection overhead).
+For tests involving C-level I/O, run ``frontrun pytest test_counter.py``.
+Plain ``pytest`` emits a once-per-process
+:class:`~frontrun.FrontrunEnvironmentWarning` (a ``UserWarning`` subclass);
+see the :ref:`pytest plugin guide <pytest-plugin>` for full details.
+
+.. note::
+
+   **Coverage & bounds:** By default, DPOR explores up to
+   ``preemption_bound=2`` preemptions per execution. Pass
+   ``preemption_bound=None`` for unbounded coverage over modeled accesses and
+   check ``result.exhausted is True`` (reported uniformly as a ``bool`` across
+   thread, async, marker, and process modes).
+
+If you use an AI coding agent (Claude Code, OpenAI Codex, or Antigravity), you
+can also install the bundled Frontrun skill with
+``gh skill install lucaswiman/frontrun frontrun``.
 
 The failure output names the conflicting accesses, shows the interleaved
 source-line trace, and replays the counterexample schedule to confirm it

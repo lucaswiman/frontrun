@@ -297,6 +297,7 @@ choice — see <a class="reference internal" href="virtual_clock.html"><span cla
 <li class="toctree-l2"><a class="reference internal" href="installation.html#optional-extras">Optional extras</a></li>
 <li class="toctree-l2"><a class="reference internal" href="installation.html#cli-setup">CLI Setup</a></li>
 <li class="toctree-l2"><a class="reference internal" href="installation.html#pytest-plugin">Pytest Plugin</a></li>
+<li class="toctree-l2"><a class="reference internal" href="installation.html#ai-coding-agent-skill">AI Coding Agent Skill</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="quickstart.html">Quick Start</a><ul>
@@ -331,7 +332,7 @@ choice — see <a class="reference internal" href="virtual_clock.html"><span cla
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="case_studies.html">Case Studies: Races in Real, Unmodified Libraries</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="case_studies.html#sendgrid-a-reused-api-client-corrupts-one-request-s-headers-with-another-s">sendgrid: a reused API client corrupts one request’s headers with another’s</a></li>
+<li class="toctree-l2"><a class="reference internal" href="case_studies.html#kafka-python-a-concurrent-metadata-refresh-causes-keyerror-in-partition-lookups">kafka-python: a concurrent metadata refresh causes <code class="docutils literal notranslate"><span class="pre">KeyError</span></code> in partition lookups</a></li>
 <li class="toctree-l2"><a class="reference internal" href="case_studies.html#python-socketio-a-lost-room-registration-under-async-mode-threading">python-socketio: a lost room registration under <code class="docutils literal notranslate"><span class="pre">async_mode='threading'</span></code></a></li>
 <li class="toctree-l2"><a class="reference internal" href="case_studies.html#reading-these-traces">Reading these traces</a></li>
 </ul>
@@ -456,7 +457,6 @@ choice — see <a class="reference internal" href="virtual_clock.html"><span cla
 <li class="toctree-l1"><a class="reference internal" href="internals.html">How It Works Under the Hood</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="internals.html#python-bytecode-and-the-interleaving-problem">Python bytecode and the interleaving problem</a></li>
 <li class="toctree-l2"><a class="reference internal" href="internals.html#sys-settrace-line-level-and-opcode-level-tracing"><code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code>: line-level and opcode-level tracing</a></li>
-<li class="toctree-l2"><a class="reference internal" href="internals.html#sys-setprofile-detecting-c-level-calls"><code class="docutils literal notranslate"><span class="pre">sys.setprofile</span></code>: detecting C-level calls</a></li>
 <li class="toctree-l2"><a class="reference internal" href="internals.html#monkey-patching-cooperative-primitives-and-i-o-detection">Monkey-patching: cooperative primitives and I/O detection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="internals.html#ld-preload-c-level-i-o-interception"><code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code>: C-level I/O interception</a></li>
 <li class="toctree-l2"><a class="reference internal" href="internals.html#putting-the-layers-together">Putting the layers together</a></li>
@@ -506,9 +506,10 @@ interleaving, no annotations needed:</p>
     <span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>  <span class="c1"># fails with the exact racy interleaving</span>
 </pre></div>
 </div>
-<p>Start with <a class="reference internal" href="quickstart.html"><span class="doc">Quick Start</span></a>, then <a class="reference internal" href="dpor_guide.html"><span class="doc">DPOR in Practice</span></a> for systematic race
-finding. For races frontrun has found in real, unmodified PyPI packages, see
-<a class="reference internal" href="case_studies.html"><span class="doc">Case Studies: Races in Real, Unmodified Libraries</span></a>.</p>
+<p>Run it directly with <code class="docutils literal notranslate"><span class="pre">pytest</span></code> or use <code class="docutils literal notranslate"><span class="pre">frontrun</span> <span class="pre">pytest</span></code> for startup lock
+patching and C-level SQL/Redis I/O. Start with <a class="reference internal" href="quickstart.html"><span class="doc">Quick Start</span></a>,
+then <a class="reference internal" href="dpor_guide.html"><span class="doc">DPOR in Practice</span></a> for systematic race finding. For races frontrun has found
+in real, unmodified PyPI packages, see <a class="reference internal" href="case_studies.html"><span class="doc">Case Studies: Races in Real, Unmodified Libraries</span></a>.</p>
 </section>
 </section>
 <section id="indices-and-tables">
@@ -579,7 +580,7 @@ finding. For races frontrun has found in real, unmodified PyPI packages, see
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

@@ -7,8 +7,8 @@
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://lucaswiman.github.io/frontrun/installation.html" />
 <meta property="og:site_name" content="Frontrun" />
-<meta property="og:description" content="Frontrun requires Python 3.11 or later. Optional extras: The ergonomic frontrun.explore(execution=&quot;process&quot;) entry point serialises worker callables and setup() state with dill, shipped a..." />
-<meta name="description" content="Frontrun requires Python 3.11 or later. Optional extras: The ergonomic frontrun.explore(execution=&quot;process&quot;) entry point serialises worker callables and setup() state with dill, shipped a..." />
+<meta property="og:description" content="Frontrun requires Python 3.11 or later. Supported free-threaded builds are Python 3.14t and 3.15t. Optional extras: The ergonomic frontrun.explore(execution=&quot;process&quot;) entry point seriali..." />
+<meta name="description" content="Frontrun requires Python 3.11 or later. Supported free-threaded builds are Python 3.14t and 3.15t. Optional extras: The ergonomic frontrun.explore(execution=&quot;process&quot;) entry point seriali..." />
 <meta name="twitter:card" content="summary">
 <link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="Quick Start" href="quickstart.html"><link rel="prev" title="Frontrun Documentation" href="index.html">
         <link rel="canonical" href="https://lucaswiman.github.io/frontrun/installation.html">
@@ -263,14 +263,16 @@
         <article role="main" id="furo-main-content">
           <section id="installation">
 <h1>Installation<a class="headerlink" href="#installation" title="Link to this heading">¶</a></h1>
-<p>Frontrun requires Python 3.11 or later.</p>
+<p>Frontrun requires Python 3.11 or later. Supported free-threaded builds are
+Python 3.14t and 3.15t.</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span>frontrun
 </pre></div>
 </div>
 <section id="optional-extras">
 <h2>Optional extras<a class="headerlink" href="#optional-extras" title="Link to this heading">¶</a></h2>
 <p>The ergonomic <code class="docutils literal notranslate"><span class="pre">frontrun.explore(execution=&quot;process&quot;)</span></code> entry point serialises
-worker callables and <code class="docutils literal notranslate"><span class="pre">setup()</span></code> state with <a class="reference external" href="https://pypi.org/project/dill/">dill</a>, shipped as the <code class="docutils literal notranslate"><span class="pre">process</span></code> extra:</p>
+worker callables and <code class="docutils literal notranslate"><span class="pre">setup()</span></code> state with <a class="reference external" href="https://pypi.org/project/dill/">dill</a> (and installs <code class="docutils literal notranslate"><span class="pre">sqlglot</span></code> for SQL
+interception in workers), shipped as the <code class="docutils literal notranslate"><span class="pre">process</span></code> extra:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"frontrun[process]"</span>
 </pre></div>
 </div>
@@ -310,21 +312,57 @@ CLI can find it.</p>
 </section>
 </section>
 <section id="pytest-plugin">
-<h2>Pytest Plugin<a class="headerlink" href="#pytest-plugin" title="Link to this heading">¶</a></h2>
-<p>Installing frontrun registers a pytest plugin via the <code class="docutils literal notranslate"><span class="pre">pytest11</span></code> entry point.
-The plugin patches <code class="docutils literal notranslate"><span class="pre">threading.Lock</span></code>, <code class="docutils literal notranslate"><span class="pre">threading.RLock</span></code>, <code class="docutils literal notranslate"><span class="pre">queue.Queue</span></code>,
-and related primitives with cooperative versions <strong>before test collection</strong>.</p>
-<p>Patching is <strong>on by default when running under the ``frontrun`` CLI</strong>.
-When running plain <code class="docutils literal notranslate"><span class="pre">pytest</span></code> without the CLI, patching is off unless
-explicitly requested:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>frontrun<span class="w"> </span>pytest<span class="w">                    </span><span class="c1"># cooperative lock patching is active (auto)</span>
-pytest<span class="w"> </span>--frontrun-patch-locks<span class="w">      </span><span class="c1"># explicitly enable without CLI</span>
-pytest<span class="w"> </span>--no-frontrun-patch-locks<span class="w">   </span><span class="c1"># explicitly disable even under CLI</span>
+<span id="id1"></span><h2>Pytest Plugin<a class="headerlink" href="#pytest-plugin" title="Link to this heading">¶</a></h2>
+<p>Install <code class="docutils literal notranslate"><span class="pre">pytest</span></code> separately with <code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">pytest</span></code> (and
+<code class="docutils literal notranslate"><span class="pre">pytest-asyncio</span></code> with <code class="docutils literal notranslate"><span class="pre">pytest</span> <span class="pre">--asyncio-mode=auto</span></code> for <code class="docutils literal notranslate"><span class="pre">async</span> <span class="pre">def</span></code>
+tests). Installing frontrun registers a pytest plugin via the <code class="docutils literal notranslate"><span class="pre">pytest11</span></code> entry point.
+When enabled, the plugin patches <code class="docutils literal notranslate"><span class="pre">threading.Lock</span></code>, <code class="docutils literal notranslate"><span class="pre">threading.RLock</span></code>,
+<code class="docutils literal notranslate"><span class="pre">queue.Queue</span></code>, and related primitives with cooperative versions before pytest
+imports the initial <code class="docutils literal notranslate"><span class="pre">conftest.py</span></code> files and test modules.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pytest<span class="w">                                      </span><span class="c1"># patch during exploration</span>
+pytest<span class="w"> </span>--frontrun-patch-locks<span class="w">               </span><span class="c1"># patch at startup</span>
+frontrun<span class="w"> </span>pytest<span class="w">                             </span><span class="c1"># startup patching and C-level I/O</span>
+frontrun<span class="w"> </span>pytest<span class="w"> </span>--no-frontrun-patch-locks<span class="w">   </span><span class="c1"># scoped patching and C-level I/O</span>
 </pre></div>
 </div>
-<p>Tests that use <code class="docutils literal notranslate"><span class="pre">frontrun.explore()</span></code> or <code class="docutils literal notranslate"><span class="pre">frontrun.explore_random()</span></code> will be
-automatically skipped when run without the frontrun CLI, preventing
-confusing failures when the environment isn’t properly set up.</p>
+<section id="choosing-when-to-patch-locks">
+<h3>Choosing when to patch locks<a class="headerlink" href="#choosing-when-to-patch-locks" title="Link to this heading">¶</a></h3>
+<p>With startup patching, DPOR and random exploration skip native lock inspection
+during exploration and replay. Use the high-level <code class="docutils literal notranslate"><span class="pre">threading</span></code> and <code class="docutils literal notranslate"><span class="pre">queue</span></code> APIs.
+A lock created or a constructor saved before the plugin runs, for example by
+pytest itself or another plugin, falls outside this mode’s coverage. Direct
+use of <code class="docutils literal notranslate"><span class="pre">_thread</span></code> is unsupported.</p>
+<p>If your workers use such early <code class="docutils literal notranslate"><span class="pre">threading.Lock</span></code> or <code class="docutils literal notranslate"><span class="pre">threading.RLock</span></code> instances,
+run with plain <code class="docutils literal notranslate"><span class="pre">pytest</span></code> or pass <code class="docutils literal notranslate"><span class="pre">--no-frontrun-patch-locks</span></code>. Frontrun then
+patches only during exploration and intercepts native lock calls in traced
+Python code. Plain runs emit a once-per-process
+<code class="xref py py-class docutils literal notranslate"><span class="pre">FrontrunEnvironmentWarning</span></code> (a <code class="docutils literal notranslate"><span class="pre">UserWarning</span></code> subclass,
+filterable with <code class="docutils literal notranslate"><span class="pre">ignore::frontrun.FrontrunEnvironmentWarning</span></code>).</p>
+<p>Pre-opcode interception covers common operations on pre-existing native locks
+(<code class="docutils literal notranslate"><span class="pre">with</span> <span class="pre">lock:</span></code>, <code class="docutils literal notranslate"><span class="pre">acquire()</span></code>, non-blocking <code class="docutils literal notranslate"><span class="pre">acquire(False)</span></code> /
+<code class="docutils literal notranslate"><span class="pre">acquire(blocking=False)</span></code>, <code class="docutils literal notranslate"><span class="pre">release()</span></code>, and <code class="docutils literal notranslate"><span class="pre">locked()</span></code>). If a
+pre-existing native lock is called with a positive <code class="docutils literal notranslate"><span class="pre">timeout=</span></code> or with
+dynamically computed arguments or a descriptor receiver that cannot be resolved
+safely pre-opcode, frontrun fails closed as inconclusive. Run with
+<code class="docutils literal notranslate"><span class="pre">pytest</span> <span class="pre">--frontrun-patch-locks</span></code> or <code class="docutils literal notranslate"><span class="pre">frontrun</span> <span class="pre">pytest</span></code>, or create the lock
+inside <code class="docutils literal notranslate"><span class="pre">setup()</span></code> with <code class="docutils literal notranslate"><span class="pre">threading.Lock()</span></code> / <code class="docutils literal notranslate"><span class="pre">threading.RLock()</span></code> so it is
+cooperative from the start.</p>
+</section>
+</section>
+<section id="ai-coding-agent-skill">
+<h2>AI Coding Agent Skill<a class="headerlink" href="#ai-coding-agent-skill" title="Link to this heading">¶</a></h2>
+<p>Frontrun ships an Agent Skill at <code class="docutils literal notranslate"><span class="pre">skills/frontrun/SKILL.md</span></code>. Install it with
+the GitHub CLI (v2.90+):</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gh<span class="w"> </span>skill<span class="w"> </span>install<span class="w"> </span>lucaswiman/frontrun<span class="w"> </span>frontrun
+<span class="c1"># Or target a specific agent:</span>
+gh<span class="w"> </span>skill<span class="w"> </span>install<span class="w"> </span>lucaswiman/frontrun<span class="w"> </span>frontrun<span class="w"> </span>--agent<span class="w"> </span>claude-code
+gh<span class="w"> </span>skill<span class="w"> </span>install<span class="w"> </span>lucaswiman/frontrun<span class="w"> </span>frontrun<span class="w"> </span>--agent<span class="w"> </span>codex
+gh<span class="w"> </span>skill<span class="w"> </span>install<span class="w"> </span>lucaswiman/frontrun<span class="w"> </span>frontrun<span class="w"> </span>--agent<span class="w"> </span>antigravity
+</pre></div>
+</div>
+<p>Without <code class="docutils literal notranslate"><span class="pre">gh</span> <span class="pre">skill</span></code>, copy <code class="docutils literal notranslate"><span class="pre">skills/frontrun/SKILL.md</span></code> to
+<code class="docutils literal notranslate"><span class="pre">.claude/skills/frontrun/SKILL.md</span></code> (Claude Code) or
+<code class="docutils literal notranslate"><span class="pre">.agents/skills/frontrun/SKILL.md</span></code> (OpenAI Codex / Antigravity).</p>
 </section>
 </section>
 
@@ -389,7 +427,11 @@ confusing failures when the environment isn’t properly set up.</p>
 <li><a class="reference internal" href="#building-the-i-o-library-from-source">Building the I/O Library from source</a></li>
 </ul>
 </li>
-<li><a class="reference internal" href="#pytest-plugin">Pytest Plugin</a></li>
+<li><a class="reference internal" href="#pytest-plugin">Pytest Plugin</a><ul>
+<li><a class="reference internal" href="#choosing-when-to-patch-locks">Choosing when to patch locks</a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#ai-coding-agent-skill">AI Coding Agent Skill</a></li>
 </ul>
 </li>
 </ul>
@@ -401,7 +443,7 @@ confusing failures when the environment isn’t properly set up.</p>
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

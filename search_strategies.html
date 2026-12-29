@@ -632,7 +632,9 @@ when used with <code class="docutils literal notranslate"><span class="pre">stop
 <section id="api-usage">
 <h2><a class="toc-backref" href="#id17" role="doc-backlink">API usage</a><a class="headerlink" href="#api-usage" title="Link to this heading">¶</a></h2>
 <p>The search strategy is set via the <code class="docutils literal notranslate"><span class="pre">search</span></code> parameter to
-<code class="docutils literal notranslate"><span class="pre">frontrun.explore()</span></code> — a single string, with the optional seed appended
+<code class="docutils literal notranslate"><span class="pre">frontrun.explore()</span></code> (supported by sync DPOR and <code class="docutils literal notranslate"><span class="pre">execution=&quot;process&quot;</span></code>;
+async DPOR raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> if <code class="docutils literal notranslate"><span class="pre">search</span></code> is set) — a single string,
+with the optional seed appended
 after a colon.  Unknown spellings raise <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> (note the hyphens:
 <code class="docutils literal notranslate"><span class="pre">&quot;bit-reversal&quot;</span></code>, not <code class="docutils literal notranslate"><span class="pre">&quot;bit_reversal&quot;</span></code>).  This is distinct from the
 <code class="docutils literal notranslate"><span class="pre">strategy</span></code> parameter, which selects the exploration approach
@@ -765,7 +767,7 @@ clocks, conflict detection, and data structures.</p></li>
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

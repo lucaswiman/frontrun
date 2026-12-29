@@ -247,7 +247,8 @@
 <span></span><span class="sd">"""</span>
 <span class="sd">Bytecode-level deterministic concurrency testing.</span>
 
-<span class="sd">Uses sys.settrace with f_trace_opcodes to intercept execution at every</span>
+<span class="sd">Uses sys.monitoring on Python 3.12+ (falling back to sys.settrace with</span>
+<span class="sd">f_trace_opcodes on Python 3.11) to intercept execution at every</span>
 <span class="sd">bytecode instruction, enabling fine-grained control over thread interleaving.</span>
 
 <span class="sd">This pairs naturally with property-based testing: rather than specifying exact</span>
@@ -292,12 +293,15 @@
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._certificate</span><span class="w"> </span><span class="kn">import</span> <span class="n">PassEvidence</span><span class="p">,</span> <span class="n">certify_pass</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._cooperative</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">SchedulerCondition</span><span class="p">,</span>
+    <span class="n">UnmodeledLockCallError</span><span class="p">,</span>
     <span class="n">clear_context</span><span class="p">,</span>
-    <span class="n">patch_locks</span><span class="p">,</span>
-    <span class="n">real_condition</span><span class="p">,</span>
+    <span class="n">flush_pending_raw_lock_ops</span><span class="p">,</span>
+    <span class="n">inspect_native_locks</span><span class="p">,</span>
+    <span class="n">patch_locks_for_run</span><span class="p">,</span>
     <span class="n">real_lock</span><span class="p">,</span>
     <span class="n">set_context</span><span class="p">,</span>
-    <span class="n">unpatch_locks</span><span class="p">,</span>
+    <span class="n">unpatch_locks_for_run</span><span class="p">,</span>
     <span class="n">unpatch_sleep</span><span class="p">,</span>
 <span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._cooperative</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
@@ -314,10 +318,14 @@
 <span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._opcode_observer</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
     <span class="n">OpcodeTraceHandle</span><span class="p">,</span>
+    <span class="n">ShadowStack</span><span class="p">,</span>
     <span class="n">install_thread_opcode_trace</span><span class="p">,</span>
+    <span class="n">intercept_raw_lock_for_random</span><span class="p">,</span>
+    <span class="n">random_shadow_limit</span><span class="p">,</span>
     <span class="n">start_opcode_trace</span><span class="p">,</span>
     <span class="n">stop_opcode_trace</span><span class="p">,</span>
     <span class="n">uninstall_thread_opcode_trace</span><span class="p">,</span>
+    <span class="n">unwind_shadow_stack_for_exception</span><span class="p">,</span>
 <span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._random_schedules</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
     <span class="n">burst_round</span><span class="p">,</span>
@@ -337,7 +345,7 @@
     <span class="n">clock_scope</span><span class="p">,</span>
     <span class="n">warn_if_captured_time_reference</span><span class="p">,</span>
 <span class="p">)</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">frontrun.cli</span><span class="w"> </span><span class="kn">import</span> <span class="n">require_active</span> <span class="k">as</span> <span class="n">_require_frontrun_env</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">frontrun.cli</span><span class="w"> </span><span class="kn">import</span> <span class="n">warn_if_unpatched_env</span> <span class="k">as</span> <span class="n">_warn_if_unpatched_env</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun.common</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
     <span class="n">InterleavingResult</span><span class="p">,</span>
     <span class="n">_call_sync_setup</span><span class="p">,</span>
@@ -414,7 +422,7 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">_extend_rng</span> <span class="o">=</span> <span class="n">random</span><span class="o">.</span><span class="n">Random</span><span class="p">(</span><span class="nb">hash</span><span class="p">(</span><span class="nb">tuple</span><span class="p">(</span><span class="n">schedule</span><span class="p">))</span> <span class="o">&amp;</span> <span class="mh">0xFFFFFFFF</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_index</span> <span class="o">=</span> <span class="mi">0</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_lock</span> <span class="o">=</span> <span class="n">real_lock</span><span class="p">()</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span> <span class="o">=</span> <span class="n">real_condition</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_lock</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_condition</span> <span class="o">=</span> <span class="n">SchedulerCondition</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_lock</span><span class="p">)</span>
         <span class="c1"># Shared virtual-clock protocol.  Random exploration has no DPOR engine,</span>
         <span class="c1"># so the block/unblock/sync callbacks default to no-ops; the port still</span>
         <span class="c1"># owns the single DeadlineCoordinator and the blocking-spin flags.</span>
@@ -787,11 +795,28 @@
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">scheduler</span><span class="p">:</span> <span class="n">OpcodeScheduler</span><span class="p">,</span> <span class="n">detect_io</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">):</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span> <span class="o">=</span> <span class="n">scheduler</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">inspect_native_locks</span> <span class="o">=</span> <span class="n">inspect_native_locks</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">detect_io</span> <span class="o">=</span> <span class="n">detect_io</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">threads</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">threading</span><span class="o">.</span><span class="n">Thread</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">errors</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="ne">BaseException</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">worker_originated_errors</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="ne">BaseException</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_opcode_handle</span><span class="p">:</span> <span class="n">OpcodeTraceHandle</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shadow_stacks</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">ShadowStack</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shadow_stacks_lock</span> <span class="o">=</span> <span class="n">real_lock</span><span class="p">()</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">get_shadow_stack</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">frame_id</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">ShadowStack</span><span class="p">:</span>
+        <span class="n">stack</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_shadow_stacks</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">frame_id</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">stack</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_shadow_stacks_lock</span><span class="p">:</span>
+                <span class="n">stack</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_shadow_stacks</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">frame_id</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">stack</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">stack</span> <span class="o">=</span> <span class="n">ShadowStack</span><span class="p">()</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shadow_stacks</span><span class="p">[</span><span class="n">frame_id</span><span class="p">]</span> <span class="o">=</span> <span class="n">stack</span>
+        <span class="k">return</span> <span class="n">stack</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">remove_shadow_stack</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">frame_id</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_shadow_stacks_lock</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_shadow_stacks</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">frame_id</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">patch_scope</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">patch_sleep</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">):</span>
         <span class="c1"># The time.* patch is owned by the caller's clock_scope, held once</span>
@@ -799,7 +824,7 @@
         <span class="k">return</span> <span class="n">instrumentation_scope</span><span class="p">(</span>
             <span class="p">[</span>
                 <span class="p">(</span><span class="n">install_wait_for_graph</span><span class="p">,</span> <span class="n">uninstall_wait_for_graph</span><span class="p">,</span> <span class="kc">True</span><span class="p">),</span>
-                <span class="p">(</span><span class="n">patch_locks</span><span class="p">,</span> <span class="n">unpatch_locks</span><span class="p">,</span> <span class="kc">True</span><span class="p">),</span>
+                <span class="p">(</span><span class="n">patch_locks_for_run</span><span class="p">,</span> <span class="n">unpatch_locks_for_run</span><span class="p">,</span> <span class="kc">True</span><span class="p">),</span>
                 <span class="p">(</span><span class="n">patch_io</span><span class="p">,</span> <span class="n">unpatch_io</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">detect_io</span><span class="p">),</span>
                 <span class="p">(</span><span class="n">patch_sql</span><span class="p">,</span> <span class="n">unpatch_sql</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">detect_io</span><span class="p">),</span>
                 <span class="p">(</span><span class="n">_patch_sleep</span><span class="p">,</span> <span class="n">unpatch_sleep</span><span class="p">,</span> <span class="n">patch_sleep</span><span class="p">),</span>
@@ -814,13 +839,17 @@
 <span class="sd">        only constructs the trace callback; per-thread activation happens</span>
 <span class="sd">        in :meth:`_thread_runtime` via ``install_thread_opcode_trace``.</span>
 
-<span class="sd">        Uses the OPTIMIZER tool ID slot (DPOR uses PROFILER) and skips</span>
-<span class="sd">        PY_RETURN registration since BytecodeShuffler does not maintain a</span>
-<span class="sd">        shadow stack.</span>
+<span class="sd">        Uses the OPTIMIZER tool ID slot (DPOR uses PROFILER). Only the</span>
+<span class="sd">        portions of frames that can feed native calls need a shadow stack.</span>
 <span class="sd">        """</span>
         <span class="n">scheduler</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span>
         <span class="n">recorder</span> <span class="o">=</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">trace_recorder</span>
+        <span class="n">inspect_locks</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">inspect_native_locks</span>
         <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun._cooperative</span><span class="w"> </span><span class="kn">import</span> <span class="n">_scheduler_tls</span>
+
+        <span class="c1"># Keep a single immutable snapshot. Different managed threads may</span>
+        <span class="c1"># switch frames between reading this cache and using its contents.</span>
+        <span class="n">last</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Any</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="kc">None</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span>
 
         <span class="k">def</span><span class="w"> </span><span class="nf">_get_tid</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">tid</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">_scheduler_tls</span><span class="p">,</span> <span class="s2">"thread_id"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
@@ -834,9 +863,18 @@
             <span class="k">return</span> <span class="n">tid</span>  <span class="c1"># type: ignore[no-any-return]</span>
 
         <span class="k">def</span><span class="w"> </span><span class="nf">_on_opcode</span><span class="p">(</span><span class="n">code</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">offset</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">frame</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">tid</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="k">nonlocal</span> <span class="n">last</span>
             <span class="k">if</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">_clock_diagnostics</span><span class="p">:</span>
                 <span class="n">warn_if_captured_time_reference</span><span class="p">(</span><span class="n">frame</span><span class="p">)</span>
             <span class="n">scheduler</span><span class="o">.</span><span class="n">wait_for_turn</span><span class="p">(</span><span class="n">tid</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">inspect_locks</span><span class="p">:</span>
+                <span class="n">cached_code</span><span class="p">,</span> <span class="n">limit</span> <span class="o">=</span> <span class="n">last</span>
+                <span class="k">if</span> <span class="n">code</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">cached_code</span><span class="p">:</span>
+                    <span class="n">limit</span> <span class="o">=</span> <span class="n">random_shadow_limit</span><span class="p">(</span><span class="n">code</span><span class="p">)</span>
+                    <span class="n">last</span> <span class="o">=</span> <span class="p">(</span><span class="n">code</span><span class="p">,</span> <span class="n">limit</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">offset</span> <span class="o">&lt;=</span> <span class="n">limit</span><span class="p">:</span>
+                    <span class="n">shadow</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_shadow_stack</span><span class="p">(</span><span class="nb">id</span><span class="p">(</span><span class="n">frame</span><span class="p">))</span>
+                    <span class="n">intercept_raw_lock_for_random</span><span class="p">(</span><span class="n">code</span><span class="p">,</span> <span class="n">offset</span><span class="p">,</span> <span class="n">frame</span><span class="p">,</span> <span class="n">shadow</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">recorder</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="n">recorder</span><span class="o">.</span><span class="n">record_from_opcode</span><span class="p">(</span><span class="n">tid</span><span class="p">,</span> <span class="n">frame</span><span class="p">)</span>
             <span class="c1"># Signal "yielded" so make_settrace_callback applies the CPython</span>
@@ -849,13 +887,19 @@
             <span class="c1"># the settrace path; 3.12+ monitoring ignores this return value).</span>
             <span class="k">return</span> <span class="kc">True</span>
 
+        <span class="k">def</span><span class="w"> </span><span class="nf">_on_exception_handled</span><span class="p">(</span><span class="n">code</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">offset</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">frame</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">_tid</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">unwind_shadow_stack_for_exception</span><span class="p">(</span><span class="n">code</span><span class="p">,</span> <span class="n">offset</span><span class="p">,</span> <span class="n">frame</span><span class="p">,</span> <span class="bp">self</span><span class="p">)</span>
+
         <span class="bp">self</span><span class="o">.</span><span class="n">_opcode_handle</span> <span class="o">=</span> <span class="n">start_opcode_trace</span><span class="p">(</span>
             <span class="n">get_thread_id</span><span class="o">=</span><span class="n">_get_tid</span><span class="p">,</span>
             <span class="n">on_opcode</span><span class="o">=</span><span class="n">_on_opcode</span><span class="p">,</span>
+            <span class="n">remove_shadow_stack</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">remove_shadow_stack</span> <span class="k">if</span> <span class="n">inspect_locks</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
+            <span class="n">on_exception_handled</span><span class="o">=</span><span class="n">_on_exception_handled</span> <span class="k">if</span> <span class="n">inspect_locks</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
             <span class="n">is_active</span><span class="o">=</span><span class="k">lambda</span><span class="p">:</span> <span class="ow">not</span> <span class="p">(</span><span class="n">scheduler</span><span class="o">.</span><span class="n">_finished</span> <span class="ow">or</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">_error</span><span class="p">),</span>
             <span class="n">tool_name</span><span class="o">=</span><span class="s2">"frontrun-bytecode"</span><span class="p">,</span>
             <span class="n">tool_kind</span><span class="o">=</span><span class="s2">"optimizer"</span><span class="p">,</span>
-            <span class="n">monitor_returns</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+            <span class="n">monitor_returns</span><span class="o">=</span><span class="n">inspect_locks</span><span class="p">,</span>
+            <span class="n">inspect_locks</span><span class="o">=</span><span class="n">inspect_locks</span><span class="p">,</span>
         <span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_stop_opcode_trace</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
@@ -923,6 +967,8 @@
         <span class="k">finally</span><span class="p">:</span>
             <span class="k">if</span> <span class="n">handle</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="n">uninstall_thread_opcode_trace</span><span class="p">(</span><span class="n">handle</span><span class="p">)</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">inspect_native_locks</span><span class="p">:</span>
+                <span class="n">flush_pending_raw_lock_ops</span><span class="p">()</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_teardown_io_reporter</span><span class="p">()</span>
             <span class="n">set_dpor_scheduler</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span>
             <span class="n">set_dpor_thread_id</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span>
@@ -1116,7 +1162,7 @@
                 <span class="n">_recorded_schedule</span><span class="p">[:]</span> <span class="o">=</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">schedule</span><span class="p">[:</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">_index</span><span class="p">]</span>
         <span class="c1"># Re-raise DeadlockError so callers (e.g. reproduction logic) can</span>
         <span class="c1"># detect that a deadlock occurred during replay.</span>
-        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">scheduler</span><span class="o">.</span><span class="n">_error</span><span class="p">,</span> <span class="n">DeadlockError</span><span class="p">):</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">scheduler</span><span class="o">.</span><span class="n">_error</span><span class="p">,</span> <span class="p">(</span><span class="n">DeadlockError</span><span class="p">,</span> <span class="n">UnmodeledLockCallError</span><span class="p">)):</span>
             <span class="k">raise</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">_error</span>
         <span class="c1"># Surface a timeout (from runner.run or a scheduler-recorded</span>
         <span class="c1"># TimeoutError) instead of returning a state that timed-out daemon</span>
@@ -1157,10 +1203,10 @@
 
 <span class="sd">    .. note::</span>
 
-<span class="sd">       When running under **pytest**, this function requires the</span>
-<span class="sd">       ``frontrun`` CLI wrapper (``frontrun pytest ...``) or the</span>
-<span class="sd">       ``--frontrun-patch-locks`` flag.  Without it, the test is</span>
-<span class="sd">       automatically skipped.</span>
+<span class="sd">       Plain ``python`` and ``pytest`` use scoped patching and intercept native</span>
+<span class="sd">       lock calls in traced Python code. With ``pytest --frontrun-patch-locks``</span>
+<span class="sd">       or ``frontrun pytest``, patching starts before initial ``conftest.py``</span>
+<span class="sd">       imports and workers skip native lock inspection.</span>
 
 <span class="sd">    Generates random opcode-level schedules and tests whether the invariant</span>
 <span class="sd">    holds under each one. If a violation is found, returns immediately with</span>
@@ -1221,7 +1267,7 @@
 <span class="sd">        field reports how many distinct execution orderings were observed,</span>
 <span class="sd">        providing a lower bound on exploration coverage.</span>
 <span class="sd">    """</span>
-    <span class="n">_require_frontrun_env</span><span class="p">(</span><span class="s2">"explore_random"</span><span class="p">)</span>
+    <span class="n">_warn_if_unpatched_env</span><span class="p">(</span><span class="s2">"explore_random"</span><span class="p">)</span>
     <span class="n">clock_config</span> <span class="o">=</span> <span class="n">validate_random_exploration_params</span><span class="p">(</span>
         <span class="n">max_attempts</span><span class="o">=</span><span class="n">max_attempts</span><span class="p">,</span>
         <span class="n">total_timeout</span><span class="o">=</span><span class="n">total_timeout</span><span class="p">,</span>
@@ -1285,6 +1331,12 @@
                 <span class="n">result</span><span class="o">.</span><span class="n">explanation</span> <span class="o">=</span> <span class="p">(</span>
                     <span class="sa">f</span><span class="s2">"Deadlock detected after </span><span class="si">{</span><span class="n">result</span><span class="o">.</span><span class="n">num_explored</span><span class="si">}</span><span class="s2"> interleaving(s).</span><span class="se">\n\n</span><span class="si">{</span><span class="n">dl_err</span><span class="o">.</span><span class="n">cycle_description</span><span class="si">}</span><span class="s2">"</span>
                 <span class="p">)</span>
+                <span class="k">return</span> <span class="n">result</span>
+            <span class="k">except</span> <span class="n">UnmodeledLockCallError</span> <span class="k">as</span> <span class="n">gap</span><span class="p">:</span>
+                <span class="n">result</span><span class="o">.</span><span class="n">num_explored</span> <span class="o">+=</span> <span class="mi">1</span>
+                <span class="n">seen_schedule_hashes</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">hash</span><span class="p">(</span><span class="nb">tuple</span><span class="p">(</span><span class="n">schedule</span><span class="p">)))</span>
+                <span class="n">result</span><span class="o">.</span><span class="n">unique_interleavings</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">seen_schedule_hashes</span><span class="p">)</span>
+                <span class="n">result</span><span class="o">.</span><span class="n">inconclusive_reason</span> <span class="o">=</span> <span class="n">result</span><span class="o">.</span><span class="n">explanation</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">gap</span><span class="p">)</span>
                 <span class="k">return</span> <span class="n">result</span>
             <span class="k">except</span> <span class="n">_MaxOpsExhaustedError</span><span class="p">:</span>
                 <span class="n">result</span><span class="o">.</span><span class="n">num_explored</span> <span class="o">+=</span> <span class="mi">1</span>
@@ -1382,7 +1434,7 @@
                                 <span class="n">replay_failed</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">check_invariant</span><span class="p">(</span><span class="n">invariant</span><span class="p">,</span> <span class="n">replay_state</span><span class="p">)</span>
                             <span class="k">if</span> <span class="n">replay_failed</span><span class="p">:</span>
                                 <span class="n">successes</span> <span class="o">+=</span> <span class="mi">1</span>
-                        <span class="k">except</span> <span class="p">(</span><span class="n">_WorkerExecutionError</span><span class="p">,</span> <span class="n">DeadlockError</span><span class="p">,</span> <span class="n">_MaxOpsExhaustedError</span><span class="p">):</span>
+                        <span class="k">except</span> <span class="p">(</span><span class="n">_WorkerExecutionError</span><span class="p">,</span> <span class="n">DeadlockError</span><span class="p">,</span> <span class="n">_MaxOpsExhaustedError</span><span class="p">,</span> <span class="n">UnmodeledLockCallError</span><span class="p">):</span>
                             <span class="k">pass</span>
                         <span class="k">except</span> <span class="ne">TimeoutError</span><span class="p">:</span>
                             <span class="c1"># Python threads cannot be killed safely; stop launching</span>
@@ -1479,7 +1531,7 @@
       
     </aside>
   </div>
-</div><script src="../../_static/documentation_options.js?v=486e5634"></script>
+</div><script src="../../_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../../_static/scripts/furo.js?v=46bd48cc"></script>

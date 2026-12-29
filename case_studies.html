@@ -279,110 +279,135 @@ across every meaningfully different schedule. The point of this page is that the
 same workflow that finds the lost update in the two-line counter on the front
 page works, without modification, on code you already depend on.</p>
 <p>Both write-ups include the complete test and the trace frontrun prints, verified
-against <code class="docutils literal notranslate"><span class="pre">python-http-client</span></code> 3.3.7 (the HTTP layer inside <code class="docutils literal notranslate"><span class="pre">sendgrid</span></code> 6.12.5)
-and <code class="docutils literal notranslate"><span class="pre">python-socketio</span></code> 5.16.3. To reproduce one yourself, put the test in a file
-and run it through the <code class="docutils literal notranslate"><span class="pre">frontrun</span></code> CLI (plain <code class="docutils literal notranslate"><span class="pre">pytest</span></code> skips
-<code class="docutils literal notranslate"><span class="pre">frontrun.explore()</span></code> tests — see <a class="reference internal" href="installation.html"><span class="doc">Installation</span></a>):</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span>frontrun<span class="w"> </span>python-http-client<span class="o">==</span><span class="m">3</span>.3.7<span class="w"> </span>python-socketio<span class="o">==</span><span class="m">5</span>.16.3
-frontrun<span class="w"> </span>pytest<span class="w"> </span>test_case_studies.py
+against <code class="docutils literal notranslate"><span class="pre">kafka-python</span></code> (latest <code class="docutils literal notranslate"><span class="pre">master</span></code> / <code class="docutils literal notranslate"><span class="pre">2.3+</span></code>) and <code class="docutils literal notranslate"><span class="pre">python-socketio</span></code>
+5.16.3. To reproduce one yourself, put the test in a file and run it directly
+with <code class="docutils literal notranslate"><span class="pre">pytest</span></code> (or <code class="docutils literal notranslate"><span class="pre">frontrun</span> <span class="pre">pytest</span></code> for full lock-patching and C-level I/O
+compatibility — see <a class="reference internal" href="installation.html"><span class="doc">Installation</span></a>):</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span>frontrun<span class="w"> </span>kafka-python<span class="w"> </span>python-socketio<span class="o">==</span><span class="m">5</span>.16.3
+pytest<span class="w"> </span>test_case_studies.py
 </pre></div>
 </div>
 <nav class="contents local" id="contents">
 <ul class="simple">
-<li><p><a class="reference internal" href="#sendgrid-a-reused-api-client-corrupts-one-request-s-headers-with-another-s" id="id1">sendgrid: a reused API client corrupts one request’s headers with another’s</a></p></li>
+<li><p><a class="reference internal" href="#kafka-python-a-concurrent-metadata-refresh-causes-keyerror-in-partition-lookups" id="id1">kafka-python: a concurrent metadata refresh causes <code class="docutils literal notranslate"><span class="pre">KeyError</span></code> in partition lookups</a></p></li>
 <li><p><a class="reference internal" href="#python-socketio-a-lost-room-registration-under-async-mode-threading" id="id2">python-socketio: a lost room registration under <code class="docutils literal notranslate"><span class="pre">async_mode='threading'</span></code></a></p></li>
 <li><p><a class="reference internal" href="#reading-these-traces" id="id3">Reading these traces</a></p></li>
 </ul>
 </nav>
-<section id="sendgrid-a-reused-api-client-corrupts-one-request-s-headers-with-another-s">
-<h2><a class="toc-backref" href="#id1" role="doc-backlink">sendgrid: a reused API client corrupts one request’s headers with another’s</a><a class="headerlink" href="#sendgrid-a-reused-api-client-corrupts-one-request-s-headers-with-another-s" title="Link to this heading">¶</a></h2>
-<p><strong>Library:</strong> <a class="reference external" href="https://github.com/sendgrid/python-http-client">python_http_client</a>
-3.3.7, the HTTP layer under the official
-<a class="reference external" href="https://github.com/sendgrid/sendgrid-python">sendgrid</a> client
-(6.12.5, ~10M downloads/month).</p>
-<p><strong>Category:</strong> correctness / data-integrity.</p>
-<p>sendgrid’s own documentation builds one <code class="docutils literal notranslate"><span class="pre">SendGridAPIClient</span></code> and reuses it for
-every request — the module-level singleton is the intended pattern. That client
-wraps a <code class="docutils literal notranslate"><span class="pre">python_http_client.Client</span></code> which holds a single mutable
-<code class="docutils literal notranslate"><span class="pre">request_headers</span></code> dict, and two methods mutate it with no synchronization.
-<code class="docutils literal notranslate"><span class="pre">_build_client()</span></code> (<code class="docutils literal notranslate"><span class="pre">client.py:157</span></code>) hands the <em>same</em> dict object to every
-URL-chained child client rather than copying it, and <code class="docutils literal notranslate"><span class="pre">_update_headers()</span></code> writes
-per-call headers straight into it (<code class="docutils literal notranslate"><span class="pre">client.py:145</span></code>):</p>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">_update_headers</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">request_headers</span><span class="p">):</span>
-    <span class="bp">self</span><span class="o">.</span><span class="n">request_headers</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">request_headers</span><span class="p">)</span>   <span class="c1"># mutates the shared dict</span>
+<section id="kafka-python-a-concurrent-metadata-refresh-causes-keyerror-in-partition-lookups">
+<h2><a class="toc-backref" href="#id1" role="doc-backlink">kafka-python: a concurrent metadata refresh causes <code class="docutils literal notranslate"><span class="pre">KeyError</span></code> in partition lookups</a><a class="headerlink" href="#kafka-python-a-concurrent-metadata-refresh-causes-keyerror-in-partition-lookups" title="Link to this heading">¶</a></h2>
+<p><strong>Library:</strong> <a class="reference external" href="https://github.com/dpkp/kafka-python">kafka-python</a>
+(~21M downloads/month) — the pure-Python Apache Kafka client.</p>
+<p><strong>Category:</strong> correctness / crash (TOCTOU double-read).</p>
+<p><code class="docutils literal notranslate"><span class="pre">ClusterMetadata</span></code> stores cluster topology in <code class="docutils literal notranslate"><span class="pre">self._partitions</span></code>, a dict
+mapping <code class="docutils literal notranslate"><span class="pre">topic</span> <span class="pre">-&gt;</span> <span class="pre">partition</span> <span class="pre">-&gt;</span> <span class="pre">PartitionMetadata</span></code>. A background sender thread
+periodically calls <code class="docutils literal notranslate"><span class="pre">update_metadata()</span></code> (<code class="docutils literal notranslate"><span class="pre">kafka/cluster.py:624</span></code>), which
+rebuilds the topology and swaps <code class="docutils literal notranslate"><span class="pre">self._partitions</span></code> wholesale under
+<code class="docutils literal notranslate"><span class="pre">self._lock</span></code>:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_lock</span><span class="p">:</span>
+    <span class="o">...</span>
+    <span class="bp">self</span><span class="o">.</span><span class="n">_partitions</span> <span class="o">=</span> <span class="n">_new_partitions</span>
 </pre></div>
 </div>
-<p>So when a threaded server (Flask/Django/FastAPI worker threads) reuses one
-client, every concurrent request is calling <code class="docutils literal notranslate"><span class="pre">update()</span></code> on one shared dict. If
-two requests carry their own per-call headers — an <code class="docutils literal notranslate"><span class="pre">Authorization</span></code> override,
-an <code class="docutils literal notranslate"><span class="pre">On-Behalf-Of</span></code> subuser, a custom <code class="docutils literal notranslate"><span class="pre">X-</span></code> header — one thread can build its
-outgoing HTTP request with the <em>other</em> thread’s headers.</p>
-<p>The test reproduces exactly that: one shared <code class="docutils literal notranslate"><span class="pre">Client</span></code>, two workers setting
-their own <code class="docutils literal notranslate"><span class="pre">X-Thread-Id</span></code> through the real <code class="docutils literal notranslate"><span class="pre">_update_headers</span></code> and reading it
-back the way the request-builder does. The invariant is that each worker must
-see its own header. One extra argument matters here: <code class="docutils literal notranslate"><span class="pre">request_headers</span></code> is a
-plain dict inside an installed package, which frontrun excludes from tracing by
-default, so we widen the filter with <code class="docutils literal notranslate"><span class="pre">trace_packages=[&quot;python_http_client*&quot;]</span></code>
-to let DPOR see the conflicting <code class="docutils literal notranslate"><span class="pre">dict.update</span></code> accesses inside the library:</p>
+<p>Meanwhile, the public lookup methods called on application threads —
+<code class="docutils literal notranslate"><span class="pre">partitions_for_topic()</span></code>, <code class="docutils literal notranslate"><span class="pre">available_partitions_for_topic()</span></code>, and
+<code class="docutils literal notranslate"><span class="pre">leader_for_partition()</span></code> — do <strong>not</strong> hold <code class="docutils literal notranslate"><span class="pre">self._lock</span></code> and read
+<code class="docutils literal notranslate"><span class="pre">self._partitions</span></code> multiple times (<code class="docutils literal notranslate"><span class="pre">kafka/cluster.py:282-284</span></code>):</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">partitions_for_topic</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">topic</span><span class="p">):</span>
+    <span class="k">if</span> <span class="n">topic</span> <span class="ow">not</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_partitions</span><span class="p">:</span>            <span class="c1"># READ 1 (unlocked)</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">return</span> <span class="nb">set</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_partitions</span><span class="p">[</span><span class="n">topic</span><span class="p">]</span><span class="o">.</span><span class="n">keys</span><span class="p">())</span>   <span class="c1"># READ 2 (unlocked)</span>
+</pre></div>
+</div>
+<p>If <code class="docutils literal notranslate"><span class="pre">update_metadata()</span></code> swaps in a new <code class="docutils literal notranslate"><span class="pre">_partitions</span></code> dict that omits
+<code class="docutils literal notranslate"><span class="pre">topic</span></code> (for example after a broker error for that topic or topic deletion)
+between the membership check and the subscript lookup, the second attribute
+load sees the new dict and raises an uncaught <code class="docutils literal notranslate"><span class="pre">KeyError</span></code>.</p>
+<p>The test drives the real <code class="docutils literal notranslate"><span class="pre">ClusterMetadata.partitions_for_topic()</span></code> and
+<code class="docutils literal notranslate"><span class="pre">ClusterMetadata.update_metadata()</span></code> with real <code class="docutils literal notranslate"><span class="pre">MetadataResponse</span></code> objects,
+and asserts that lookups never crash with an unhandled exception. One extra
+argument matters here: <code class="docutils literal notranslate"><span class="pre">ClusterMetadata</span></code> lives inside an installed package,
+which frontrun excludes from tracing by default, so we widen the filter with
+<code class="docutils literal notranslate"><span class="pre">trace_packages=[&quot;kafka*&quot;]</span></code> to let DPOR see the attribute reads and writes
+inside <code class="docutils literal notranslate"><span class="pre">kafka.cluster</span></code>:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">frontrun</span>
-<span class="kn">import</span><span class="w"> </span><span class="nn">python_http_client</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">kafka.cluster</span><span class="w"> </span><span class="kn">import</span> <span class="n">ClusterMetadata</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">kafka.protocol.metadata</span><span class="w"> </span><span class="kn">import</span> <span class="n">MetadataResponse</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">make_meta</span><span class="p">(</span><span class="n">topics</span><span class="p">):</span>
+    <span class="n">R</span> <span class="o">=</span> <span class="n">MetadataResponse</span>
+    <span class="k">return</span> <span class="n">R</span><span class="p">(</span>
+        <span class="n">brokers</span><span class="o">=</span><span class="p">[</span><span class="n">R</span><span class="o">.</span><span class="n">MetadataResponseBroker</span><span class="p">(</span>
+            <span class="n">node_id</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">host</span><span class="o">=</span><span class="s2">"localhost"</span><span class="p">,</span> <span class="n">port</span><span class="o">=</span><span class="mi">9092</span><span class="p">,</span> <span class="n">rack</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">version</span><span class="o">=</span><span class="mi">1</span>
+        <span class="p">)],</span>
+        <span class="n">controller_id</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+        <span class="n">topics</span><span class="o">=</span><span class="p">[</span>
+            <span class="n">R</span><span class="o">.</span><span class="n">MetadataResponseTopic</span><span class="p">(</span>
+                <span class="n">error_code</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+                <span class="n">name</span><span class="o">=</span><span class="n">topic</span><span class="p">,</span>
+                <span class="n">is_internal</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+                <span class="n">partitions</span><span class="o">=</span><span class="p">[</span>
+                    <span class="n">R</span><span class="o">.</span><span class="n">MetadataResponseTopic</span><span class="o">.</span><span class="n">MetadataResponsePartition</span><span class="p">(</span>
+                        <span class="n">error_code</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">partition_index</span><span class="o">=</span><span class="n">p</span><span class="p">,</span> <span class="n">leader_id</span><span class="o">=</span><span class="n">leader</span><span class="p">,</span>
+                        <span class="n">replica_nodes</span><span class="o">=</span><span class="p">[</span><span class="n">leader</span><span class="p">],</span> <span class="n">isr_nodes</span><span class="o">=</span><span class="p">[</span><span class="n">leader</span><span class="p">],</span> <span class="n">version</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span>
+                    <span class="p">)</span>
+                    <span class="k">for</span> <span class="n">p</span><span class="p">,</span> <span class="n">leader</span> <span class="ow">in</span> <span class="n">parts</span>
+                <span class="p">],</span>
+                <span class="n">version</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span>
+            <span class="p">)</span>
+            <span class="k">for</span> <span class="n">topic</span><span class="p">,</span> <span class="n">parts</span> <span class="ow">in</span> <span class="n">topics</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+        <span class="p">],</span>
+        <span class="n">version</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span>
+    <span class="p">)</span>
 
 <span class="k">class</span><span class="w"> </span><span class="nc">State</span><span class="p">:</span>
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
-        <span class="c1"># one shared client — the documented singleton pattern</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">client</span> <span class="o">=</span> <span class="n">python_http_client</span><span class="o">.</span><span class="n">Client</span><span class="p">(</span>
-            <span class="n">host</span><span class="o">=</span><span class="s2">"http://localhost:9999"</span><span class="p">,</span>
-            <span class="n">request_headers</span><span class="o">=</span><span class="p">{</span><span class="s2">"Authorization"</span><span class="p">:</span> <span class="s2">"Bearer test-key"</span><span class="p">},</span>
-            <span class="n">version</span><span class="o">=</span><span class="mi">3</span><span class="p">,</span>
-        <span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">seen</span> <span class="o">=</span> <span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">]</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">cluster</span> <span class="o">=</span> <span class="n">ClusterMetadata</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">cluster</span><span class="o">.</span><span class="n">update_metadata</span><span class="p">(</span><span class="n">make_meta</span><span class="p">({</span><span class="s2">"orders"</span><span class="p">:</span> <span class="p">[(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">),</span> <span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">)]}))</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">error</span> <span class="o">=</span> <span class="kc">None</span>
 
-<span class="k">def</span><span class="w"> </span><span class="nf">make_worker</span><span class="p">(</span><span class="n">i</span><span class="p">):</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">worker</span><span class="p">(</span><span class="n">s</span><span class="p">):</span>
-        <span class="n">s</span><span class="o">.</span><span class="n">client</span><span class="o">.</span><span class="n">_update_headers</span><span class="p">({</span><span class="s2">"X-Thread-Id"</span><span class="p">:</span> <span class="sa">f</span><span class="s2">"thread-</span><span class="si">{</span><span class="n">i</span><span class="si">}</span><span class="s2">"</span><span class="p">})</span>
-        <span class="n">s</span><span class="o">.</span><span class="n">seen</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">=</span> <span class="n">s</span><span class="o">.</span><span class="n">client</span><span class="o">.</span><span class="n">request_headers</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"X-Thread-Id"</span><span class="p">)</span>
-    <span class="k">return</span> <span class="n">worker</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">reader</span><span class="p">(</span><span class="n">s</span><span class="p">):</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="n">s</span><span class="o">.</span><span class="n">cluster</span><span class="o">.</span><span class="n">partitions_for_topic</span><span class="p">(</span><span class="s2">"orders"</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+        <span class="n">s</span><span class="o">.</span><span class="n">error</span> <span class="o">=</span> <span class="n">exc</span>
 
-<span class="k">def</span><span class="w"> </span><span class="nf">each_worker_sees_own_header</span><span class="p">(</span><span class="n">s</span><span class="p">):</span>
-    <span class="k">if</span> <span class="n">s</span><span class="o">.</span><span class="n">seen</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">s</span><span class="o">.</span><span class="n">seen</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="k">return</span> <span class="kc">True</span>
-    <span class="k">return</span> <span class="n">s</span><span class="o">.</span><span class="n">seen</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="s2">"thread-0"</span> <span class="ow">and</span> <span class="n">s</span><span class="o">.</span><span class="n">seen</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="s2">"thread-1"</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">updater</span><span class="p">(</span><span class="n">s</span><span class="p">):</span>
+    <span class="n">s</span><span class="o">.</span><span class="n">cluster</span><span class="o">.</span><span class="n">update_metadata</span><span class="p">(</span><span class="n">make_meta</span><span class="p">({</span><span class="s2">"other"</span><span class="p">:</span> <span class="p">[(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">)]}))</span>
 
-<span class="k">def</span><span class="w"> </span><span class="nf">test_shared_request_headers_race</span><span class="p">():</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">test_partitions_for_topic_race</span><span class="p">():</span>
     <span class="n">result</span> <span class="o">=</span> <span class="n">frontrun</span><span class="o">.</span><span class="n">explore</span><span class="p">(</span>
         <span class="n">setup</span><span class="o">=</span><span class="n">State</span><span class="p">,</span>
-        <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">make_worker</span><span class="p">(</span><span class="mi">0</span><span class="p">),</span> <span class="n">make_worker</span><span class="p">(</span><span class="mi">1</span><span class="p">)],</span>
-        <span class="n">invariant</span><span class="o">=</span><span class="n">each_worker_sees_own_header</span><span class="p">,</span>
-        <span class="n">trace_packages</span><span class="o">=</span><span class="p">[</span><span class="s2">"python_http_client*"</span><span class="p">],</span>
+        <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">reader</span><span class="p">,</span> <span class="n">updater</span><span class="p">],</span>
+        <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">s</span><span class="p">:</span> <span class="n">s</span><span class="o">.</span><span class="n">error</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">trace_packages</span><span class="o">=</span><span class="p">[</span><span class="s2">"kafka*"</span><span class="p">],</span>
     <span class="p">)</span>
     <span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>
 </pre></div>
 </div>
-<p>DPOR points straight at the shared mutation inside the library:</p>
+<p>DPOR finds the exact read–write–read interleaving on the second execution:</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>Race condition found after 2 interleavings.
 
   Race condition involving threads 0, 1.
 
-  Thread 0 | client.py:145             self.request_headers.update(request_headers)
-           | [read Client.request_headers]
-           | [read dict.update]
-  Thread 1 | client.py:145             self.request_headers.update(request_headers)
-           | [read Client.request_headers]
-           | [read dict.update]
-  ...
+  Thread 0 | cluster.py:282            if topic not in self._partitions:
+           | [read ClusterMetadata._partitions]
+  Thread 1 | cluster.py:624            self._partitions = _new_partitions
+           | [write ClusterMetadata._partitions]
+  Thread 0 | cluster.py:284            return set(self._partitions[topic].keys())
+           | [read ClusterMetadata._partitions]
+
   Reproduced 10/10 times (100%)
 </pre></div>
 </div>
-<p>Both threads are calling <code class="docutils literal notranslate"><span class="pre">update()</span></code> on the same <code class="docutils literal notranslate"><span class="pre">request_headers</span></code> dict; when
-one thread’s write lands between the other’s write and its read-back, the reader
-sees the wrong header. Copying the dict once — <code class="docutils literal notranslate"><span class="pre">request_headers=dict(self.request_headers)</span></code>
-in <code class="docutils literal notranslate"><span class="pre">_build_client()</span></code> — gives each client its own headers and closes the race.</p>
+<p>The fix is a local, lock-free one-liner: snapshot <code class="docutils literal notranslate"><span class="pre">partitions</span> <span class="pre">=</span> <span class="pre">self._partitions</span></code>
+once into a local variable so the membership check and the lookup operate on
+the same dict reference.</p>
 <p>The <code class="docutils literal notranslate"><span class="pre">trace_packages</span></code> argument is worth dwelling on. Without it, the shared
-state lives where frontrun does not look, and the race only shows up indirectly
-(through incidental conflicts in the URL-chaining code). Widening the trace
-filter to the library under test is what turns a confusing, second-hand trace
-into one that names the exact line — a reminder that <em>what you trace</em> is part of
-asking the right question.</p>
+state lives where frontrun does not look, and the workers never interleave
+inside <code class="docutils literal notranslate"><span class="pre">kafka.cluster</span></code>. Widening the trace filter to the library under test
+is what lets DPOR pinpoint the exact three lines — a reminder that <em>what you
+trace</em> is part of asking the right question.</p>
 </section>
 <section id="python-socketio-a-lost-room-registration-under-async-mode-threading">
 <h2><a class="toc-backref" href="#id2" role="doc-backlink">python-socketio: a lost room registration under <code class="docutils literal notranslate"><span class="pre">async_mode='threading'</span></code></a><a class="headerlink" href="#python-socketio-a-lost-room-registration-under-async-mode-threading" title="Link to this heading">¶</a></h2>
@@ -442,7 +467,7 @@ clients should be registered:</p>
     <span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>
 </pre></div>
 </div>
-<p>As with sendgrid, the shared state lives inside an installed package, so
+<p>As with kafka-python, the shared state lives inside an installed package, so
 <code class="docutils literal notranslate"><span class="pre">trace_packages=[&quot;socketio*&quot;]</span></code> is required — without it frontrun never looks
 inside the library, the workers run without interleaving there, and the test
 passes without testing anything.</p>
@@ -473,7 +498,7 @@ methods closes the window.</p>
 <section id="reading-these-traces">
 <h2><a class="toc-backref" href="#id3" role="doc-backlink">Reading these traces</a><a class="headerlink" href="#reading-these-traces" title="Link to this heading">¶</a></h2>
 <p>Two things are worth noticing across both examples.</p>
-<p>First, the <code class="docutils literal notranslate"><span class="pre">[read</span> <span class="pre">dict.update]</span></code> / <code class="docutils literal notranslate"><span class="pre">[write</span> <span class="pre">dict./chat]</span></code> annotations under each
+<p>First, the <code class="docutils literal notranslate"><span class="pre">[read</span> <span class="pre">ClusterMetadata._partitions]</span></code> / <code class="docutils literal notranslate"><span class="pre">[write</span> <span class="pre">dict./chat]</span></code> annotations under each
 source line are the <em>resource-level</em> accesses DPOR tracked — the actual shared
 memory that conflicted, keyed by object and attribute. That is what lets the
 engine decide two schedules are equivalent and skip one, and it is why the
@@ -544,7 +569,7 @@ that fails once in a thousand CI runs.</p>
           <div class="toc-tree">
             <ul>
 <li><a class="reference internal" href="#">Case Studies: Races in Real, Unmodified Libraries</a><ul>
-<li><a class="reference internal" href="#sendgrid-a-reused-api-client-corrupts-one-request-s-headers-with-another-s">sendgrid: a reused API client corrupts one request’s headers with another’s</a></li>
+<li><a class="reference internal" href="#kafka-python-a-concurrent-metadata-refresh-causes-keyerror-in-partition-lookups">kafka-python: a concurrent metadata refresh causes <code class="docutils literal notranslate"><span class="pre">KeyError</span></code> in partition lookups</a></li>
 <li><a class="reference internal" href="#python-socketio-a-lost-room-registration-under-async-mode-threading">python-socketio: a lost room registration under <code class="docutils literal notranslate"><span class="pre">async_mode='threading'</span></code></a></li>
 <li><a class="reference internal" href="#reading-these-traces">Reading these traces</a></li>
 </ul>
@@ -558,7 +583,7 @@ that fails once in a thousand CI runs.</p>
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

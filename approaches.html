@@ -272,7 +272,8 @@ interpretability, coverage, and the kinds of bugs they can find.</p>
 different thread interleavings without re-running redundant orderings. By
 default it bounds exploration to <code class="docutils literal notranslate"><span class="pre">preemption_bound=2</span></code>; for completeness over
 the entire modeled space, pass <code class="docutils literal notranslate"><span class="pre">preemption_bound=None</span></code> and verify
-<code class="docutils literal notranslate"><span class="pre">result.exhausted</span> <span class="pre">is</span> <span class="pre">True</span></code>.</p>
+<code class="docutils literal notranslate"><span class="pre">result.exhausted</span> <span class="pre">is</span> <span class="pre">True</span></code> (reported uniformly as a <code class="docutils literal notranslate"><span class="pre">bool</span></code> across thread,
+async, marker, and process modes).</p>
 <p>Like the bytecode explorer, DPOR instruments at the opcode level and needs no
 manual markers. It automatically detects attribute reads/writes, subscript
 accesses, and lock operations. The exploration engine is written in Rust for
@@ -311,8 +312,9 @@ engine, so even opaque database drivers (libpq, mysqlclient) and Redis
 clients (hiredis) are covered — see <a class="reference internal" href="#c-level-io-interception"><span class="std std-ref">C-Level I/O Interception</span></a>
 below.</p>
 <p>DPOR <em>does</em> detect many C-level operations: <code class="docutils literal notranslate"><span class="pre">list.append</span></code>,
-<code class="docutils literal notranslate"><span class="pre">dict.__setitem__</span></code>, and similar mutating methods are seen via
-<code class="docutils literal notranslate"><span class="pre">sys.setprofile</span></code>; builtins like <code class="docutils literal notranslate"><span class="pre">sorted()</span></code>, <code class="docutils literal notranslate"><span class="pre">sum()</span></code>, <code class="docutils literal notranslate"><span class="pre">min()</span></code>,
+<code class="docutils literal notranslate"><span class="pre">dict.__setitem__</span></code>, and similar mutating methods are seen in the opcode
+observer’s <code class="docutils literal notranslate"><span class="pre">CALL</span></code> handler (<code class="docutils literal notranslate"><span class="pre">_opcode_observer.py</span></code>); builtins like
+<code class="docutils literal notranslate"><span class="pre">sorted()</span></code>, <code class="docutils literal notranslate"><span class="pre">sum()</span></code>, <code class="docutils literal notranslate"><span class="pre">min()</span></code>,
 <code class="docutils literal notranslate"><span class="pre">max()</span></code>, and <code class="docutils literal notranslate"><span class="pre">str.join()</span></code> are registered as passthrough reads on
 their arguments; and container constructors (<code class="docutils literal notranslate"><span class="pre">list()</span></code>, <code class="docutils literal notranslate"><span class="pre">dict()</span></code>,
 <code class="docutils literal notranslate"><span class="pre">enumerate()</span></code>, <code class="docutils literal notranslate"><span class="pre">zip()</span></code>, etc.) are tracked as reads on their inputs.</p>
@@ -335,8 +337,9 @@ theory see <a class="reference internal" href="dpor.html"><span class="doc">DPOR
 <p>Bytecode instrumentation automatically instruments functions at the opcode
 level — no markers needed.</p>
 <p><strong>How It Works:</strong></p>
-<p>Each thread is run with a <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> callback that sets
-<code class="docutils literal notranslate"><span class="pre">f_trace_opcodes</span> <span class="pre">=</span> <span class="pre">True</span></code> on every frame, so the callback fires at every
+<p>Each thread fires an opcode callback via <code class="docutils literal notranslate"><span class="pre">sys.monitoring</span></code> on Python 3.12+
+(falling back to <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> with <code class="docutils literal notranslate"><span class="pre">f_trace_opcodes</span> <span class="pre">=</span> <span class="pre">True</span></code> on Python
+3.11), so the callback fires at every
 <em>bytecode instruction</em> rather than every source line. At each opcode the thread
 calls <code class="docutils literal notranslate"><span class="pre">scheduler.wait_for_turn()</span></code>, which blocks until the schedule says it’s
 that thread’s turn. Only user code is traced — stdlib and threading internals
@@ -346,10 +349,13 @@ that happens in C code (like <code class="docutils literal notranslate"><span cl
 blocked thread holds a scheduler turn but can’t make progress. To prevent this,
 all standard threading and queue primitives (<code class="docutils literal notranslate"><span class="pre">Lock</span></code>, <code class="docutils literal notranslate"><span class="pre">RLock</span></code>,
 <code class="docutils literal notranslate"><span class="pre">Semaphore</span></code>, <code class="docutils literal notranslate"><span class="pre">BoundedSemaphore</span></code>, <code class="docutils literal notranslate"><span class="pre">Event</span></code>, <code class="docutils literal notranslate"><span class="pre">Condition</span></code>, <code class="docutils literal notranslate"><span class="pre">Queue</span></code>,
-<code class="docutils literal notranslate"><span class="pre">LifoQueue</span></code>, <code class="docutils literal notranslate"><span class="pre">PriorityQueue</span></code>) are monkey-patched with cooperative versions
-that spin-yield via the scheduler instead of blocking. The patching is scoped
-to each test run: primitives are replaced before <code class="docutils literal notranslate"><span class="pre">setup()</span></code> and restored
-afterwards.</p>
+<code class="docutils literal notranslate"><span class="pre">LifoQueue</span></code>, <code class="docutils literal notranslate"><span class="pre">PriorityQueue</span></code>) are cooperatively bridged so they yield via
+the scheduler instead of blocking. Under plain <code class="docutils literal notranslate"><span class="pre">python</span></code>/<code class="docutils literal notranslate"><span class="pre">pytest</span></code>, patching
+is scoped to each exploration call. Frontrun intercepts pre-existing
+<code class="docutils literal notranslate"><span class="pre">threading.Lock</span></code> and <code class="docutils literal notranslate"><span class="pre">threading.RLock</span></code> objects at the opcode level in
+traced Python code. Under <code class="docutils literal notranslate"><span class="pre">pytest</span> <span class="pre">--frontrun-patch-locks</span></code> or <code class="docutils literal notranslate"><span class="pre">frontrun</span> <span class="pre">pytest</span></code>,
+patching starts before initial <code class="docutils literal notranslate"><span class="pre">conftest.py</span></code> imports. This mode skips native
+lock inspection, so locks captured before patching are outside its coverage.</p>
 <p>Random exploration (<code class="docutils literal notranslate"><span class="pre">strategy=&quot;random&quot;</span></code>) does property-based exploration in the style of
 <a class="reference external" href="https://hypothesis.readthedocs.io/">Hypothesis</a>: it generates random
 opcode-level schedules and checks that an invariant holds under each one,
@@ -629,9 +635,10 @@ by monkey-patching <code class="docutils literal notranslate"><span class="pre">
 report resource accesses to the scheduler.</p>
 <p><strong>Python-level detection (monkey-patching):</strong></p>
 <ul class="simple">
-<li><p><strong>Sockets:</strong> <code class="docutils literal notranslate"><span class="pre">connect</span></code>, <code class="docutils literal notranslate"><span class="pre">send</span></code>, <code class="docutils literal notranslate"><span class="pre">sendall</span></code>, <code class="docutils literal notranslate"><span class="pre">sendto</span></code>, <code class="docutils literal notranslate"><span class="pre">recv</span></code>,
-<code class="docutils literal notranslate"><span class="pre">recv_into</span></code>, <code class="docutils literal notranslate"><span class="pre">recvfrom</span></code></p></li>
-<li><p><strong>Files:</strong> <code class="docutils literal notranslate"><span class="pre">open()</span></code> (read vs write determined by mode)</p></li>
+<li><p><strong>Sockets:</strong> <code class="docutils literal notranslate"><span class="pre">connect</span></code>, <code class="docutils literal notranslate"><span class="pre">connect_ex</span></code>, <code class="docutils literal notranslate"><span class="pre">send</span></code>, <code class="docutils literal notranslate"><span class="pre">sendall</span></code>, <code class="docutils literal notranslate"><span class="pre">sendto</span></code>,
+<code class="docutils literal notranslate"><span class="pre">sendmsg</span></code>, <code class="docutils literal notranslate"><span class="pre">recv</span></code>, <code class="docutils literal notranslate"><span class="pre">recv_into</span></code>, <code class="docutils literal notranslate"><span class="pre">recvfrom</span></code>, <code class="docutils literal notranslate"><span class="pre">recvfrom_into</span></code>,
+<code class="docutils literal notranslate"><span class="pre">recvmsg</span></code>, <code class="docutils literal notranslate"><span class="pre">recvmsg_into</span></code></p></li>
+<li><p><strong>Files:</strong> <code class="docutils literal notranslate"><span class="pre">open()</span></code> and <code class="docutils literal notranslate"><span class="pre">io.open()</span></code> (read vs write determined by mode)</p></li>
 </ul>
 <p>Resource identity is derived from the socket’s peer address
 (<code class="docutils literal notranslate"><span class="pre">host:port</span></code>) or the file’s resolved path. Two threads accessing the
@@ -656,7 +663,7 @@ Redis clients, HTTP libraries, and anything else that calls libc’s
 <code class="docutils literal notranslate"><span class="pre">send()</span></code>, <code class="docutils literal notranslate"><span class="pre">recv()</span></code>, <code class="docutils literal notranslate"><span class="pre">read()</span></code>, <code class="docutils literal notranslate"><span class="pre">write()</span></code>, etc.</p>
 <p><strong>Intercepted functions:</strong> <code class="docutils literal notranslate"><span class="pre">connect</span></code>, <code class="docutils literal notranslate"><span class="pre">send</span></code>, <code class="docutils literal notranslate"><span class="pre">sendto</span></code>, <code class="docutils literal notranslate"><span class="pre">sendmsg</span></code>,
 <code class="docutils literal notranslate"><span class="pre">write</span></code>, <code class="docutils literal notranslate"><span class="pre">writev</span></code>, <code class="docutils literal notranslate"><span class="pre">recv</span></code>, <code class="docutils literal notranslate"><span class="pre">recvfrom</span></code>, <code class="docutils literal notranslate"><span class="pre">recvmsg</span></code>, <code class="docutils literal notranslate"><span class="pre">read</span></code>,
-<code class="docutils literal notranslate"><span class="pre">readv</span></code>, <code class="docutils literal notranslate"><span class="pre">close</span></code></p>
+<code class="docutils literal notranslate"><span class="pre">readv</span></code>, <code class="docutils literal notranslate"><span class="pre">close</span></code>, <code class="docutils literal notranslate"><span class="pre">close_range</span></code>, <code class="docutils literal notranslate"><span class="pre">dup2</span></code>, <code class="docutils literal notranslate"><span class="pre">dup3</span></code></p>
 <p>The library maintains a process-global file-descriptor → resource map:</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>connect(fd, sockaddr{127.0.0.1:5432}, ...)  →  fd=7 → "socket:127.0.0.1:5432"
 send(fd=7, ...)                              →  report write to "socket:127.0.0.1:5432"
@@ -674,8 +681,10 @@ engine for conflict analysis.</p>
 </pre></div>
 </div>
 <p><strong>Usage:</strong></p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>frontrun<span class="w"> </span>pytest<span class="w"> </span>-vv<span class="w"> </span>tests/<span class="w">           </span><span class="c1"># I/O interception + monkey-patching</span>
-frontrun<span class="w"> </span>python<span class="w"> </span>examples/orm_race.py<span class="w">  </span><span class="c1"># same, for scripts</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pytest<span class="w"> </span>-vv<span class="w"> </span>tests/<span class="w">                        </span><span class="c1"># pure-Python threading works directly (with warning)</span>
+pytest<span class="w"> </span>--frontrun-patch-locks<span class="w"> </span>-vv<span class="w"> </span>tests/<span class="w"> </span><span class="c1"># startup lock patching, no LD_PRELOAD</span>
+frontrun<span class="w"> </span>pytest<span class="w"> </span>-vv<span class="w"> </span>tests/<span class="w">               </span><span class="c1"># full LD_PRELOAD I/O interception + startup lock patching</span>
+frontrun<span class="w"> </span>python<span class="w"> </span>examples/orm_race.py<span class="w">     </span><span class="c1"># same, for scripts</span>
 </pre></div>
 </div>
 </section>
@@ -784,7 +793,7 @@ to supply the message argument.</p>
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

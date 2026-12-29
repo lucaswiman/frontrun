@@ -246,21 +246,23 @@
           <h1>Source code for frontrun.contrib.django</h1><div class="highlight"><pre>
 <span></span><span class="sd">"""Django helpers for DPOR integration testing (sync and async).</span>
 
-<span class="sd">Use ``django_dpor`` for both sync and async code:</span>
+<span class="sd">Use ``django_dpor`` for both sync and async code — pass ``workers=`` (+ optional</span>
+<span class="sd">``count=``) just like :func:`frontrun.explore`, or explicit ``threads=`` /</span>
+<span class="sd">``tasks=``:</span>
 
 <span class="sd">Sync (threads)::</span>
 
 <span class="sd">    result = django_dpor(</span>
 <span class="sd">        setup=_State,</span>
-<span class="sd">        threads=[thread_a, thread_b],</span>
+<span class="sd">        workers=[thread_a, thread_b],</span>
 <span class="sd">        invariant=_invariant,</span>
 <span class="sd">    )</span>
 
-<span class="sd">Async (tasks)::</span>
+<span class="sd">Async (tasks — detected automatically from coroutine functions)::</span>
 
 <span class="sd">    result = await django_dpor(</span>
 <span class="sd">        setup=_State,</span>
-<span class="sd">        tasks=[task_a, task_b],</span>
+<span class="sd">        workers=[task_a, task_b],</span>
 <span class="sd">        invariant=_invariant,</span>
 <span class="sd">    )</span>
 <span class="sd">"""</span>
@@ -278,8 +280,10 @@
 <span class="k">def</span><span class="w"> </span><span class="nf">django_dpor</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Run DPOR with per-thread/task Django connection management.</span>
 
-<span class="sd">    Use ``threads=[...]`` for sync code or ``tasks=[...]`` for async code.</span>
-<span class="sd">    The async form returns an awaitable.</span>
+<span class="sd">    Pass ``workers=[...]`` (or ``workers=fn, count=N``) for automatic sync/async</span>
+<span class="sd">    detection matching :func:`frontrun.explore`, or pass explicit ``threads=[...]``</span>
+<span class="sd">    for sync code / ``tasks=[...]`` for async code. The async form returns an</span>
+<span class="sd">    awaitable.</span>
 <span class="sd">    """</span>
     <span class="k">return</span> <span class="n">dispatch_threads_or_tasks</span><span class="p">(</span><span class="n">_sync_django_dpor</span><span class="p">,</span> <span class="n">async_django_dpor</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="n">api_name</span><span class="o">=</span><span class="s2">"django_dpor"</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span></div>
 
@@ -318,7 +322,7 @@
       
     </aside>
   </div>
-</div><script src="../../../_static/documentation_options.js?v=486e5634"></script>
+</div><script src="../../../_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="../../../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../../../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../../../_static/scripts/furo.js?v=46bd48cc"></script>

@@ -20,94 +20,123 @@ same workflow that finds the lost update in the two-line counter on the front
 page works, without modification, on code you already depend on.
 
 Both write-ups include the complete test and the trace frontrun prints, verified
-against ``python-http-client`` 3.3.7 (the HTTP layer inside ``sendgrid`` 6.12.5)
-and ``python-socketio`` 5.16.3. To reproduce one yourself, put the test in a file
-and run it through the ``frontrun`` CLI (plain ``pytest`` skips
-``frontrun.explore()`` tests — see :doc:`installation`):
+against ``kafka-python`` (latest ``master`` / ``2.3+``) and ``python-socketio``
+5.16.3. To reproduce one yourself, put the test in a file and run it directly
+with ``pytest`` (or ``frontrun pytest`` for full lock-patching and C-level I/O
+compatibility --- see :doc:`installation`):
 
 .. code-block:: bash
 
-   pip install frontrun python-http-client==3.3.7 python-socketio==5.16.3
-   frontrun pytest test_case_studies.py
+   pip install frontrun kafka-python python-socketio==5.16.3
+   pytest test_case_studies.py
 
 .. contents::
    :local:
    :depth: 1
 
 
-sendgrid: a reused API client corrupts one request's headers with another's
-===========================================================================
+kafka-python: a concurrent metadata refresh causes ``KeyError`` in partition lookups
+====================================================================================
 
-**Library:** `python_http_client <https://github.com/sendgrid/python-http-client>`_
-3.3.7, the HTTP layer under the official
-`sendgrid <https://github.com/sendgrid/sendgrid-python>`_ client
-(6.12.5, ~10M downloads/month).
+**Library:** `kafka-python <https://github.com/dpkp/kafka-python>`_
+(~21M downloads/month) --- the pure-Python Apache Kafka client.
 
-**Category:** correctness / data-integrity.
+**Category:** correctness / crash (TOCTOU double-read).
 
-sendgrid's own documentation builds one ``SendGridAPIClient`` and reuses it for
-every request — the module-level singleton is the intended pattern. That client
-wraps a ``python_http_client.Client`` which holds a single mutable
-``request_headers`` dict, and two methods mutate it with no synchronization.
-``_build_client()`` (``client.py:157``) hands the *same* dict object to every
-URL-chained child client rather than copying it, and ``_update_headers()`` writes
-per-call headers straight into it (``client.py:145``):
+``ClusterMetadata`` stores cluster topology in ``self._partitions``, a dict
+mapping ``topic -> partition -> PartitionMetadata``. A background sender thread
+periodically calls ``update_metadata()`` (``kafka/cluster.py:624``), which
+rebuilds the topology and swaps ``self._partitions`` wholesale under
+``self._lock``:
 
 .. code-block:: python
 
-   def _update_headers(self, request_headers):
-       self.request_headers.update(request_headers)   # mutates the shared dict
+   with self._lock:
+       ...
+       self._partitions = _new_partitions
 
-So when a threaded server (Flask/Django/FastAPI worker threads) reuses one
-client, every concurrent request is calling ``update()`` on one shared dict. If
-two requests carry their own per-call headers — an ``Authorization`` override,
-an ``On-Behalf-Of`` subuser, a custom ``X-`` header — one thread can build its
-outgoing HTTP request with the *other* thread's headers.
+Meanwhile, the public lookup methods called on application threads ---
+``partitions_for_topic()``, ``available_partitions_for_topic()``, and
+``leader_for_partition()`` --- do **not** hold ``self._lock`` and read
+``self._partitions`` multiple times (``kafka/cluster.py:282-284``):
 
-The test reproduces exactly that: one shared ``Client``, two workers setting
-their own ``X-Thread-Id`` through the real ``_update_headers`` and reading it
-back the way the request-builder does. The invariant is that each worker must
-see its own header. One extra argument matters here: ``request_headers`` is a
-plain dict inside an installed package, which frontrun excludes from tracing by
-default, so we widen the filter with ``trace_packages=["python_http_client*"]``
-to let DPOR see the conflicting ``dict.update`` accesses inside the library:
+.. code-block:: python
+
+   def partitions_for_topic(self, topic):
+       if topic not in self._partitions:            # READ 1 (unlocked)
+           return None
+       return set(self._partitions[topic].keys())   # READ 2 (unlocked)
+
+If ``update_metadata()`` swaps in a new ``_partitions`` dict that omits
+``topic`` (for example after a broker error for that topic or topic deletion)
+between the membership check and the subscript lookup, the second attribute
+load sees the new dict and raises an uncaught ``KeyError``.
+
+The test drives the real ``ClusterMetadata.partitions_for_topic()`` and
+``ClusterMetadata.update_metadata()`` with real ``MetadataResponse`` objects,
+and asserts that lookups never crash with an unhandled exception. One extra
+argument matters here: ``ClusterMetadata`` lives inside an installed package,
+which frontrun excludes from tracing by default, so we widen the filter with
+``trace_packages=["kafka*"]`` to let DPOR see the attribute reads and writes
+inside ``kafka.cluster``:
 
 .. code-block:: python
 
    import frontrun
-   import python_http_client
+   from kafka.cluster import ClusterMetadata
+   from kafka.protocol.metadata import MetadataResponse
+
+   def make_meta(topics):
+       R = MetadataResponse
+       return R(
+           brokers=[R.MetadataResponseBroker(
+               node_id=0, host="localhost", port=9092, rack=None, version=1
+           )],
+           controller_id=0,
+           topics=[
+               R.MetadataResponseTopic(
+                   error_code=0,
+                   name=topic,
+                   is_internal=False,
+                   partitions=[
+                       R.MetadataResponseTopic.MetadataResponsePartition(
+                           error_code=0, partition_index=p, leader_id=leader,
+                           replica_nodes=[leader], isr_nodes=[leader], version=1,
+                       )
+                       for p, leader in parts
+                   ],
+                   version=1,
+               )
+               for topic, parts in topics.items()
+           ],
+           version=1,
+       )
 
    class State:
        def __init__(self):
-           # one shared client — the documented singleton pattern
-           self.client = python_http_client.Client(
-               host="http://localhost:9999",
-               request_headers={"Authorization": "Bearer test-key"},
-               version=3,
-           )
-           self.seen = [None, None]
+           self.cluster = ClusterMetadata()
+           self.cluster.update_metadata(make_meta({"orders": [(0, 0), (1, 0)]}))
+           self.error = None
 
-   def make_worker(i):
-       def worker(s):
-           s.client._update_headers({"X-Thread-Id": f"thread-{i}"})
-           s.seen[i] = s.client.request_headers.get("X-Thread-Id")
-       return worker
+   def reader(s):
+       try:
+           s.cluster.partitions_for_topic("orders")
+       except Exception as exc:
+           s.error = exc
 
-   def each_worker_sees_own_header(s):
-       if s.seen[0] is None or s.seen[1] is None:
-           return True
-       return s.seen[0] == "thread-0" and s.seen[1] == "thread-1"
+   def updater(s):
+       s.cluster.update_metadata(make_meta({"other": [(0, 0)]}))
 
-   def test_shared_request_headers_race():
+   def test_partitions_for_topic_race():
        result = frontrun.explore(
            setup=State,
-           workers=[make_worker(0), make_worker(1)],
-           invariant=each_worker_sees_own_header,
-           trace_packages=["python_http_client*"],
+           workers=[reader, updater],
+           invariant=lambda s: s.error is None,
+           trace_packages=["kafka*"],
        )
        result.assert_holds()
 
-DPOR points straight at the shared mutation inside the library:
+DPOR finds the exact read--write--read interleaving on the second execution:
 
 .. code-block:: text
 
@@ -115,26 +144,24 @@ DPOR points straight at the shared mutation inside the library:
 
      Race condition involving threads 0, 1.
 
-     Thread 0 | client.py:145             self.request_headers.update(request_headers)
-              | [read Client.request_headers]
-              | [read dict.update]
-     Thread 1 | client.py:145             self.request_headers.update(request_headers)
-              | [read Client.request_headers]
-              | [read dict.update]
-     ...
+     Thread 0 | cluster.py:282            if topic not in self._partitions:
+              | [read ClusterMetadata._partitions]
+     Thread 1 | cluster.py:624            self._partitions = _new_partitions
+              | [write ClusterMetadata._partitions]
+     Thread 0 | cluster.py:284            return set(self._partitions[topic].keys())
+              | [read ClusterMetadata._partitions]
+
      Reproduced 10/10 times (100%)
 
-Both threads are calling ``update()`` on the same ``request_headers`` dict; when
-one thread's write lands between the other's write and its read-back, the reader
-sees the wrong header. Copying the dict once — ``request_headers=dict(self.request_headers)``
-in ``_build_client()`` — gives each client its own headers and closes the race.
+The fix is a local, lock-free one-liner: snapshot ``partitions = self._partitions``
+once into a local variable so the membership check and the lookup operate on
+the same dict reference.
 
 The ``trace_packages`` argument is worth dwelling on. Without it, the shared
-state lives where frontrun does not look, and the race only shows up indirectly
-(through incidental conflicts in the URL-chaining code). Widening the trace
-filter to the library under test is what turns a confusing, second-hand trace
-into one that names the exact line — a reminder that *what you trace* is part of
-asking the right question.
+state lives where frontrun does not look, and the workers never interleave
+inside ``kafka.cluster``. Widening the trace filter to the library under test
+is what lets DPOR pinpoint the exact three lines — a reminder that *what you
+trace* is part of asking the right question.
 
 
 python-socketio: a lost room registration under ``async_mode='threading'``
@@ -203,7 +230,7 @@ clients should be registered:
        )
        result.assert_holds()
 
-As with sendgrid, the shared state lives inside an installed package, so
+As with kafka-python, the shared state lives inside an installed package, so
 ``trace_packages=["socketio*"]`` is required — without it frontrun never looks
 inside the library, the workers run without interleaving there, and the test
 passes without testing anything.
@@ -240,7 +267,7 @@ Reading these traces
 
 Two things are worth noticing across both examples.
 
-First, the ``[read dict.update]`` / ``[write dict./chat]`` annotations under each
+First, the ``[read ClusterMetadata._partitions]`` / ``[write dict./chat]`` annotations under each
 source line are the *resource-level* accesses DPOR tracked — the actual shared
 memory that conflicted, keyed by object and attribute. That is what lets the
 engine decide two schedules are equivalent and skip one, and it is why the

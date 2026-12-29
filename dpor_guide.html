@@ -300,7 +300,8 @@ finish, not a continuously-monitored loop invariant.)</p>
 <li><p>DPOR picks an interleaving (based on conflict analysis).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">setup()</span></code> creates fresh state; the threads run under that interleaving.</p></li>
 <li><p>The invariant checks the final state.</p></li>
-<li><p>Repeat until all distinct interleavings are covered.</p></li>
+<li><p>Repeat until the search finishes, a bound is reached, or a failure
+triggers <code class="docutils literal notranslate"><span class="pre">stop_on_first</span></code>.</p></li>
 </ol>
 </section>
 <section id="what-it-can-and-cannot-find">
@@ -308,7 +309,7 @@ finish, not a continuously-monitored loop invariant.)</p>
 <p>DPOR explores alternative interleavings only where it detects a <em>conflict</em>
 — two threads accessing the same object with at least one write. The
 detection mechanisms are layered from fine-grained to coarse:</p>
-<p><strong>Fine-grained detection (precise, no false conflicts):</strong></p>
+<p><strong>Fine-grained detection:</strong></p>
 <ul class="simple">
 <li><p>Attribute reads and writes (<code class="docutils literal notranslate"><span class="pre">self.x</span></code>, <code class="docutils literal notranslate"><span class="pre">obj.field</span> <span class="pre">=</span> <span class="pre">...</span></code>)</p></li>
 <li><p>Subscript reads and writes (<code class="docutils literal notranslate"><span class="pre">d[key]</span></code>, <code class="docutils literal notranslate"><span class="pre">lst[i]</span> <span class="pre">=</span> <span class="pre">...</span></code>)</p></li>
@@ -316,13 +317,13 @@ detection mechanisms are layered from fine-grained to coarse:</p>
 <li><p>Thread spawn and join</p></li>
 <li><p><strong>Redis commands</strong> — <code class="docutils literal notranslate"><span class="pre">execute_command()</span></code> is intercepted on redis-py
 clients when <code class="docutils literal notranslate"><span class="pre">detect_io=True</span></code>, which covers Redis in both sync
-and async contexts.  Each command is classified as a read or write on
-specific keys; two threads operating on <em>different</em> keys are
-independent.  See <a class="reference internal" href="redis.html"><span class="doc">Redis Conflict Detection – Technical Details</span></a>.</p></li>
+and async contexts.  Frontrun tracks individual keys when it can
+identify them and falls back to broader scopes for unknown commands.
+See <a class="reference internal" href="redis.html"><span class="doc">Redis Conflict Detection – Technical Details</span></a>.</p></li>
 <li><p><strong>SQL statements</strong> — <code class="docutils literal notranslate"><span class="pre">cursor.execute()</span></code> is intercepted at the DBAPI
-layer.  Statements are parsed to per-table (or per-row) resource IDs; two
-threads touching <em>different</em> tables or rows are independent.  See
-<a class="reference internal" href="sql-technical-details.html"><span class="doc">SQL Conflict Detection – Technical Details</span></a>.</p></li>
+layer.  Install <code class="docutils literal notranslate"><span class="pre">frontrun[sql]</span></code> for table and row detection.  When
+the parser cannot identify the tables, Frontrun conservatively reports a
+database-wide write.  See <a class="reference internal" href="sql-technical-details.html"><span class="doc">SQL Conflict Detection – Technical Details</span></a>.</p></li>
 </ul>
 <p><strong>Coarse endpoint-level detection (can cause combinatorial explosion):</strong></p>
 <ul class="simple">
@@ -396,7 +397,7 @@ will interfere with the next.</p>
     <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">c</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="n">value</span> <span class="o">==</span> <span class="mi">2</span><span class="p">,</span>
 <span class="p">)</span>
 
-<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span><span class="p">,</span> <span class="n">result</span><span class="o">.</span><span class="n">explanation</span>
+<span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>
 </pre></div>
 </div>
 <p><strong>Parameters:</strong></p>
@@ -414,13 +415,13 @@ interleavings to try; the invariant decides <em>whether each one passed</em>.</p
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">preemption_bound</span></code> <em>(default: 2)</em></dt><dd><p>Maximum number of preemptions (context switches away from a runnable
 thread) per execution. A bound of 2 catches the vast majority of real
-bugs. Set to <code class="docutils literal notranslate"><span class="pre">None</span></code> for unbounded exploration, but be aware that
-this can be exponentially slower.</p>
+bugs. Set to <code class="docutils literal notranslate"><span class="pre">None</span></code> to remove the preemption limit (other bounds,
+including <code class="docutils literal notranslate"><span class="pre">max_executions</span></code>, still apply, and unbounded search can be
+exponentially slower).</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">stop_on_first</span></code> <em>(default: True)</em></dt><dd><p>If <code class="docutils literal notranslate"><span class="pre">True</span></code>, stop exploring as soon as the first invariant violation
 is found.  Set to <code class="docutils literal notranslate"><span class="pre">False</span></code> to continue exploring and collect all
-failing interleavings.  Use <code class="docutils literal notranslate"><span class="pre">False</span></code> when you want an exhaustive
-census of every distinct race in the program.</p>
+failing interleavings within the search bounds.</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">max_executions</span></code> <em>(default: None)</em></dt><dd><p>Safety cap on total executions. Useful for CI where you want a time
 bound.  When the total number of Mazurkiewicz traces is very large
@@ -438,7 +439,8 @@ times to measure how reproducible the failure is. The reproduction
 count and percentage appear in <code class="docutils literal notranslate"><span class="pre">result.explanation</span></code>. Set to 0 to
 skip.</p>
 </dd>
-<dt><code class="docutils literal notranslate"><span class="pre">search</span></code> <em>(default: None)</em></dt><dd><p>Controls the order in which wakeup-tree branches are explored.
+<dt><code class="docutils literal notranslate"><span class="pre">search</span></code> <em>(default: None; sync DPOR and ``execution=”process”`` only)</em></dt><dd><p>Controls the order in which wakeup-tree branches are explored (async DPOR
+raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> if <code class="docutils literal notranslate"><span class="pre">search</span></code> is explicitly set).
 All strategies visit the same set of Mazurkiewicz trace equivalence
 classes; only the <em>order</em> differs.</p>
 <ul class="simple">
@@ -488,7 +490,7 @@ total executions matters, DFS is the best choice.</p>
     <span class="n">reproduction_successes</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span>                   <span class="c1"># how many replays reproduced the failure</span>
     <span class="n">sql_anomaly</span><span class="p">:</span> <span class="n">SqlAnomaly</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>             <span class="c1"># classified SQL isolation anomaly (if any)</span>
     <span class="n">races_detected</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>                      <span class="c1"># whether DPOR observed any unsynchronized race</span>
-    <span class="n">exhausted</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>                     <span class="c1"># whether the search space was fully covered</span>
+    <span class="n">exhausted</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>                           <span class="c1"># whether the search space was fully covered</span>
     <span class="n">failure_kind</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>                   <span class="c1"># structured failure category (process mode)</span>
     <span class="n">inconclusive_reason</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>            <span class="c1"># cause + remedy when property_holds is None</span>
 </pre></div>
@@ -514,7 +516,9 @@ interleaved source lines, the conflict pattern (lost update, write-write, etc.),
 and reproduction statistics. This is the same output for both <code class="docutils literal notranslate"><span class="pre">frontrun.explore</span></code>
 and <code class="docutils literal notranslate"><span class="pre">frontrun.explore_random</span></code>.</p>
 <p>If <code class="docutils literal notranslate"><span class="pre">num_explored</span></code> is 1, your threads probably don’t share any
-state — the engine saw no conflicts and skipped everything. This is a sign
+state — or, if the code under test lives in an installed package under
+<code class="docutils literal notranslate"><span class="pre">site-packages</span></code>, you may need <code class="docutils literal notranslate"><span class="pre">trace_packages=[&quot;your_pkg&quot;]</span></code> so frontrun
+traces it — the engine saw no conflicts and skipped everything. This is a sign
 that either the test is trivially correct or the shared state is not being
 accessed in a way the tracer can see (e.g. through a C extension).</p>
 </section>
@@ -550,7 +554,7 @@ a lock eliminates it:</p>
         <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="k">lambda</span> <span class="n">c</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="n">increment</span><span class="p">(),</span> <span class="k">lambda</span> <span class="n">c</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="n">increment</span><span class="p">()],</span>
         <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">c</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="n">value</span> <span class="o">==</span> <span class="mi">2</span><span class="p">,</span>
     <span class="p">)</span>
-    <span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span><span class="p">,</span> <span class="n">result</span><span class="o">.</span><span class="n">explanation</span>  <span class="c1"># fails — has a race!</span>
+    <span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>  <span class="c1"># fails — has a race!</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">test_safe_counter_is_correct</span><span class="p">():</span>
     <span class="n">result</span> <span class="o">=</span> <span class="n">frontrun</span><span class="o">.</span><span class="n">explore</span><span class="p">(</span>
@@ -558,7 +562,7 @@ a lock eliminates it:</p>
         <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="k">lambda</span> <span class="n">c</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="n">increment</span><span class="p">(),</span> <span class="k">lambda</span> <span class="n">c</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="n">increment</span><span class="p">()],</span>
         <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">c</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="n">value</span> <span class="o">==</span> <span class="mi">2</span><span class="p">,</span>
     <span class="p">)</span>
-    <span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span><span class="p">,</span> <span class="n">result</span><span class="o">.</span><span class="n">explanation</span>
+    <span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>
 </pre></div>
 </div>
 </section>
@@ -585,7 +589,7 @@ detected separately:</p>
         <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="k">lambda</span> <span class="n">b</span><span class="p">:</span> <span class="n">b</span><span class="o">.</span><span class="n">transfer</span><span class="p">(</span><span class="mi">50</span><span class="p">),</span> <span class="k">lambda</span> <span class="n">b</span><span class="p">:</span> <span class="n">b</span><span class="o">.</span><span class="n">transfer</span><span class="p">(</span><span class="mi">50</span><span class="p">)],</span>
         <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">b</span><span class="p">:</span> <span class="n">b</span><span class="o">.</span><span class="n">a</span> <span class="o">+</span> <span class="n">b</span><span class="o">.</span><span class="n">b</span> <span class="o">==</span> <span class="mi">200</span><span class="p">,</span>
     <span class="p">)</span>
-    <span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span><span class="p">,</span> <span class="n">result</span><span class="o">.</span><span class="n">explanation</span>  <span class="c1"># fails — total is not conserved</span>
+    <span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>  <span class="c1"># fails — total is not conserved</span>
 </pre></div>
 </div>
 </section>
@@ -638,24 +642,28 @@ wrappers that handle this automatically.</p>
 
 <span class="n">result</span> <span class="o">=</span> <span class="n">django_dpor</span><span class="p">(</span>
     <span class="n">setup</span><span class="o">=</span><span class="n">_State</span><span class="p">,</span>
-    <span class="n">threads</span><span class="o">=</span><span class="p">[</span><span class="n">thread_a</span><span class="p">,</span> <span class="n">thread_b</span><span class="p">],</span>
+    <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">thread_a</span><span class="p">,</span> <span class="n">thread_b</span><span class="p">],</span>  <span class="c1"># or workers=fn, count=2 (threads= also accepted)</span>
     <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">s</span><span class="p">:</span> <span class="n">s</span><span class="o">.</span><span class="n">login_count</span> <span class="o">==</span> <span class="mi">2</span><span class="p">,</span>
     <span class="n">lock_timeout</span><span class="o">=</span><span class="mi">500</span><span class="p">,</span>  <span class="c1"># optional, milliseconds</span>
 <span class="p">)</span>
-<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span><span class="p">,</span> <span class="n">result</span><span class="o">.</span><span class="n">explanation</span>
+<span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>
 </pre></div>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">django_dpor</span></code> wraps <code class="docutils literal notranslate"><span class="pre">frontrun.explore</span></code> and:</p>
+<p><code class="docutils literal notranslate"><span class="pre">django_dpor</span></code> wraps the DPOR engine and:</p>
 <ul class="simple">
 <li><p>Calls <code class="docutils literal notranslate"><span class="pre">connections.close_all()</span></code> before each execution so threads open
 fresh connections (avoids sharing a stale connection across DPOR replays).</p></li>
 <li><p>Calls <code class="docutils literal notranslate"><span class="pre">conn.close()</span></code> / <code class="docutils literal notranslate"><span class="pre">conn.ensure_connection()</span></code> at the start of each
 thread so every thread has its own independent connection.</p></li>
+<li><p>Defaults <code class="docutils literal notranslate"><span class="pre">trace_packages</span></code> to <code class="docutils literal notranslate"><span class="pre">DJANGO_TRACE_PACKAGES</span></code>
+(<code class="docutils literal notranslate"><span class="pre">[&quot;django_*&quot;,</span> <span class="pre">&quot;django.contrib.sites.*&quot;]</span></code>) so third-party Django apps are
+traced automatically.</p></li>
 <li><p>Optionally executes <code class="docutils literal notranslate"><span class="pre">SET</span> <span class="pre">lock_timeout</span> <span class="pre">=</span> <span class="pre">'&lt;N&gt;ms'</span></code> on each connection,
 converting C-level row-lock blocking into a fast PostgreSQL error rather than
 a hang.</p></li>
 </ul>
-<p>All extra keyword arguments are forwarded to <code class="docutils literal notranslate"><span class="pre">frontrun.explore</span></code>.</p>
+<p>All extra keyword arguments are forwarded to the DPOR engine (not
+<code class="docutils literal notranslate"><span class="pre">explore()</span></code>-only dispatch options such as <code class="docutils literal notranslate"><span class="pre">strategy=</span></code> or <code class="docutils literal notranslate"><span class="pre">execution=</span></code>).</p>
 </section>
 <section id="sqlalchemy-dpor">
 <h3><code class="docutils literal notranslate"><span class="pre">sqlalchemy_dpor</span></code><a class="headerlink" href="#sqlalchemy-dpor" title="Link to this heading">¶</a></h3>
@@ -664,14 +672,14 @@ a hang.</p></li>
 <span class="n">result</span> <span class="o">=</span> <span class="n">sqlalchemy_dpor</span><span class="p">(</span>
     <span class="n">engine</span><span class="o">=</span><span class="n">engine</span><span class="p">,</span>
     <span class="n">setup</span><span class="o">=</span><span class="n">_State</span><span class="p">,</span>
-    <span class="n">threads</span><span class="o">=</span><span class="p">[</span><span class="n">thread_a</span><span class="p">,</span> <span class="n">thread_b</span><span class="p">],</span>
+    <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">thread_a</span><span class="p">,</span> <span class="n">thread_b</span><span class="p">],</span>  <span class="c1"># or workers=fn, count=2 (threads= also accepted)</span>
     <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">s</span><span class="p">:</span> <span class="n">_read_count</span><span class="p">()</span> <span class="o">==</span> <span class="mi">2</span><span class="p">,</span>
     <span class="n">lock_timeout</span><span class="o">=</span><span class="mi">500</span><span class="p">,</span>  <span class="c1"># optional, milliseconds</span>
 <span class="p">)</span>
-<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span><span class="p">,</span> <span class="n">result</span><span class="o">.</span><span class="n">explanation</span>
+<span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>
 </pre></div>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">sqlalchemy_dpor</span></code> wraps <code class="docutils literal notranslate"><span class="pre">frontrun.explore</span></code> and:</p>
+<p><code class="docutils literal notranslate"><span class="pre">sqlalchemy_dpor</span></code> wraps the DPOR engine and:</p>
 <ul class="simple">
 <li><p>Calls <code class="docutils literal notranslate"><span class="pre">engine.dispose()</span></code> before each execution to close pooled connections.</p></li>
 <li><p>Opens a fresh <code class="docutils literal notranslate"><span class="pre">engine.connect()</span></code> connection for each thread and stores it
@@ -688,23 +696,25 @@ in a <code class="docutils literal notranslate"><span class="pre">ContextVar</sp
     <span class="o">...</span>
 </pre></div>
 </div>
-<p>Both helpers accept <code class="docutils literal notranslate"><span class="pre">detect_io=True</span></code> (the default) and all other
-<code class="docutils literal notranslate"><span class="pre">frontrun.explore</span></code> keyword arguments.</p>
+<p>Both helpers accept <code class="docutils literal notranslate"><span class="pre">detect_io=True</span></code> (the default) and all other DPOR
+engine keyword arguments (such as <code class="docutils literal notranslate"><span class="pre">preemption_bound</span></code>, <code class="docutils literal notranslate"><span class="pre">max_executions</span></code>,
+<code class="docutils literal notranslate"><span class="pre">reproduce_on_failure</span></code>, <code class="docutils literal notranslate"><span class="pre">trace_packages</span></code>, and <code class="docutils literal notranslate"><span class="pre">warn_nondeterministic_sql</span></code>).</p>
 </section>
 <section id="async-usage">
 <h3>Async usage<a class="headerlink" href="#async-usage" title="Link to this heading">¶</a></h3>
 <p>The same <code class="docutils literal notranslate"><span class="pre">django_dpor</span></code> and <code class="docutils literal notranslate"><span class="pre">sqlalchemy_dpor</span></code> functions also support
-async code.  Pass <code class="docutils literal notranslate"><span class="pre">tasks=</span></code> instead of <code class="docutils literal notranslate"><span class="pre">threads=</span></code> and <code class="docutils literal notranslate"><span class="pre">await</span></code> the
-result:</p>
+async code.  Pass async callables to <code class="docutils literal notranslate"><span class="pre">workers=</span></code> (auto-detected just like
+<a class="reference internal" href="api_reference.html#frontrun.explore" title="frontrun.explore"><code class="xref py py-func docutils literal notranslate"><span class="pre">frontrun.explore()</span></code></a>, with optional <code class="docutils literal notranslate"><span class="pre">count=</span></code>) or pass explicit
+<code class="docutils literal notranslate"><span class="pre">tasks=</span></code>, and <code class="docutils literal notranslate"><span class="pre">await</span></code> the result:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">frontrun.contrib.django</span><span class="w"> </span><span class="kn">import</span> <span class="n">django_dpor</span>
 
 <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">django_dpor</span><span class="p">(</span>
     <span class="n">setup</span><span class="o">=</span><span class="n">_State</span><span class="p">,</span>
-    <span class="n">tasks</span><span class="o">=</span><span class="p">[</span><span class="n">task_a</span><span class="p">,</span> <span class="n">task_b</span><span class="p">],</span>
+    <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">task_a</span><span class="p">,</span> <span class="n">task_b</span><span class="p">],</span>  <span class="c1"># or tasks=[task_a, task_b]</span>
     <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">s</span><span class="p">:</span> <span class="n">s</span><span class="o">.</span><span class="n">login_count</span> <span class="o">==</span> <span class="mi">2</span><span class="p">,</span>
     <span class="n">lock_timeout</span><span class="o">=</span><span class="mi">500</span><span class="p">,</span>
 <span class="p">)</span>
-<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span><span class="p">,</span> <span class="n">result</span><span class="o">.</span><span class="n">explanation</span>
+<span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>
 </pre></div>
 </div>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">frontrun.contrib.sqlalchemy</span><span class="w"> </span><span class="kn">import</span> <span class="n">sqlalchemy_dpor</span><span class="p">,</span> <span class="n">get_async_connection</span>
@@ -712,7 +722,7 @@ result:</p>
 <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">sqlalchemy_dpor</span><span class="p">(</span>
     <span class="n">engine</span><span class="o">=</span><span class="n">async_engine</span><span class="p">,</span>
     <span class="n">setup</span><span class="o">=</span><span class="n">_State</span><span class="p">,</span>
-    <span class="n">tasks</span><span class="o">=</span><span class="p">[</span><span class="n">task_a</span><span class="p">,</span> <span class="n">task_b</span><span class="p">],</span>
+    <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">task_a</span><span class="p">,</span> <span class="n">task_b</span><span class="p">],</span>  <span class="c1"># or tasks=[task_a, task_b]</span>
     <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">s</span><span class="p">:</span> <span class="n">_read_count</span><span class="p">()</span> <span class="o">==</span> <span class="mi">2</span><span class="p">,</span>
     <span class="n">lock_timeout</span><span class="o">=</span><span class="mi">500</span><span class="p">,</span>
 <span class="p">)</span>
@@ -764,6 +774,7 @@ Python-level attribute accesses.</p>
 <p><strong>Async usage</strong> (<code class="docutils literal notranslate"><span class="pre">detect_io=True</span></code> covers Redis):</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">redis</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">redis.asyncio</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">aioredis</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">frontrun</span>
@@ -799,16 +810,17 @@ the classic TOCTOU (check-then-act) race window.</p>
 <ul class="simple">
 <li><p>Any two operations on the <em>same</em> key where at least one is a write.</p></li>
 <li><p>Pipeline batches: each command in the pipeline is reported individually.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">MULTI</span></code>/<code class="docutils literal notranslate"><span class="pre">EXEC</span></code> transactions: commands between <code class="docutils literal notranslate"><span class="pre">MULTI</span></code> and <code class="docutils literal notranslate"><span class="pre">EXEC</span></code> are
-buffered and reported atomically.</p></li>
+<li><p>Transactional pipelines (<code class="docutils literal notranslate"><span class="pre">MULTI</span></code>/<code class="docutils literal notranslate"><span class="pre">EXEC</span></code>): queued commands are reported
+together at <code class="docutils literal notranslate"><span class="pre">execute()</span></code>.</p></li>
 </ul>
 <p><strong>What is independent (no conflict, no extra interleavings):</strong></p>
 <ul class="simple">
 <li><p>Two reads on the same key (e.g. two <code class="docutils literal notranslate"><span class="pre">GET</span></code> commands).</p></li>
-<li><p>Any operations on <em>different</em> keys, even on the same Redis server.</p></li>
-<li><p>Server-level commands (<code class="docutils literal notranslate"><span class="pre">PING</span></code>, <code class="docutils literal notranslate"><span class="pre">INFO</span></code>, <code class="docutils literal notranslate"><span class="pre">CONFIG</span></code>, etc.) that carry no
-key-level semantics.</p></li>
+<li><p>Ordinary single-key operations on <em>different</em> keys.</p></li>
+<li><p>Stateless server commands such as <code class="docutils literal notranslate"><span class="pre">PING</span></code> and <code class="docutils literal notranslate"><span class="pre">INFO</span></code>.</p></li>
 </ul>
+<p>Database-wide commands (such as <code class="docutils literal notranslate"><span class="pre">FLUSHDB</span></code>/<code class="docutils literal notranslate"><span class="pre">FLUSHALL</span></code>) and unrecognised
+commands fall back conservatively and can conflict with operations on any key.</p>
 <p>For the full command classification and technical details, see <a class="reference internal" href="redis.html"><span class="doc">Redis Conflict Detection – Technical Details</span></a>.</p>
 </section>
 <section id="prefer-assert-holds-over-manual-asserts">
@@ -926,7 +938,7 @@ search via <code class="docutils literal notranslate"><span class="pre">frontrun
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

@@ -351,10 +351,9 @@ names the cause and the remedy in one line.  The failure mode this
 guards against is the CI job whose budget silently degrades until it is
 testing nothing while staying green.  A test that wants a
 budget-bounded smoke lane where zero work is acceptable must opt into
-the weaker claim <em>by name at the call site</em> (e.g.
-<code class="docutils literal notranslate"><span class="pre">assert_holds(allow_inconclusive=True)</span></code> or a separately named
-<code class="docutils literal notranslate"><span class="pre">assert_no_failure_found()</span></code>) so the test reads as the weaker claim it
-makes.</p>
+the weaker claim <em>by name at the call site</em>
+(<code class="docutils literal notranslate"><span class="pre">assert_holds(allow_inconclusive=True)</span></code>) so the test reads as the weaker
+claim it makes.</p>
 <p>Encoding: <code class="docutils literal notranslate"><span class="pre">property_holds</span></code> is <code class="docutils literal notranslate"><span class="pre">bool</span> <span class="pre">|</span> <span class="pre">None</span></code> with <code class="docutils literal notranslate"><span class="pre">None</span></code> meaning
 inconclusive.  This is fail-closed for existing callers for free —
 <code class="docutils literal notranslate"><span class="pre">if</span> <span class="pre">result.property_holds:</span></code> treats <code class="docutils literal notranslate"><span class="pre">None</span></code> as falsy — while
@@ -409,7 +408,12 @@ conflict mid-step);</p></li>
 </ul>
 <p>A demoted result still reports what was explored — “no failure found
 within bounds” is useful and honest.  Claiming exhaustion after a
-truncated search is a false proof.</p>
+truncated search is a false proof.  Every exploration mode reports
+<code class="docutils literal notranslate"><span class="pre">exhausted</span></code> as a <code class="docutils literal notranslate"><span class="pre">bool</span></code>: <code class="docutils literal notranslate"><span class="pre">True</span></code> only when an exhaustive strategy
+(unbounded DPOR with <code class="docutils literal notranslate"><span class="pre">preemption_bound=None</span></code>, marker schedule exploration,
+or cross-process exhaustive/unbounded DPOR) completed without hitting any
+bound, early stop, timeout, truncation, or schedule divergence; <code class="docutils literal notranslate"><span class="pre">False</span></code>
+otherwise.</p>
 </section>
 <section id="oracles-over-review">
 <h2>Oracles over review<a class="headerlink" href="#oracles-over-review" title="Link to this heading">¶</a></h2>
@@ -527,7 +531,7 @@ in one place and keeps two subsystems from fighting over the same hook.</p>
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

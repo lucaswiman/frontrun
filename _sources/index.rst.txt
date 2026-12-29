@@ -89,9 +89,10 @@ interleaving, no annotations needed:
        )
        result.assert_holds()  # fails with the exact racy interleaving
 
-Start with :doc:`quickstart`, then :doc:`dpor_guide` for systematic race
-finding. For races frontrun has found in real, unmodified PyPI packages, see
-:doc:`case_studies`.
+Run it directly with ``pytest`` or use ``frontrun pytest`` for startup lock
+patching and C-level SQL/Redis I/O. Start with :doc:`quickstart`,
+then :doc:`dpor_guide` for systematic race finding. For races frontrun has found
+in real, unmodified PyPI packages, see :doc:`case_studies`.
 
 
 Indices and Tables

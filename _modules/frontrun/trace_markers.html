@@ -251,8 +251,8 @@
 <span class="sd">synchronization points in code with special comments and enforcing a predefined</span>
 <span class="sd">execution schedule using Python's tracing facilities.</span>
 
-<span class="sd">Example usage:</span>
-<span class="sd">    ```python</span>
+<span class="sd">.. code-block:: python</span>
+
 <span class="sd">    from frontrun.common import Schedule, Step</span>
 <span class="sd">    from frontrun.trace_markers import TraceExecutor</span>
 
@@ -269,7 +269,6 @@
 
 <span class="sd">    executor = TraceExecutor(schedule)</span>
 <span class="sd">    executor.run({"thread1": worker_function, "thread2": worker_function})</span>
-<span class="sd">    ```</span>
 <span class="sd">"""</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">inspect</span>
@@ -635,13 +634,12 @@
 <span class="sd">    Returns:</span>
 <span class="sd">        The TraceExecutor instance (useful for inspection)</span>
 
-<span class="sd">    Example:</span>
-<span class="sd">        ```python</span>
+<span class="sd">    .. code-block:: python</span>
+
 <span class="sd">        frontrun(</span>
 <span class="sd">            schedule=Schedule([Step("t1", "marker1"), Step("t2", "marker1")]),</span>
 <span class="sd">            threads={"t1": worker_func, "t2": worker_func},</span>
 <span class="sd">        )</span>
-<span class="sd">        ```</span>
 <span class="sd">    """</span>
     <span class="k">if</span> <span class="n">thread_args</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">thread_args</span> <span class="o">=</span> <span class="p">{}</span>
@@ -873,6 +871,7 @@
     <span class="n">num_explored</span> <span class="o">=</span> <span class="mi">0</span>
     <span class="n">failures</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">Schedule</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[]</span>
     <span class="n">first_explanation</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">exhausted</span> <span class="o">=</span> <span class="kc">True</span>
     <span class="c1"># Pass-certificate evidence: each worker's body entered at least once.</span>
     <span class="n">workers_entered</span> <span class="o">=</span> <span class="nb">dict</span><span class="o">.</span><span class="n">fromkeys</span><span class="p">(</span><span class="n">threads</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
 
@@ -896,6 +895,7 @@
             <span class="c1"># treat as a genuine schedule failure rather than a live-thread timeout.</span>
             <span class="k">if</span> <span class="nb">str</span><span class="p">(</span><span class="n">exc</span><span class="p">)</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"Schedule incomplete:"</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">all</span><span class="p">(</span><span class="ow">not</span> <span class="n">t</span><span class="o">.</span><span class="n">is_alive</span><span class="p">()</span> <span class="k">for</span> <span class="n">t</span> <span class="ow">in</span> <span class="n">executor</span><span class="o">.</span><span class="n">threads</span><span class="p">):</span>
                 <span class="n">num_explored</span> <span class="o">+=</span> <span class="mi">1</span>
+                <span class="n">exhausted</span> <span class="o">=</span> <span class="kc">False</span>
                 <span class="n">explanation</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"TimeoutError: </span><span class="si">{</span><span class="n">exc</span><span class="si">}</span><span class="s2">"</span>
                 <span class="k">if</span> <span class="n">first_explanation</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                     <span class="n">first_explanation</span> <span class="o">=</span> <span class="n">explanation</span>
@@ -934,7 +934,8 @@
                 <span class="n">inconclusive_reason</span><span class="o">=</span><span class="n">explanation</span><span class="p">,</span>
             <span class="p">)</span>
         <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
-            <span class="c1"># Thread exceptions are violations, just like failed invariants.</span>
+            <span class="c1"># A worker exception can prevent the schedule from completing.</span>
+            <span class="n">exhausted</span> <span class="o">=</span> <span class="kc">False</span>
             <span class="n">num_explored</span> <span class="o">+=</span> <span class="mi">1</span>
             <span class="n">explanation</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">exc</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">exc</span><span class="si">}</span><span class="s2">"</span> <span class="k">if</span> <span class="nb">str</span><span class="p">(</span><span class="n">exc</span><span class="p">)</span> <span class="k">else</span> <span class="nb">type</span><span class="p">(</span><span class="n">exc</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span>
             <span class="k">if</span> <span class="n">first_explanation</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
@@ -952,6 +953,7 @@
             <span class="k">continue</span>
 
         <span class="k">if</span> <span class="n">executor</span><span class="o">.</span><span class="n">coordinator</span><span class="o">.</span><span class="n">current_step</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">executor</span><span class="o">.</span><span class="n">coordinator</span><span class="o">.</span><span class="n">completed</span><span class="p">:</span>
+            <span class="n">exhausted</span> <span class="o">=</span> <span class="kc">False</span>
             <span class="n">remaining</span> <span class="o">=</span> <span class="n">schedule</span><span class="o">.</span><span class="n">steps</span><span class="p">[</span><span class="n">executor</span><span class="o">.</span><span class="n">coordinator</span><span class="o">.</span><span class="n">current_step</span> <span class="p">:]</span>
             <span class="n">step_strs</span> <span class="o">=</span> <span class="p">[</span><span class="sa">f</span><span class="s2">"Step(</span><span class="si">{</span><span class="n">s</span><span class="o">.</span><span class="n">execution_name</span><span class="si">!r}</span><span class="s2">, </span><span class="si">{</span><span class="n">s</span><span class="o">.</span><span class="n">marker_name</span><span class="si">!r}</span><span class="s2">)"</span> <span class="k">for</span> <span class="n">s</span> <span class="ow">in</span> <span class="n">remaining</span><span class="p">]</span>
             <span class="n">num_explored</span> <span class="o">+=</span> <span class="mi">1</span>
@@ -1003,6 +1005,7 @@
             <span class="n">unique_interleavings</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
             <span class="n">failures</span><span class="o">=</span><span class="n">failures</span><span class="p">,</span>  <span class="c1"># type: ignore[arg-type]</span>
             <span class="n">explanation</span><span class="o">=</span><span class="n">first_explanation</span><span class="p">,</span>
+            <span class="n">exhausted</span><span class="o">=</span><span class="n">exhausted</span><span class="p">,</span>
         <span class="p">)</span>
 
     <span class="k">return</span> <span class="n">certify_pass</span><span class="p">(</span>
@@ -1010,10 +1013,12 @@
             <span class="n">property_holds</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
             <span class="n">num_explored</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
             <span class="n">unique_interleavings</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
+            <span class="n">exhausted</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
         <span class="p">),</span>
         <span class="n">evidence</span><span class="o">=</span><span class="n">PassEvidence</span><span class="p">(</span>
             <span class="n">executions</span><span class="o">=</span><span class="n">num_explored</span><span class="p">,</span>
             <span class="n">workers_executed</span><span class="o">=</span><span class="p">[</span><span class="n">workers_entered</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">threads</span><span class="p">],</span>
+            <span class="n">exhausted_claim</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
             <span class="n">vacuous_reason</span><span class="o">=</span><span class="p">(</span>
                 <span class="s2">"no marker interleaving was executed; declare at least one marker per thread "</span>
                 <span class="s2">"so schedules can be generated"</span>
@@ -1053,7 +1058,7 @@
       
     </aside>
   </div>
-</div><script src="../../_static/documentation_options.js?v=486e5634"></script>
+</div><script src="../../_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../../_static/scripts/furo.js?v=46bd48cc"></script>

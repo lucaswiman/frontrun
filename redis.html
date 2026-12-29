@@ -271,7 +271,7 @@ collapses to a single conflict point.</p>
 <section id="how-a-redis-command-becomes-a-dpor-conflict">
 <h2>How a Redis Command Becomes a DPOR Conflict<a class="headerlink" href="#how-a-redis-command-becomes-a-dpor-conflict" title="Link to this heading">¶</a></h2>
 <p>Consider two threads operating on the same Redis server.  Thread A executes:</p>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">val</span> <span class="o">=</span> <span class="n">r</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"counter"</span><span class="p">)</span>      <span class="c1"># reads key "counter"</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">val</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">r</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"counter"</span><span class="p">))</span> <span class="c1"># reads key "counter"</span>
 <span class="n">r</span><span class="o">.</span><span class="n">set</span><span class="p">(</span><span class="s2">"counter"</span><span class="p">,</span> <span class="n">val</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span>   <span class="c1"># writes key "counter"</span>
 </pre></div>
 </div>
@@ -285,8 +285,9 @@ and explores O(n!) interleavings — none of which can actually race, because
 the two threads touch completely different keys.</p>
 <p>With Redis detection enabled, the data flows through three stages:</p>
 <p><strong>Stage 1 – Command classification</strong> (<code class="docutils literal notranslate"><span class="pre">_redis_parsing.py</span></code>).
-<code class="docutils literal notranslate"><span class="pre">parse_redis_access(command,</span> <span class="pre">args)</span></code> returns <code class="docutils literal notranslate"><span class="pre">(read_keys,</span> <span class="pre">write_keys,</span>
-<span class="pre">is_transaction_control,</span> <span class="pre">keyspace)</span></code> — the last field flags keyspace-wide
+<code class="docutils literal notranslate"><span class="pre">parse_redis_access(cmd_name,</span> <span class="pre">cmd_args)</span></code> returns a <code class="docutils literal notranslate"><span class="pre">RedisAccessResult</span></code>
+named tuple <code class="docutils literal notranslate"><span class="pre">(read_keys,</span> <span class="pre">write_keys,</span> <span class="pre">is_transaction_control,</span> <span class="pre">keyspace)</span></code> —
+the last field flags keyspace-wide
 commands like <code class="docutils literal notranslate"><span class="pre">FLUSHDB</span></code>.  The parser covers all major Redis command groups:</p>
 <ul class="simple">
 <li><p>String commands: <code class="docutils literal notranslate"><span class="pre">GET</span></code> (read), <code class="docutils literal notranslate"><span class="pre">SET</span></code> (write), <code class="docutils literal notranslate"><span class="pre">INCR</span></code>/<code class="docutils literal notranslate"><span class="pre">INCRBY</span></code> (read+write),
@@ -329,16 +330,18 @@ if present) so unknown mutations are never silently dropped.</p>
 (<code class="docutils literal notranslate"><span class="pre">r.get()</span></code>, <code class="docutils literal notranslate"><span class="pre">r.set()</span></code>, <code class="docutils literal notranslate"><span class="pre">r.hset()</span></code>, etc.) funnels through.  The wrapper:</p>
 <ol class="arabic simple">
 <li><p>Calls <code class="docutils literal notranslate"><span class="pre">parse_redis_access()</span></code> on the command and arguments.</p></li>
-<li><p>Suppresses the coarser endpoint-level socket I/O report for this call
-(sets a thread-local flag that the socket monkey-patch checks).</p></li>
-<li><p>Calls the real <code class="docutils literal notranslate"><span class="pre">execute_command()</span></code> to execute the command on Redis.</p></li>
 <li><p>Reports each read key as a <code class="docutils literal notranslate"><span class="pre">&quot;read&quot;</span></code> and each write key as a <code class="docutils literal notranslate"><span class="pre">&quot;write&quot;</span></code>
 via the active <code class="docutils literal notranslate"><span class="pre">IOReporter</span></code> callback, on resource ID
 <code class="docutils literal notranslate"><span class="pre">redis:&lt;key&gt;:db=redis:&lt;host&gt;:&lt;port&gt;/&lt;db&gt;</span></code>.</p></li>
+<li><p>Calls the real <code class="docutils literal notranslate"><span class="pre">execute_command()</span></code> with endpoint-level socket reports
+suppressed when accesses were reported (via <code class="docutils literal notranslate"><span class="pre">EndpointIOSuppression</span></code>,
+backed by a task-aware <code class="docutils literal notranslate"><span class="pre">ContextVar</span></code> that the socket monkey-patch checks).</p></li>
 </ol>
 <p>The <code class="docutils literal notranslate"><span class="pre">:db=</span></code> suffix scopes each key to its server <em>and</em> database number, so
-keys on different Redis servers (or different logical databases of the same
-server) are always independent, even if they have the same name.</p>
+ordinary single-key operations on different Redis servers or different logical
+databases of the same server are independent even if they use the same key name.
+Server-wide writes such as <code class="docutils literal notranslate"><span class="pre">FLUSHALL</span></code> and unrecognised coarse-fallback
+commands still conflict across databases.</p>
 <p><strong>Stage 3 – DPOR engine</strong> (same Rust engine as for bytecode and SQL).
 The engine receives <code class="docutils literal notranslate"><span class="pre">(thread_id,</span> <span class="pre">resource_id,</span> <span class="pre">access_kind)</span></code> tuples and tracks
 them with vector clocks exactly as it does for Python-level attribute accesses.
@@ -386,15 +389,12 @@ pipeline execution.</p>
 </section>
 <section id="transaction-support-multi-exec">
 <h2>Transaction support (MULTI/EXEC)<a class="headerlink" href="#transaction-support-multi-exec" title="Link to this heading">¶</a></h2>
-<p><code class="docutils literal notranslate"><span class="pre">MULTI</span></code>/<code class="docutils literal notranslate"><span class="pre">EXEC</span></code> blocks are handled as follows:</p>
-<ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">MULTI</span></code> is flagged as transaction control; no resource is reported.</p></li>
-<li><p>Commands inside the transaction are classified normally and their read/write
-sets are buffered.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">EXEC</span></code> flushes the buffered sets atomically to the DPOR engine.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">DISCARD</span></code> clears the buffer without reporting.</p></li>
-</ul>
-<p>This mirrors the SQL transaction grouping behaviour (<code class="docutils literal notranslate"><span class="pre">BEGIN</span></code>/<code class="docutils literal notranslate"><span class="pre">COMMIT</span></code>).</p>
+<p>A redis-py transactional pipeline queues commands locally in its command stack,
+then sends them wrapped in <code class="docutils literal notranslate"><span class="pre">MULTI</span></code> and <code class="docutils literal notranslate"><span class="pre">EXEC</span></code> at <code class="docutils literal notranslate"><span class="pre">execute()</span></code>.  Frontrun
+reports all queued accesses together inside the pipeline’s scheduling envelope.
+A preceding <code class="docutils literal notranslate"><span class="pre">WATCH</span></code> runs immediately and reports its watched keys as reads;
+raw <code class="docutils literal notranslate"><span class="pre">EXEC</span></code> also re-reports any watched keys so conflicting writes between
+<code class="docutils literal notranslate"><span class="pre">WATCH</span></code> and <code class="docutils literal notranslate"><span class="pre">EXEC</span></code> are explored.</p>
 </section>
 <section id="activation">
 <h2>Activation<a class="headerlink" href="#activation" title="Link to this heading">¶</a></h2>
@@ -437,10 +437,13 @@ that can genuinely change the result.</p>
 </section>
 <section id="command-coverage-verification">
 <h2>Command coverage verification<a class="headerlink" href="#command-coverage-verification" title="Link to this heading">¶</a></h2>
-<p>The test suite (<code class="docutils literal notranslate"><span class="pre">tests/test_redis_parsing.py</span></code> and
-<code class="docutils literal notranslate"><span class="pre">tests/test_redis_parsing_exhaustive.py</span></code>) verifies that all core Redis
-commands in <code class="docutils literal notranslate"><span class="pre">_COMMAND_KEY_SPECS</span></code> are handled explicitly and that unrecognized
-commands fail closed via the conservative keyspace-write fallback.</p>
+<p>The test suite (<code class="docutils literal notranslate"><span class="pre">tests/test_redis_parsing.py</span></code>,
+<code class="docutils literal notranslate"><span class="pre">tests/test_redis_parsing_exhaustive.py</span></code>, and
+<code class="docutils literal notranslate"><span class="pre">tests/test_redis_scope_completeness.py</span></code>) verifies that all core Redis
+commands in <code class="docutils literal notranslate"><span class="pre">_COMMAND_KEY_SPECS</span></code> are handled explicitly, that unrecognized
+commands and failed key extractions fail closed via the conservative
+keyspace-write fallback, and that cross-database and server-wide accesses
+conflict as expected.</p>
 <p>This coverage test is run as part of <code class="docutils literal notranslate"><span class="pre">make</span> <span class="pre">test</span></code>.</p>
 </section>
 <section id="known-limitations">
@@ -557,7 +560,7 @@ contending workers are separate Python processes rather than threads; see
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

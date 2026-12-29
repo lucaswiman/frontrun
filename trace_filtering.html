@@ -275,16 +275,21 @@ installable packages.  The <code class="docutils literal notranslate"><span clas
 the filter to include specific installed packages.</p>
 <section id="trace-packages-parameter">
 <h2><code class="docutils literal notranslate"><span class="pre">trace_packages</span></code> parameter<a class="headerlink" href="#trace-packages-parameter" title="Link to this heading">¶</a></h2>
-<p>All exploration entry points accept an optional <code class="docutils literal notranslate"><span class="pre">trace_packages</span></code>
-argument — a list of package-name patterns using <code class="xref py py-mod docutils literal notranslate"><span class="pre">fnmatch</span></code> syntax
-(<code class="docutils literal notranslate"><span class="pre">*</span></code> matches any string, <code class="docutils literal notranslate"><span class="pre">?</span></code> matches one character).</p>
+<p>All thread and async exploration entry points accept an optional
+<code class="docutils literal notranslate"><span class="pre">trace_packages</span></code> argument — a list of package names or <code class="xref py py-mod docutils literal notranslate"><span class="pre">fnmatch</span></code>
+patterns (<code class="docutils literal notranslate"><span class="pre">*</span></code> matches any string, <code class="docutils literal notranslate"><span class="pre">?</span></code> matches one character).
+(<code class="docutils literal notranslate"><span class="pre">execution=&quot;process&quot;</span></code> rejects <code class="docutils literal notranslate"><span class="pre">trace_packages=</span></code>.)  Plain dotted package
+names without glob characters (e.g. <code class="docutils literal notranslate"><span class="pre">&quot;mylib&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;django.contrib.sites&quot;</span></code>)
+automatically match both the package itself (<code class="docutils literal notranslate"><span class="pre">__init__.py</span></code>) and all
+submodules (<code class="docutils literal notranslate"><span class="pre">mylib.*</span></code>), without matching sibling prefixes like
+<code class="docutils literal notranslate"><span class="pre">mylib_other</span></code>.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">frontrun</span>
 
 <span class="n">result</span> <span class="o">=</span> <span class="n">frontrun</span><span class="o">.</span><span class="n">explore</span><span class="p">(</span>
     <span class="n">setup</span><span class="o">=</span><span class="n">make_state</span><span class="p">,</span>
     <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">thread_a</span><span class="p">,</span> <span class="n">thread_b</span><span class="p">],</span>
     <span class="n">invariant</span><span class="o">=</span><span class="n">check_invariant</span><span class="p">,</span>
-    <span class="n">trace_packages</span><span class="o">=</span><span class="p">[</span><span class="s2">"mylib.*"</span><span class="p">,</span> <span class="s2">"django_filters.*"</span><span class="p">],</span>
+    <span class="n">trace_packages</span><span class="o">=</span><span class="p">[</span><span class="s2">"mylib"</span><span class="p">,</span> <span class="s2">"django_filters"</span><span class="p">],</span>
 <span class="p">)</span>
 </pre></div>
 </div>
@@ -309,16 +314,19 @@ almost always the desired behaviour.</p>
 </tr>
 </thead>
 <tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mylib</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">mylib</span></code> (<code class="docutils literal notranslate"><span class="pre">__init__.py</span></code>) and all submodules <code class="docutils literal notranslate"><span class="pre">mylib.*</span></code> (does <strong>not</strong> match <code class="docutils literal notranslate"><span class="pre">mylib_other</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">django.contrib.sites</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">django.contrib.sites</span></code> and <code class="docutils literal notranslate"><span class="pre">django.contrib.sites.*</span></code></p></td>
+</tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">django_*</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">django_filters</span></code>, <code class="docutils literal notranslate"><span class="pre">django_filters.views</span></code>, <code class="docutils literal notranslate"><span class="pre">django_rest_framework</span></code>, etc. (top-level + all submodules)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">django_filters</span></code>, <code class="docutils literal notranslate"><span class="pre">django_filters.views</span></code>, <code class="docutils literal notranslate"><span class="pre">django_rest_framework</span></code>, etc. (glob match across dots)</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">django_filters.*</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">django_filters.views</span></code>, <code class="docutils literal notranslate"><span class="pre">django_filters.filters</span></code>, etc. (submodules only, not <code class="docutils literal notranslate"><span class="pre">django_filters</span></code> itself)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">django_filters.views</span></code>, <code class="docutils literal notranslate"><span class="pre">django_filters.filters</span></code>, etc. (submodules only, exact fnmatch)</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">myapp.*</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">myapp.models</span></code>, <code class="docutils literal notranslate"><span class="pre">myapp.views</span></code>, <code class="docutils literal notranslate"><span class="pre">myapp.utils.helpers</span></code>, etc.</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">*</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">*</span></code></p></td>
 <td><p>Everything in site-packages (not recommended — very slow)</p></td>
 </tr>
 </tbody>
@@ -326,9 +334,11 @@ almost always the desired behaviour.</p>
 </div>
 <p>These entry points accept <code class="docutils literal notranslate"><span class="pre">trace_packages</span></code>:</p>
 <ul class="simple">
-<li><p><a class="reference internal" href="api_reference.html#frontrun.explore" title="frontrun.explore"><code class="xref py py-func docutils literal notranslate"><span class="pre">frontrun.explore()</span></code></a></p></li>
+<li><p><a class="reference internal" href="api_reference.html#frontrun.explore" title="frontrun.explore"><code class="xref py py-func docutils literal notranslate"><span class="pre">frontrun.explore()</span></code></a> (thread and async modes; rejected with <code class="docutils literal notranslate"><span class="pre">execution=&quot;process&quot;</span></code>)</p></li>
 <li><p><a class="reference internal" href="api_reference.html#frontrun.explore_random" title="frontrun.explore_random"><code class="xref py py-func docutils literal notranslate"><span class="pre">frontrun.explore_random()</span></code></a></p></li>
+<li><p><a class="reference internal" href="api_reference.html#frontrun.explore_async_random" title="frontrun.explore_async_random"><code class="xref py py-func docutils literal notranslate"><span class="pre">frontrun.explore_async_random()</span></code></a></p></li>
 <li><p><a class="reference internal" href="api_reference.html#frontrun.contrib.django.django_dpor" title="frontrun.contrib.django.django_dpor"><code class="xref py py-func docutils literal notranslate"><span class="pre">frontrun.contrib.django.django_dpor()</span></code></a> (has Django-specific defaults)</p></li>
+<li><p><a class="reference internal" href="api_reference.html#frontrun.contrib.sqlalchemy.sqlalchemy_dpor" title="frontrun.contrib.sqlalchemy.sqlalchemy_dpor"><code class="xref py py-func docutils literal notranslate"><span class="pre">frontrun.contrib.sqlalchemy.sqlalchemy_dpor()</span></code></a></p></li>
 </ul>
 </section>
 <section id="django-integration">
@@ -406,15 +416,16 @@ The argument must be an iterable if specified.</p>
 <p>The default filter (<code class="docutils literal notranslate"><span class="pre">trace_packages=None</span></code>) traces only user code:
 files outside stdlib, site-packages, and frontrun internals.</p>
 <p>When <code class="docutils literal notranslate"><span class="pre">trace_packages</span></code> is provided, files in site-packages whose
-module names match any of the given patterns are <strong>also</strong> traced.
-Patterns use <code class="xref py py-func docutils literal notranslate"><span class="pre">fnmatch.fnmatch()</span></code> syntax (e.g. <code class="docutils literal notranslate"><span class="pre">&quot;django_*&quot;</span></code>,
-<code class="docutils literal notranslate"><span class="pre">&quot;mylib.*&quot;</span></code>).  Note that <code class="docutils literal notranslate"><span class="pre">*</span></code> in fnmatch matches any characters
-including dots, so <code class="docutils literal notranslate"><span class="pre">&quot;django_*&quot;</span></code> matches both <code class="docutils literal notranslate"><span class="pre">django_filters</span></code>
-and <code class="docutils literal notranslate"><span class="pre">django_filters.views</span></code>.</p>
+module names match any of the given entries are <strong>also</strong> traced.
+Plain package or module names without glob metacharacters (e.g.
+<code class="docutils literal notranslate"><span class="pre">&quot;mylib&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;django.contrib.sites&quot;</span></code>) automatically match both the
+package itself (<code class="docutils literal notranslate"><span class="pre">__init__.py</span></code>) and all submodules (<code class="docutils literal notranslate"><span class="pre">mylib.*</span></code>).
+Patterns containing <code class="xref py py-func docutils literal notranslate"><span class="pre">fnmatch.fnmatch()</span></code> metacharacters (<code class="docutils literal notranslate"><span class="pre">*</span></code>, <code class="docutils literal notranslate"><span class="pre">?</span></code>,
+<code class="docutils literal notranslate"><span class="pre">[</span></code>) use exact fnmatch syntax (e.g. <code class="docutils literal notranslate"><span class="pre">&quot;django_*&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;mylib.*&quot;</span></code>).</p>
 <p>Example:</p>
-<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="c1"># Trace user code + any django_* package + myapp.utils</span>
-<span class="n">filt</span> <span class="o">=</span> <span class="n">TraceFilter</span><span class="p">(</span><span class="n">trace_packages</span><span class="o">=</span><span class="p">[</span><span class="s2">"django_*"</span><span class="p">,</span> <span class="s2">"myapp.*"</span><span class="p">])</span>
-<span class="n">filt</span><span class="o">.</span><span class="n">should_trace_file</span><span class="p">(</span><span class="s2">"/path/to/site-packages/django_filters/views.py"</span><span class="p">)</span>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="c1"># Trace user code + mylib (including submodules) + any django_* package</span>
+<span class="n">filt</span> <span class="o">=</span> <span class="n">TraceFilter</span><span class="p">(</span><span class="n">trace_packages</span><span class="o">=</span><span class="p">[</span><span class="s2">"mylib"</span><span class="p">,</span> <span class="s2">"django_*"</span><span class="p">])</span>
+<span class="n">filt</span><span class="o">.</span><span class="n">should_trace_file</span><span class="p">(</span><span class="s2">"/path/to/site-packages/mylib/views.py"</span><span class="p">)</span>
 <span class="c1"># -&gt; True</span>
 </pre></div>
 </div>
@@ -519,7 +530,7 @@ and <code class="docutils literal notranslate"><span class="pre">django_filters.
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

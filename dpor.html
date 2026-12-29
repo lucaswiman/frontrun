@@ -416,9 +416,10 @@ when the surrounding Python code happens to be ordered by a lock.</p>
 <section id="conflict-detection">
 <h3>Conflict detection<a class="headerlink" href="#conflict-detection" title="Link to this heading">¶</a></h3>
 <p>Every shared-memory access is reported to the engine with a thread ID, an
-object ID, and a kind (read or write). The engine maintains an <code class="docutils literal notranslate"><span class="pre">ObjectState</span></code>
-for each object, recording the last access of any kind and the last write
-access separately.</p>
+object ID, and a kind (read, write, weak-write, or weak-read). The engine
+maintains an <code class="docutils literal notranslate"><span class="pre">ObjectState</span></code> for each object, recording per-thread
+<code class="docutils literal notranslate"><span class="pre">AccessSpan</span></code> entries (earliest and latest access) separately for each of the
+four <code class="docutils literal notranslate"><span class="pre">AccessKind</span></code> variants.</p>
 <p>When a new access arrives the engine asks: <em>what was the last dependent access
 to this object?</em>  The dependency (or <strong>conflict</strong>) relation is:</p>
 <div class="math-wrapper docutils container">
@@ -497,8 +498,8 @@ operations:</p>
 <p>The engine maintains a <code class="docutils literal notranslate"><span class="pre">Path</span></code> — a sequence of <code class="docutils literal notranslate"><span class="pre">Branch</span></code> nodes, one per
 scheduling decision. Each branch records:</p>
 <ul class="simple">
-<li><p>The <strong>status</strong> of every thread at that point (disabled, pending, active,
-visited, blocked, or yielded).</p></li>
+<li><p>The <strong>status</strong> of every thread at that point (<code class="docutils literal notranslate"><span class="pre">Disabled</span></code>, <code class="docutils literal notranslate"><span class="pre">Pending</span></code>,
+<code class="docutils literal notranslate"><span class="pre">Active</span></code>, or <code class="docutils literal notranslate"><span class="pre">Visited</span></code>; blocking is tracked separately on <code class="docutils literal notranslate"><span class="pre">Thread</span></code>).</p></li>
 <li><p>Which thread was <strong>chosen</strong> (the <code class="docutils literal notranslate"><span class="pre">active_thread</span></code>).</p></li>
 <li><p>The cumulative <strong>preemption count</strong> (how many times a runnable thread was
 preempted in favor of a different thread up to this point).</p></li>
@@ -601,9 +602,9 @@ than single-thread backtracking alone.</p></li>
 <p>When the current execution finishes, <code class="docutils literal notranslate"><span class="pre">step()</span></code> walks backward through the
 branch list:</p>
 <ol class="arabic simple">
-<li><p>Save the active thread’s access information in the trace cache
-(<code class="docutils literal notranslate"><span class="pre">prev_thread_all_accesses</span></code>) for sleep set propagation in future
-executions.</p></li>
+<li><p>Save the active thread’s access information in the branch’s explored-step
+records (<code class="docutils literal notranslate"><span class="pre">Branch::explored_steps</span></code>) and step-count-indexed future-access
+cache for sleep set propagation in future executions.</p></li>
 <li><p>Mark the current branch’s active thread as <code class="docutils literal notranslate"><span class="pre">Visited</span></code> and add it to
 the sleep set.</p></li>
 <li><p>Remove the current thread’s branch from the wakeup tree.</p></li>
@@ -626,17 +627,20 @@ whether <em>q</em>’s recorded accesses are independent of the active thread <e
 accesses (using <code class="docutils literal notranslate"><span class="pre">accesses_are_independent()</span></code>). If independent, <em>q</em> stays
 asleep; if conflicting, <em>q</em> is woken.</p></li>
 <li><p><strong>At new branches</strong>: Beyond the replay prefix, sleep set propagation uses
-the <strong>trace cache</strong> (<code class="docutils literal notranslate"><span class="pre">prev_thread_all_accesses</span></code>) — the union of all
-accesses each thread performed in the previous execution. This conservative
+per-branch <code class="docutils literal notranslate"><span class="pre">ExploredStep</span></code> snapshots (<code class="docutils literal notranslate"><span class="pre">explored_steps</span></code> /
+<code class="docutils literal notranslate"><span class="pre">propagated_sleep_steps</span></code>) and the step-count-indexed future-access cache
+— the union of each thread’s remaining accesses from its current step
+onward in the previous execution. This conservative
 approximation considers ALL of a sleeping thread’s future accesses, not
 just one position’s snapshot. If any future access would conflict, the
 thread is woken.</p></li>
 </ol>
-<p>The independence check (<code class="docutils literal notranslate"><span class="pre">access_kinds_conflict()</span></code>) mirrors the engine’s
+<p>The independence check (<code class="docutils literal notranslate"><span class="pre">AccessKind::conflicts()</span></code>) mirrors the engine’s
 conflict semantics:</p>
 <ul class="simple">
 <li><p><strong>Read + Read</strong>: independent (reads commute)</p></li>
-<li><p><strong>WeakWrite + WeakWrite</strong>: independent (different keys on same container)</p></li>
+<li><p><strong>WeakWrite + WeakWrite</strong> / <strong>WeakWrite + WeakRead</strong> / <strong>WeakRead + Read</strong> / <strong>WeakRead + WeakRead</strong>: independent</p></li>
+<li><p><strong>Read + WeakWrite</strong>: dependent</p></li>
 <li><p><strong>Write + anything</strong>: dependent (writes conflict with all access kinds)</p></li>
 </ul>
 <p>This is particularly effective for <em>writer-readers</em> patterns: when a writer
@@ -712,26 +716,24 @@ the program length for a fixed bound <em>k</em>:</p>
 least one is a write). Events <span class="math notranslate nohighlight">\(e_1\)</span> and <span class="math notranslate nohighlight">\(e_2\)</span> are <strong>independent</strong>
 (different objects). Events <span class="math notranslate nohighlight">\(e_2\)</span> and <span class="math notranslate nohighlight">\(e_3\)</span> are <strong>independent</strong>
 (same thread — program-ordered).</p>
-<p>A naive scheduler would explore all interleavings:</p>
+<p>A naive scheduler respecting program order (<span class="math notranslate nohighlight">\(e_2\)</span> must precede
+<span class="math notranslate nohighlight">\(e_3\)</span> within thread 1) would explore all 3 valid interleavings:</p>
 <div class="math-wrapper docutils container">
 <div class="math notranslate nohighlight">
-\[\begin{split}&amp;(1)\; e_1, e_2, e_3 \qquad
- (2)\; e_1, e_3, e_2 \qquad
- (3)\; e_2, e_1, e_3 \\
-&amp;(4)\; e_2, e_3, e_1 \qquad
- (5)\; e_3, e_1, e_2 \qquad
- (6)\; e_3, e_2, e_1\end{split}\]</div>
+\[(1)\; e_1, e_2, e_3 \qquad
+(2)\; e_2, e_1, e_3 \qquad
+(3)\; e_2, e_3, e_1\]</div>
 </div>
 <p>But interleavings that only swap independent events produce the same result.
-For example, (1) <span class="math notranslate nohighlight">\(e_1, e_2, e_3\)</span> and (3) <span class="math notranslate nohighlight">\(e_2, e_1, e_3\)</span> differ
+For example, (1) <span class="math notranslate nohighlight">\(e_1, e_2, e_3\)</span> and (2) <span class="math notranslate nohighlight">\(e_2, e_1, e_3\)</span> differ
 only in the order of <span class="math notranslate nohighlight">\(e_1\)</span> and <span class="math notranslate nohighlight">\(e_2\)</span>, which are independent — so
 they are equivalent. The equivalence classes (called <a class="reference external" href="https://en.wikipedia.org/wiki/Trace_theory">Mazurkiewicz traces</a>) are:</p>
 <div class="math-wrapper docutils container">
 <div class="math notranslate nohighlight">
-\[\{(1), (3)\} \quad \text{and} \quad \{(4), (5), (6), (2)\}\]</div>
+\[\{(1), (2)\} \quad \text{and} \quad \{(3)\}\]</div>
 </div>
 <p>DPOR explores <strong>one representative per class</strong> — here just 2 executions
-instead of 6. The reduction is even more dramatic with more threads and more
+instead of 3. The reduction is even more dramatic with more threads and more
 thread-local work.</p>
 </section>
 <section id="worked-example-concurrent-counter">
@@ -855,10 +857,10 @@ grow:</p>
 <td><p>1</p></td>
 <td><p>6x</p></td>
 </tr>
-<tr class="row-even"><td><p>3 threads, 2 ops each, one shared object</p></td>
+<tr class="row-even"><td><p>3 threads, 2 ops each (RMW), one shared object (exhaustive, unbounded)</p></td>
 <td><p>90</p></td>
-<td><p>6</p></td>
-<td><p>15x</p></td>
+<td><p>36</p></td>
+<td><p>2.5x</p></td>
 </tr>
 </tbody>
 </table>
@@ -875,7 +877,8 @@ writer), not <span class="math notranslate nohighlight">\((N+1)!\)</span> — th
 </section>
 <section id="data-structures">
 <h2>Data structures<a class="headerlink" href="#data-structures" title="Link to this heading">¶</a></h2>
-<p>The implementation is split across seven Rust modules in <code class="docutils literal notranslate"><span class="pre">crates/dpor/src/</span></code>:</p>
+<p>The implementation is split across seven core Rust modules (plus <code class="docutils literal notranslate"><span class="pre">lib.rs</span></code>
+for the PyO3 bindings) in <code class="docutils literal notranslate"><span class="pre">crates/dpor/src/</span></code>:</p>
 <dl class="simple">
 <dt><code class="docutils literal notranslate"><span class="pre">vv.rs</span></code> — Vector clocks</dt><dd><p><code class="docutils literal notranslate"><span class="pre">VersionVec</span></code>: a contiguous <code class="docutils literal notranslate"><span class="pre">Vec&lt;u32&gt;</span></code> indexed by thread ID with
 <code class="docutils literal notranslate"><span class="pre">increment</span></code>, <code class="docutils literal notranslate"><span class="pre">join</span></code>, <code class="docutils literal notranslate"><span class="pre">partial_le</span></code>, and <code class="docutils literal notranslate"><span class="pre">concurrent_with</span></code> operations.</p>
@@ -904,8 +907,9 @@ Supports insert, remove, subtree extraction, and min-thread queries.</p>
 tree, a sleep set, and per-thread access records. <code class="docutils literal notranslate"><span class="pre">Path</span></code> drives
 scheduling (with sleep set propagation and wakeup subtree guidance),
 backtracking (with <code class="docutils literal notranslate"><span class="pre">notdep</span></code> sequence computation), and depth-first
-advancement. The <code class="docutils literal notranslate"><span class="pre">prev_thread_all_accesses</span></code> trace cache enables sleep
-set propagation to new branches beyond the replay prefix.</p>
+advancement. Per-branch <code class="docutils literal notranslate"><span class="pre">ExploredStep</span></code> records (<code class="docutils literal notranslate"><span class="pre">explored_steps</span></code> /
+<code class="docutils literal notranslate"><span class="pre">propagated_sleep_steps</span></code>) and the step-count-indexed future-access cache
+enable sleep set propagation to new branches beyond the replay prefix.</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">engine.rs</span></code> — Orchestration</dt><dd><p><code class="docutils literal notranslate"><span class="pre">DporEngine</span></code> ties everything together. <code class="docutils literal notranslate"><span class="pre">Execution</span></code> holds per-run state
 (threads, objects, lock release clocks, schedule trace). The engine detects
@@ -959,9 +963,11 @@ identifies the shared object. Frontrun uses stable monotonic IDs
 (<code class="docutils literal notranslate"><span class="pre">StableObjectIds</span></code>) rather than <code class="docutils literal notranslate"><span class="pre">id(obj)</span></code> to ensure object keys are
 consistent across executions.</p>
 </dd>
-<dt><code class="docutils literal notranslate"><span class="pre">report_sync(execution,</span> <span class="pre">thread_id,</span> <span class="pre">event_type,</span> <span class="pre">sync_id)</span></code></dt><dd><p>Report a synchronization event. <code class="docutils literal notranslate"><span class="pre">event_type</span></code> is one of
-<code class="docutils literal notranslate"><span class="pre">&quot;lock_acquire&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;lock_release&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;thread_join&quot;</span></code>,
-<code class="docutils literal notranslate"><span class="pre">&quot;thread_spawn&quot;</span></code>. <code class="docutils literal notranslate"><span class="pre">sync_id</span></code> identifies the lock or thread.</p>
+<dt><code class="docutils literal notranslate"><span class="pre">report_sync(execution,</span> <span class="pre">thread_id,</span> <span class="pre">event_type,</span> <span class="pre">sync_id,</span> <span class="pre">path_id=None)</span></code></dt><dd><p>Report a synchronization event. <code class="docutils literal notranslate"><span class="pre">event_type</span></code> is one of
+<code class="docutils literal notranslate"><span class="pre">&quot;lock_acquire&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;lock_release&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;lock_attempt_ok&quot;</span></code>,
+<code class="docutils literal notranslate"><span class="pre">&quot;lock_attempt_fail&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;thread_join&quot;</span></code>, or <code class="docutils literal notranslate"><span class="pre">&quot;thread_spawn&quot;</span></code>.
+<code class="docutils literal notranslate"><span class="pre">sync_id</span></code> identifies the lock or thread, and <code class="docutils literal notranslate"><span class="pre">path_id</span></code> optionally
+pins the event to a specific branch index.</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">next_execution()</span></code></dt><dd><p>Advance to the next unexplored path. Returns <code class="docutils literal notranslate"><span class="pre">False</span></code> when exploration
 is complete.</p>
@@ -972,15 +978,17 @@ is complete.</p>
 </dd>
 </dl>
 <p>Properties: <code class="docutils literal notranslate"><span class="pre">engine.executions_completed</span></code>, <code class="docutils literal notranslate"><span class="pre">engine.tree_depth</span></code>,
-<code class="docutils literal notranslate"><span class="pre">engine.num_threads</span></code>, <code class="docutils literal notranslate"><span class="pre">execution.schedule_trace</span></code>, <code class="docutils literal notranslate"><span class="pre">execution.aborted</span></code>.</p>
+<code class="docutils literal notranslate"><span class="pre">engine.path_position</span></code>, <code class="docutils literal notranslate"><span class="pre">engine.num_threads</span></code>, <code class="docutils literal notranslate"><span class="pre">execution.schedule_trace</span></code>,
+<code class="docutils literal notranslate"><span class="pre">execution.schedule_len</span></code>, <code class="docutils literal notranslate"><span class="pre">execution.aborted</span></code>, <code class="docutils literal notranslate"><span class="pre">execution.truncated</span></code>.</p>
 </section>
 <section id="complexity">
 <h2>Complexity<a class="headerlink" href="#complexity" title="Link to this heading">¶</a></h2>
 <p><strong>Per access:</strong> <span class="math notranslate nohighlight">\(O(T)\)</span> where <span class="math notranslate nohighlight">\(T\)</span> is the number of threads,
 dominated by the vector-clock comparison.</p>
-<p><strong>Space:</strong> <span class="math notranslate nohighlight">\(O(D \cdot T + O)\)</span> where <span class="math notranslate nohighlight">\(D\)</span> is the exploration tree
-depth and <span class="math notranslate nohighlight">\(O\)</span> is the number of unique shared objects. Only the last two
-accesses per object are retained.</p>
+<p><strong>Space:</strong> <span class="math notranslate nohighlight">\(O(D \cdot T + O \cdot T)\)</span> where <span class="math notranslate nohighlight">\(D\)</span> is the exploration
+tree depth, <span class="math notranslate nohighlight">\(T\)</span> is the number of threads, and <span class="math notranslate nohighlight">\(O\)</span> is the number of
+unique shared objects (each object retains per-thread <code class="docutils literal notranslate"><span class="pre">AccessSpan</span></code> entries
+for each of the four access kinds).</p>
 <p><strong>Executions:</strong> In the worst case exponential in the number of dependent
 operations, but in practice DPOR prunes the vast majority of redundant
 interleavings. With preemption bounding at bound <span class="math notranslate nohighlight">\(k\)</span>, the explored
@@ -1109,7 +1117,7 @@ library that inspired this implementation.</p></li>
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

@@ -360,35 +360,6 @@ installed packages.  See <a class="reference internal" href="trace_filtering.htm
 alternative to <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> for opcode-level events.  Frontrun
 uses it where available, falling back to <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> on 3.11.</p>
 </section>
-<section id="sys-setprofile-detecting-c-level-calls">
-<h2><code class="docutils literal notranslate"><span class="pre">sys.setprofile</span></code>: detecting C-level calls<a class="headerlink" href="#sys-setprofile-detecting-c-level-calls" title="Link to this heading">¶</a></h2>
-<p><code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> only fires for Python bytecode.  When a C extension
-function is <em>called</em> from Python, <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> sees the <code class="docutils literal notranslate"><span class="pre">'call'</span></code>
-event for the Python caller, but the C function itself executes without
-any trace events — it’s opaque.</p>
-<p><code class="docutils literal notranslate"><span class="pre">sys.setprofile</span></code> fills this gap.  It fires <code class="docutils literal notranslate"><span class="pre">'c_call'</span></code>, <code class="docutils literal notranslate"><span class="pre">'c_return'</span></code>,
-and <code class="docutils literal notranslate"><span class="pre">'c_exception'</span></code> events for calls into C code:</p>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">profile_func</span><span class="p">(</span><span class="n">frame</span><span class="p">,</span> <span class="n">event</span><span class="p">,</span> <span class="n">arg</span><span class="p">):</span>
-    <span class="k">if</span> <span class="n">event</span> <span class="o">==</span> <span class="s1">'c_call'</span><span class="p">:</span>
-        <span class="c1"># arg is the C function object (e.g. socket.socket.send)</span>
-        <span class="n">qualname</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">arg</span><span class="p">,</span> <span class="s1">'__qualname__'</span><span class="p">,</span> <span class="s1">''</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">qualname</span> <span class="o">==</span> <span class="s1">'socket.send'</span><span class="p">:</span>
-            <span class="c1"># This thread is about to call socket.send() in C</span>
-            <span class="o">...</span>
-
-<span class="n">sys</span><span class="o">.</span><span class="n">setprofile</span><span class="p">(</span><span class="n">profile_func</span><span class="p">)</span>
-</pre></div>
-</div>
-<p>Frontrun uses this as “Layer 1.5” of I/O detection: it installs a
-per-thread profile function that watches for C-level socket calls
-(<code class="docutils literal notranslate"><span class="pre">send</span></code>, <code class="docutils literal notranslate"><span class="pre">recv</span></code>, <code class="docutils literal notranslate"><span class="pre">connect</span></code>, etc.) and reports them to the
-scheduler.  This coexists with <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> without interference —
-the two mechanisms are independent and both can be active simultaneously.</p>
-<p>The limitation is that <code class="docutils literal notranslate"><span class="pre">sys.setprofile</span></code> only sees calls <em>from Python
-to C</em>.  If a C extension calls another C function internally (e.g.
-libpq calling libc’s <code class="docutils literal notranslate"><span class="pre">send()</span></code>), the profile callback never fires.
-That’s where <code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code> comes in.</p>
-</section>
 <section id="monkey-patching-cooperative-primitives-and-i-o-detection">
 <h2>Monkey-patching: cooperative primitives and I/O detection<a class="headerlink" href="#monkey-patching-cooperative-primitives-and-i-o-detection" title="Link to this heading">¶</a></h2>
 <p><strong>Threading primitives:</strong></p>
@@ -417,10 +388,17 @@ scheduler turn between each attempt:</p>
                 <span class="k">return</span> <span class="kc">True</span>
 </pre></div>
 </div>
-<p>The patching is scoped to each test run: <code class="docutils literal notranslate"><span class="pre">patch_locks()</span></code> replaces the
-threading module’s classes before <code class="docutils literal notranslate"><span class="pre">setup()</span></code> runs, and
-<code class="docutils literal notranslate"><span class="pre">unpatch_locks()</span></code> restores them afterward.  Originals are saved at
-import time in <code class="docutils literal notranslate"><span class="pre">_real_threading.py</span></code> to avoid circular imports.</p>
+<p>Both startup and scoped patching install cooperative module classes and
+in-place method bridges on pure-Python stdlib classes (<code class="docutils literal notranslate"><span class="pre">Event</span></code>,
+<code class="docutils literal notranslate"><span class="pre">Semaphore</span></code>, <code class="docutils literal notranslate"><span class="pre">BoundedSemaphore</span></code>, <code class="docutils literal notranslate"><span class="pre">Condition</span></code>, <code class="docutils literal notranslate"><span class="pre">Queue</span></code>).  Under
+<code class="docutils literal notranslate"><span class="pre">frontrun</span> <span class="pre">pytest</span></code> or <code class="docutils literal notranslate"><span class="pre">pytest</span> <span class="pre">--frontrun-patch-locks</span></code>, <code class="docutils literal notranslate"><span class="pre">patch_locks()</span></code>
+runs eagerly before initial <code class="docutils literal notranslate"><span class="pre">conftest.py</span></code> and test imports (and restores
+the originals on teardown), letting workers skip native-lock opcode
+inspection.  Under plain <code class="docutils literal notranslate"><span class="pre">python</span></code> or <code class="docutils literal notranslate"><span class="pre">pytest</span></code>, patching is scoped to each
+exploration call and pre-existing raw C <code class="docutils literal notranslate"><span class="pre">_thread.lock</span></code> / <code class="docutils literal notranslate"><span class="pre">_thread.RLock</span></code>
+instances are cooperatively intercepted at the opcode layer in
+<code class="docutils literal notranslate"><span class="pre">_opcode_observer.py</span></code>.  Originals are saved at import time in
+<code class="docutils literal notranslate"><span class="pre">_real_threading.py</span></code> to avoid circular imports.</p>
 <p><strong>I/O detection (Layer 1):</strong></p>
 <p>Socket and file I/O operations are monkey-patched to report resource
 accesses to the scheduler:</p>
@@ -451,7 +429,7 @@ libc <code class="docutils literal notranslate"><span class="pre">send()</span><
 <h2><code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code>: C-level I/O interception<a class="headerlink" href="#ld-preload-c-level-i-o-interception" title="Link to this heading">¶</a></h2>
 <p>The deepest layer.  When Python code calls a C extension, and that C
 extension calls libc functions like <code class="docutils literal notranslate"><span class="pre">send()</span></code> or <code class="docutils literal notranslate"><span class="pre">recv()</span></code>, neither
-<code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> nor <code class="docutils literal notranslate"><span class="pre">sys.setprofile</span></code> nor monkey-patching can see it.
+Python bytecode tracing nor monkey-patching can see it.
 The call goes from the C extension directly to libc, bypassing Python
 entirely.</p>
 <p><code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code> (Linux) and <code class="docutils literal notranslate"><span class="pre">DYLD_INSERT_LIBRARIES</span></code> (macOS) solve this
@@ -508,8 +486,8 @@ PostgreSQL, mysqlclient, Oracle’s thick driver), Redis clients (hiredis),
 HTTP libraries, and anything else that calls libc I/O functions.</p>
 <p><strong>Intercepted libc functions:</strong> <code class="docutils literal notranslate"><span class="pre">connect</span></code>, <code class="docutils literal notranslate"><span class="pre">send</span></code>, <code class="docutils literal notranslate"><span class="pre">sendto</span></code>,
 <code class="docutils literal notranslate"><span class="pre">sendmsg</span></code>, <code class="docutils literal notranslate"><span class="pre">write</span></code>, <code class="docutils literal notranslate"><span class="pre">writev</span></code>, <code class="docutils literal notranslate"><span class="pre">recv</span></code>, <code class="docutils literal notranslate"><span class="pre">recvfrom</span></code>, <code class="docutils literal notranslate"><span class="pre">recvmsg</span></code>,
-<code class="docutils literal notranslate"><span class="pre">read</span></code>, <code class="docutils literal notranslate"><span class="pre">readv</span></code>, <code class="docutils literal notranslate"><span class="pre">close</span></code>, plus <code class="docutils literal notranslate"><span class="pre">dup2</span></code>/<code class="docutils literal notranslate"><span class="pre">dup3</span></code> (to drop the stale
-fd-map entry for the overwritten target descriptor).</p>
+<code class="docutils literal notranslate"><span class="pre">read</span></code>, <code class="docutils literal notranslate"><span class="pre">readv</span></code>, <code class="docutils literal notranslate"><span class="pre">close</span></code>, <code class="docutils literal notranslate"><span class="pre">close_range</span></code>, plus <code class="docutils literal notranslate"><span class="pre">dup2</span></code>/<code class="docutils literal notranslate"><span class="pre">dup3</span></code> (to
+drop the stale fd-map entry for the overwritten target descriptor).</p>
 <p><strong>Platform notes:</strong></p>
 <ul class="simple">
 <li><p>Linux: <code class="docutils literal notranslate"><span class="pre">LD_PRELOAD=/path/to/libfrontrun_io.so</span></code></p></li>
@@ -530,15 +508,16 @@ monkey-patching, no <code class="docutils literal notranslate"><span class="pre"
 proceeds past each marker; between markers, threads run freely.  This is
 the lightest-weight approach — the overhead is one dict lookup per
 source line.</p>
-<p><strong>Bytecode exploration</strong> uses <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> in opcode-level mode,
-plus monkey-patched cooperative threading primitives (to prevent
+<p><strong>Bytecode exploration</strong> uses opcode-level tracing via <code class="docutils literal notranslate"><span class="pre">sys.monitoring</span></code> on
+Python 3.12+ (falling back to <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> on 3.11) through
+<code class="docutils literal notranslate"><span class="pre">_opcode_observer.py</span></code>,
+plus cooperative threading primitives (to prevent
 deadlocks) and optionally monkey-patched I/O (to detect socket/file
 conflicts).  The scheduler controls every single bytecode instruction.
 High overhead, but complete control over interleaving.</p>
 <p><code class="docutils literal notranslate"><span class="pre">frontrun.explore(...,</span> <span class="pre">strategy=&quot;dpor&quot;)</span></code> uses the same opcode-level
 <code class="docutils literal notranslate"><span class="pre">sys.monitoring</span></code> / <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> and cooperative primitives as bytecode
-exploration.  The difference is the scheduling policy:
-policy: DPOR uses a Rust engine (<code class="docutils literal notranslate"><span class="pre">crates/dpor/</span></code>) that tracks
+exploration.  The difference is the scheduling policy: DPOR uses a Rust engine (<code class="docutils literal notranslate"><span class="pre">crates/dpor/</span></code>) that tracks
 shared-memory accesses via dual vector clocks (<code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code> for
 lock-aware happens-before, <code class="docutils literal notranslate"><span class="pre">io_vv</span></code> for lock-oblivious I/O tracking)
 and only explores alternative orderings at conflict points.  The engine
@@ -546,8 +525,8 @@ implements a hybrid of classic and Optimal DPOR (Abdulla et al., JACM
 2017): wakeup trees guide exploration order, sleep set propagation with
 step-count-indexed trace caching eliminates equivalent interleavings of
 independent operations, and deferred race detection computes <code class="docutils literal notranslate"><span class="pre">notdep</span></code>
-wakeup sequences for better coverage.  Optionally adds
-<code class="docutils literal notranslate"><span class="pre">sys.setprofile</span></code> for C-call detection and monkey-patched I/O.  See
+wakeup sequences for better coverage, plus monkey-patched I/O and
+<code class="docutils literal notranslate"><span class="pre">_opcode_observer.py</span></code> C-method call detection.  See
 <a class="reference internal" href="#the-dpor-algorithm-in-detail">The DPOR algorithm in detail</a> below for the full description.</p>
 <p><strong>Async shuffler</strong> does <em>not</em> use opcode tracing.  It stays entirely in a
 single asyncio event loop and uses <code class="docutils literal notranslate"><span class="pre">InterleavedLoop</span></code> plus
@@ -583,16 +562,15 @@ orderings around the I/O.</p>
 It relies on Python-level monkey-patching (and random scheduling) to
 find races involving C-level I/O.</p>
 </div>
-<div class="table-wrapper colwidths-given docutils container" id="id3">
-<table class="docutils align-default" id="id3">
-<caption><span class="caption-text">Mechanism usage by approach</span><a class="headerlink" href="#id3" title="Link to this table">¶</a></caption>
+<div class="table-wrapper colwidths-given docutils container" id="id1">
+<table class="docutils align-default" id="id1">
+<caption><span class="caption-text">Mechanism usage by approach</span><a class="headerlink" href="#id1" title="Link to this table">¶</a></caption>
 <colgroup>
-<col style="width: 30.0%" />
-<col style="width: 14.0%" />
-<col style="width: 14.0%" />
-<col style="width: 14.0%" />
-<col style="width: 14.0%" />
-<col style="width: 14.0%" />
+<col style="width: 36.0%" />
+<col style="width: 16.0%" />
+<col style="width: 16.0%" />
+<col style="width: 16.0%" />
+<col style="width: 16.0%" />
 </colgroup>
 <thead>
 <tr class="row-odd"><th class="head"><p>Mechanism</p></th>
@@ -600,7 +578,6 @@ find races involving C-level I/O.</p>
 <th class="head"><p>Bytecode</p></th>
 <th class="head"><p>DPOR</p></th>
 <th class="head"><p>LD_PRELOAD</p></th>
-<th class="head"><p>sys.setprofile</p></th>
 </tr>
 </thead>
 <tbody>
@@ -609,13 +586,11 @@ find races involving C-level I/O.</p>
 <td></td>
 <td></td>
 <td></td>
-<td></td>
 </tr>
-<tr class="row-odd"><td><p>sys.settrace (opcode)</p></td>
+<tr class="row-odd"><td><p>sys.monitoring / sys.settrace (opcode)</p></td>
 <td></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
-<td></td>
 <td></td>
 </tr>
 <tr class="row-even"><td><p>Cooperative locks</p></td>
@@ -623,35 +598,25 @@ find races involving C-level I/O.</p>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
 <td></td>
-<td></td>
 </tr>
 <tr class="row-odd"><td><p>I/O monkey-patching</p></td>
 <td></td>
 <td><p>Optional</p></td>
 <td><p>Optional</p></td>
 <td></td>
-<td></td>
 </tr>
-<tr class="row-even"><td><p>C-call profiling</p></td>
-<td></td>
-<td></td>
-<td><p>Optional</p></td>
-<td></td>
-<td><p>Yes</p></td>
-</tr>
-<tr class="row-odd"><td><p>LD_PRELOAD / DYLD</p></td>
+<tr class="row-even"><td><p>LD_PRELOAD / DYLD</p></td>
 <td></td>
 <td></td>
 <td></td>
 <td><p>Yes</p></td>
-<td></td>
 </tr>
 </tbody>
 </table>
 </div>
-<div class="table-wrapper colwidths-given docutils container" id="id4">
-<table class="docutils align-default" id="id4">
-<caption><span class="caption-text">Mechanism usage by async approach</span><a class="headerlink" href="#id4" title="Link to this table">¶</a></caption>
+<div class="table-wrapper colwidths-given docutils container" id="id2">
+<table class="docutils align-default" id="id2">
+<caption><span class="caption-text">Mechanism usage by async approach</span><a class="headerlink" href="#id2" title="Link to this table">¶</a></caption>
 <colgroup>
 <col style="width: 48.6%" />
 <col style="width: 25.7%" />
@@ -717,7 +682,8 @@ schedules based on actual conflicts.</p></li>
 </ul>
 <p><strong>Async DPOR</strong> (<code class="docutils literal notranslate"><span class="pre">frontrun.async_dpor</span></code>):</p>
 <ul class="simple">
-<li><p>User tasks are wrapped in <code class="docutils literal notranslate"><span class="pre">_AutoPauseCoroutine</span></code>.  Before each step of
+<li><p>User tasks are wrapped in <code class="docutils literal notranslate"><span class="pre">_AutoPauseCoroutine</span></code> (defined in
+<code class="docutils literal notranslate"><span class="pre">frontrun._async_autopause</span></code>).  Before each step of
 the inner coroutine, the wrapper drives <code class="docutils literal notranslate"><span class="pre">scheduler.pause(task_id)</span></code>,
 so every natural coroutine suspension becomes a scheduling boundary.</p></li>
 <li><p>While a task is running between two such boundaries, opcode-level
@@ -732,9 +698,10 @@ await-boundary reorderings whose blocks actually conflict.</p></li>
 <li><p>Tasks are still atomic <em>between</em> awaits from the scheduler’s point of
 view.  Async DPOR does not create new mid-block preemption points; the
 tracing only informs reduction.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">asyncio.Lock</span></code> is monkey-patched to a cooperative version that adds
-explicit acquisition scheduling points, reports lock acquire/release
-synchronization to the engine, and uses a wait-for graph for deadlock
+<li><p><code class="docutils literal notranslate"><span class="pre">asyncio</span></code> synchronization primitives (<code class="docutils literal notranslate"><span class="pre">Lock</span></code>, <code class="docutils literal notranslate"><span class="pre">Event</span></code>, <code class="docutils literal notranslate"><span class="pre">Queue</span></code>,
+<code class="docutils literal notranslate"><span class="pre">Condition</span></code>, <code class="docutils literal notranslate"><span class="pre">Semaphore</span></code>, and <code class="docutils literal notranslate"><span class="pre">Barrier</span></code>) are monkey-patched to
+cooperative versions that add explicit scheduling points, report
+synchronization to the engine, and use a wait-for graph for deadlock
 detection.</p></li>
 <li><p>Async SQL interception buffers I/O/resource accesses and flushes them
 at the next scheduling boundary, so SQL conflicts participate in the
@@ -754,12 +721,12 @@ and bytecode exploration both see these.</p>
 <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> (the Python call) and to monkey-patched wrappers.
 Both DPOR and bytecode exploration can detect these.</p>
 <p><strong>C-extension socket calls from Python</strong> (e.g.
-<code class="docutils literal notranslate"><span class="pre">socket.socket.send(data)</span></code>):  Invisible to <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> (the C
-function runs atomically from Python’s perspective).  Visible to
-<code class="docutils literal notranslate"><span class="pre">sys.setprofile</span></code> (fires <code class="docutils literal notranslate"><span class="pre">'c_call'</span></code> before the C function runs) and
-to <code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code> (intercepts the underlying libc call).</p>
+<code class="docutils literal notranslate"><span class="pre">socket.socket.send(data)</span></code>):  Invisible to opcode tracing inside C (the C
+function runs atomically from Python’s perspective).  Visible to Python-level
+socket monkey-patching and to <code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code> (which intercepts the underlying
+libc call).</p>
 <p><strong>C-extension internal calls</strong> (e.g. libpq calling libc <code class="docutils literal notranslate"><span class="pre">send()</span></code>
-inside <code class="docutils literal notranslate"><span class="pre">PQexec()</span></code>):  Invisible to <code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code>, <code class="docutils literal notranslate"><span class="pre">sys.setprofile</span></code>,
+inside <code class="docutils literal notranslate"><span class="pre">PQexec()</span></code>):  Invisible to Python opcode tracing
 and monkey-patching.  Visible <em>only</em> to <code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code>, which intercepts
 at the libc level regardless of who called it.  DPOR consumes these
 events via <code class="docutils literal notranslate"><span class="pre">IOEventDispatcher</span></code> → <code class="docutils literal notranslate"><span class="pre">_PreloadBridge</span></code> (see note above).
@@ -859,7 +826,7 @@ explore checks isinstance(scheduler._error, DeadlockError)
 reported directly as a verified deadlock failure (<code class="docutils literal notranslate"><span class="pre">property_holds=False</span></code>)
 rather than taking the timeout path (where scheduler timeouts fail closed
 as inconclusive <code class="docutils literal notranslate"><span class="pre">property_holds=None</span></code> with <code class="docutils literal notranslate"><span class="pre">exhausted=False</span></code>, and
-worker-originated <a href="#id1"><span class="problematic" id="id2">``</span></a>TimeoutError``s surface as worker crashes).</p>
+worker-originated <code class="docutils literal notranslate"><span class="pre">TimeoutError</span></code> exceptions surface as worker crashes).</p>
 <p><strong>What is NOT covered:</strong></p>
 <ul class="simple">
 <li><p>Deadlocks that occur entirely inside a C extension without going through
@@ -885,10 +852,11 @@ Order Reduction” (JACM 2017), augmented with a dual vector clock scheme
 for I/O conflict detection.</p>
 <section id="rust-engine-python-scheduler-interaction">
 <h3>Rust engine / Python scheduler interaction<a class="headerlink" href="#rust-engine-python-scheduler-interaction" title="Link to this heading">¶</a></h3>
-<p>The Rust extension exposes two PyO3 classes: <code class="docutils literal notranslate"><span class="pre">DporEngine</span></code> (persistent
-across executions) and <code class="docutils literal notranslate"><span class="pre">Execution</span></code> (per-execution state).  The Python
+<p>The Rust extension exposes two PyO3 classes: <code class="docutils literal notranslate"><span class="pre">PyDporEngine</span></code> (wrapping the
+internal <code class="docutils literal notranslate"><span class="pre">DporEngine</span></code>, persistent across executions) and <code class="docutils literal notranslate"><span class="pre">PyExecution</span></code>
+(wrapping <code class="docutils literal notranslate"><span class="pre">Execution</span></code>, per-execution state).  The Python
 scheduler drives exploration via a loop:</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>engine = DporEngine(num_threads, preemption_bound, max_branches)
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>engine = PyDporEngine(num_threads, preemption_bound, max_branches)
 while True:
     execution = engine.begin_execution()
     # ... start threads ...
@@ -920,19 +888,19 @@ as <code class="docutils literal notranslate"><span class="pre">Visited</span></
 the wakeup tree (minimum thread ID as a deterministic proxy for the
 paper’s ordering).</p>
 </section>
-<section id="three-vector-clocks-dpor-vv-io-vv-causality">
-<h3>Three vector clocks: <code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code>, <code class="docutils literal notranslate"><span class="pre">io_vv</span></code>, <code class="docutils literal notranslate"><span class="pre">causality</span></code><a class="headerlink" href="#three-vector-clocks-dpor-vv-io-vv-causality" title="Link to this heading">¶</a></h3>
+<section id="two-vector-clocks-dpor-vv-and-io-vv">
+<h3>Two vector clocks: <code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code> and <code class="docutils literal notranslate"><span class="pre">io_vv</span></code><a class="headerlink" href="#two-vector-clocks-dpor-vv-and-io-vv" title="Link to this heading">¶</a></h3>
 <div class="admonition seealso">
 <p class="admonition-title">See also</p>
 <p><a class="reference internal" href="vector-clocks.html"><span class="doc">Vector Clocks and Happens-Before</span></a> for the full explanation of the <code class="docutils literal notranslate"><span class="pre">VersionVec</span></code> data
-structure, all three clocks, synchronization event handling, and worked
+structure, both clocks, synchronization event handling, and worked
 examples showing exactly how races are detected or suppressed.</p>
 </div>
-<p>Each thread maintains three vector clocks (<code class="docutils literal notranslate"><span class="pre">VersionVec</span></code>, indexed by
+<p>Each thread maintains two vector clocks (<code class="docutils literal notranslate"><span class="pre">VersionVec</span></code>, indexed by
 thread ID):</p>
 <p><strong>``dpor_vv``</strong> — the primary happens-before clock.  Incremented on
 each scheduling step and joined on synchronization events (lock
-acquire, lock release, thread spawn, thread join).  Used by
+acquire, thread spawn, thread join; stored on lock release).  Used by
 <code class="docutils literal notranslate"><span class="pre">process_access()</span></code> and <code class="docutils literal notranslate"><span class="pre">process_synced_io_access()</span></code> to detect races
 between shared-memory accesses.  Two accesses race when their
 <code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code> values are <em>incomparable</em> (neither is component-wise less
@@ -942,16 +910,13 @@ two accesses protected by the same lock will appear ordered and will
 <p><strong>``io_vv``</strong> — the I/O-specific clock.  Incremented on each scheduling
 step (same as <code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code>) and joined on thread spawn/join, but
 <strong>not</strong> joined on lock acquire/release.  Used by <code class="docutils literal notranslate"><span class="pre">process_io_access()</span></code>
-for file and socket operations (<code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code> events, C-call profiling).
+for file and socket operations (<code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code> events and Python-level I/O
+monkey-patching).
 Because <code class="docutils literal notranslate"><span class="pre">io_vv</span></code> omits lock edges, I/O accesses from different threads
 <em>always</em> appear potentially concurrent — even when they occur inside
 separate critical sections of the same lock.  This conservative treatment
 ensures DPOR explores interleavings around I/O operations and catches
 TOCTOU races that lock-aware tracking would suppress.</p>
-<p><strong>``causality``</strong> — a general causal ordering clock.  Joined on lock
-acquire, thread spawn, and thread join (same events as <code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code>).
-It is not incremented on scheduling steps.  It serves as a shared
-clock for propagating causal information across synchronization points.</p>
 <p>The dual-clock design is a pragmatic extension not in the original paper.
 The paper’s Algorithms 3–4 (JACM’17 p.27–28) handle locks by tracking
 enabled/disabled threads.  Frontrun instead uses the separate <code class="docutils literal notranslate"><span class="pre">io_vv</span></code>
@@ -962,17 +927,15 @@ tracking would miss.</p>
 <div class="table-wrapper colwidths-given docutils container">
 <table class="docutils align-default">
 <colgroup>
-<col style="width: 28.0%" />
-<col style="width: 16.0%" />
-<col style="width: 18.0%" />
+<col style="width: 30.0%" />
 <col style="width: 18.0%" />
 <col style="width: 20.0%" />
+<col style="width: 32.0%" />
 </colgroup>
 <thead>
 <tr class="row-odd"><th class="head"><p>API</p></th>
 <th class="head"><p>Clock used</p></th>
 <th class="head"><p>Recording mode</p></th>
-<th class="head"><p>Origin tag</p></th>
 <th class="head"><p>Typical use</p></th>
 </tr>
 </thead>
@@ -980,26 +943,22 @@ tracking would miss.</p>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">report_access</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code></p></td>
 <td><p>last-write-wins</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">PythonMemory</span></code></p></td>
 <td><p>Python attribute/subscript accesses</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">report_first_access</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code></p></td>
 <td><p>first-and-last span</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">PythonMemory</span></code></p></td>
 <td><p>container-level keys (earliest position for wakeup insertion)</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">report_synced_io_access</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code></p></td>
 <td><p>first-and-last span</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">IoDirect</span></code></p></td>
 <td><p>Python-level I/O (Redis, SQL) ordered by Python locks</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">report_io_access</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">io_vv</span></code></p></td>
 <td><p>first-and-last span</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">IoDirect</span></code></p></td>
-<td><p>file/socket I/O (<code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code>, C-call detection)</p></td>
+<td><p>file/socket I/O (<code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code>, socket/file monkey-patching)</p></td>
 </tr>
 </tbody>
 </table>
@@ -1025,28 +984,6 @@ non-weak access — see below).</p></li>
 per-thread-write, per-thread-weak-write, per-thread-weak-read).  When a
 new access arrives, <code class="docutils literal notranslate"><span class="pre">dependent_accesses()</span></code> returns all prior accesses
 from other threads that conflict with the new access’s kind.</p>
-<p>Each access also carries an <code class="docutils literal notranslate"><span class="pre">AccessOrigin</span></code> tag indicating how it was
-generated:</p>
-<ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">PythonMemory</span></code> — observed via Python shared-memory tracing
-(<code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code> opcode events).  Used by <code class="docutils literal notranslate"><span class="pre">report_access</span></code> and
-<code class="docutils literal notranslate"><span class="pre">report_first_access</span></code>.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">LockSynthetic</span></code> — synthetic access for lock acquire/release conflict
-tracking.  Generated in <code class="docutils literal notranslate"><span class="pre">process_sync()</span></code> for lock events.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">IoDirect</span></code> — I/O access intercepted from database, Redis, file, or
-socket operations.  Used by <code class="docutils literal notranslate"><span class="pre">report_synced_io_access</span></code> and
-<code class="docutils literal notranslate"><span class="pre">report_io_access</span></code>.</p></li>
-</ul>
-<p>Provenance tags are threaded through the sleep-set propagation layer
-(<code class="docutils literal notranslate"><span class="pre">active_accesses</span></code>, <code class="docutils literal notranslate"><span class="pre">explored_accesses</span></code>, <code class="docutils literal notranslate"><span class="pre">propagated_sleep_accesses</span></code>,
-and the step-count-indexed future access cache all carry
-<code class="docutils literal notranslate"><span class="pre">(AccessKind,</span> <span class="pre">AccessOrigin)</span></code> tuples).  When merging accesses with
-different origins, the “stronger” origin wins
-(<code class="docutils literal notranslate"><span class="pre">IoDirect</span></code> &gt; <code class="docutils literal notranslate"><span class="pre">LockSynthetic</span></code> &gt; <code class="docutils literal notranslate"><span class="pre">PythonMemory</span></code>).  Currently
-the independence check only examines <code class="docutils literal notranslate"><span class="pre">AccessKind</span></code> (provenance does not
-affect conflict semantics), but the tags enable future per-origin merge
-strategies — for example, relaxing Python-memory merges while keeping
-I/O origins conservative.</p>
 <p><strong>Access kinds and conflict rules:</strong></p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">Write</span></code> conflicts with everything (Read, Write, WeakWrite, WeakRead).</p></li>
@@ -1141,7 +1078,8 @@ earlier steps.</p>
 <p>The exploration tree is a stack of <code class="docutils literal notranslate"><span class="pre">Branch</span></code> nodes (one per scheduling
 point).  Each branch records:</p>
 <ul class="simple">
-<li><p>Thread statuses (Disabled, Pending, Active, Visited, Blocked, Yield)</p></li>
+<li><p>Thread statuses (<code class="docutils literal notranslate"><span class="pre">Disabled</span></code>, <code class="docutils literal notranslate"><span class="pre">Pending</span></code>, <code class="docutils literal notranslate"><span class="pre">Active</span></code>, <code class="docutils literal notranslate"><span class="pre">Visited</span></code>;
+blocking is tracked separately via <code class="docutils literal notranslate"><span class="pre">Thread.blocked</span></code>)</p></li>
 <li><p>The active (chosen) thread</p></li>
 <li><p>The wakeup tree for this position</p></li>
 <li><p>The sleep set (local + propagated)</p></li>
@@ -1259,7 +1197,6 @@ insertion as before.</p>
 <li><a class="reference internal" href="#">How It Works Under the Hood</a><ul>
 <li><a class="reference internal" href="#python-bytecode-and-the-interleaving-problem">Python bytecode and the interleaving problem</a></li>
 <li><a class="reference internal" href="#sys-settrace-line-level-and-opcode-level-tracing"><code class="docutils literal notranslate"><span class="pre">sys.settrace</span></code>: line-level and opcode-level tracing</a></li>
-<li><a class="reference internal" href="#sys-setprofile-detecting-c-level-calls"><code class="docutils literal notranslate"><span class="pre">sys.setprofile</span></code>: detecting C-level calls</a></li>
 <li><a class="reference internal" href="#monkey-patching-cooperative-primitives-and-i-o-detection">Monkey-patching: cooperative primitives and I/O detection</a></li>
 <li><a class="reference internal" href="#ld-preload-c-level-i-o-interception"><code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code>: C-level I/O interception</a></li>
 <li><a class="reference internal" href="#putting-the-layers-together">Putting the layers together</a></li>
@@ -1270,7 +1207,7 @@ insertion as before.</p>
 <li><a class="reference internal" href="#deadlock-detection">Deadlock detection</a></li>
 <li><a class="reference internal" href="#the-dpor-algorithm-in-detail">The DPOR algorithm in detail</a><ul>
 <li><a class="reference internal" href="#rust-engine-python-scheduler-interaction">Rust engine / Python scheduler interaction</a></li>
-<li><a class="reference internal" href="#three-vector-clocks-dpor-vv-io-vv-causality">Three vector clocks: <code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code>, <code class="docutils literal notranslate"><span class="pre">io_vv</span></code>, <code class="docutils literal notranslate"><span class="pre">causality</span></code></a></li>
+<li><a class="reference internal" href="#two-vector-clocks-dpor-vv-and-io-vv">Two vector clocks: <code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code> and <code class="docutils literal notranslate"><span class="pre">io_vv</span></code></a></li>
 <li><a class="reference internal" href="#conflict-detection-and-race-checking">Conflict detection and race checking</a></li>
 <li><a class="reference internal" href="#backtracking-wakeup-trees-and-deferred-races">Backtracking: wakeup trees and deferred races</a></li>
 <li><a class="reference internal" href="#wakeup-trees">Wakeup trees</a></li>
@@ -1290,7 +1227,7 @@ insertion as before.</p>
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

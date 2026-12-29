@@ -1,7 +1,8 @@
 Installation
 =============
 
-Frontrun requires Python 3.11 or later.
+Frontrun requires Python 3.11 or later. Supported free-threaded builds are
+Python 3.14t and 3.15t.
 
 .. code-block:: bash
 
@@ -12,7 +13,8 @@ Optional extras
 
 The ergonomic ``frontrun.explore(execution="process")`` entry point serialises
 worker callables and ``setup()`` state with `dill
-<https://pypi.org/project/dill/>`_, shipped as the ``process`` extra:
+<https://pypi.org/project/dill/>`_ (and installs ``sqlglot`` for SQL
+interception in workers), shipped as the ``process`` extra:
 
 .. code-block:: bash
 
@@ -60,23 +62,65 @@ This compiles ``libfrontrun_io.so`` (Linux) or ``libfrontrun_io.dylib``
 (macOS) and copies it into the ``frontrun`` package directory where the
 CLI can find it.
 
+.. _pytest-plugin:
+
 Pytest Plugin
---------------
+-------------
 
-Installing frontrun registers a pytest plugin via the ``pytest11`` entry point.
-The plugin patches ``threading.Lock``, ``threading.RLock``, ``queue.Queue``,
-and related primitives with cooperative versions **before test collection**.
-
-Patching is **on by default when running under the ``frontrun`` CLI**.
-When running plain ``pytest`` without the CLI, patching is off unless
-explicitly requested:
+Install ``pytest`` separately with ``pip install pytest`` (and
+``pytest-asyncio`` with ``pytest --asyncio-mode=auto`` for ``async def``
+tests). Installing frontrun registers a pytest plugin via the ``pytest11`` entry point.
+When enabled, the plugin patches ``threading.Lock``, ``threading.RLock``,
+``queue.Queue``, and related primitives with cooperative versions before pytest
+imports the initial ``conftest.py`` files and test modules.
 
 .. code-block:: bash
 
-   frontrun pytest                    # cooperative lock patching is active (auto)
-   pytest --frontrun-patch-locks      # explicitly enable without CLI
-   pytest --no-frontrun-patch-locks   # explicitly disable even under CLI
+   pytest                                      # patch during exploration
+   pytest --frontrun-patch-locks               # patch at startup
+   frontrun pytest                             # startup patching and C-level I/O
+   frontrun pytest --no-frontrun-patch-locks   # scoped patching and C-level I/O
 
-Tests that use ``frontrun.explore()`` or ``frontrun.explore_random()`` will be
-automatically skipped when run without the frontrun CLI, preventing
-confusing failures when the environment isn't properly set up.
+Choosing when to patch locks
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With startup patching, DPOR and random exploration skip native lock inspection
+during exploration and replay. Use the high-level ``threading`` and ``queue`` APIs.
+A lock created or a constructor saved before the plugin runs, for example by
+pytest itself or another plugin, falls outside this mode's coverage. Direct
+use of ``_thread`` is unsupported.
+
+If your workers use such early ``threading.Lock`` or ``threading.RLock`` instances,
+run with plain ``pytest`` or pass ``--no-frontrun-patch-locks``. Frontrun then
+patches only during exploration and intercepts native lock calls in traced
+Python code. Plain runs emit a once-per-process
+:class:`~frontrun.FrontrunEnvironmentWarning` (a ``UserWarning`` subclass,
+filterable with ``ignore::frontrun.FrontrunEnvironmentWarning``).
+
+Pre-opcode interception covers common operations on pre-existing native locks
+(``with lock:``, ``acquire()``, non-blocking ``acquire(False)`` /
+``acquire(blocking=False)``, ``release()``, and ``locked()``). If a
+pre-existing native lock is called with a positive ``timeout=`` or with
+dynamically computed arguments or a descriptor receiver that cannot be resolved
+safely pre-opcode, frontrun fails closed as inconclusive. Run with
+``pytest --frontrun-patch-locks`` or ``frontrun pytest``, or create the lock
+inside ``setup()`` with ``threading.Lock()`` / ``threading.RLock()`` so it is
+cooperative from the start.
+
+AI Coding Agent Skill
+---------------------
+
+Frontrun ships an Agent Skill at ``skills/frontrun/SKILL.md``. Install it with
+the GitHub CLI (v2.90+):
+
+.. code-block:: bash
+
+   gh skill install lucaswiman/frontrun frontrun
+   # Or target a specific agent:
+   gh skill install lucaswiman/frontrun frontrun --agent claude-code
+   gh skill install lucaswiman/frontrun frontrun --agent codex
+   gh skill install lucaswiman/frontrun frontrun --agent antigravity
+
+Without ``gh skill``, copy ``skills/frontrun/SKILL.md`` to
+``.claude/skills/frontrun/SKILL.md`` (Claude Code) or
+``.agents/skills/frontrun/SKILL.md`` (OpenAI Codex / Antigravity).

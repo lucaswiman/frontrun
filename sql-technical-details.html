@@ -288,9 +288,9 @@ can actually race, because the two statements touch different rows of the
 <p><strong>Stage 1 – SQL parsing</strong> (<code class="docutils literal notranslate"><span class="pre">_sql_parsing.py</span></code>).
 <code class="docutils literal notranslate"><span class="pre">parse_sql_access(sql)</span></code> returns a <code class="docutils literal notranslate"><span class="pre">SqlAccessResult</span></code> whose main fields
 are <code class="docutils literal notranslate"><span class="pre">read_tables</span></code>, <code class="docutils literal notranslate"><span class="pre">write_tables</span></code>, <code class="docutils literal notranslate"><span class="pre">lock_intent</span></code>, and <code class="docutils literal notranslate"><span class="pre">tx_op</span></code>
-(plus <code class="docutils literal notranslate"><span class="pre">temporal_clauses</span></code>, <code class="docutils literal notranslate"><span class="pre">delete_tables</span></code>, <code class="docutils literal notranslate"><span class="pre">opaque</span></code>, and the parsed
-<code class="docutils literal notranslate"><span class="pre">ast</span></code>).
-All statements go through sqlglot for full AST analysis; string-based
+(plus <code class="docutils literal notranslate"><span class="pre">temporal_clauses</span></code>, <code class="docutils literal notranslate"><span class="pre">delete_tables</span></code>, <code class="docutils literal notranslate"><span class="pre">insert_tables</span></code>,
+<code class="docutils literal notranslate"><span class="pre">statements</span></code>, <code class="docutils literal notranslate"><span class="pre">opaque</span></code>, and the parsed <code class="docutils literal notranslate"><span class="pre">ast</span></code>).
+Install <code class="docutils literal notranslate"><span class="pre">frontrun[sql]</span></code> for sqlglot’s full AST analysis; string-based
 handling exists only for constructs sqlglot cannot parse (<code class="docutils literal notranslate"><span class="pre">LOCK</span> <span class="pre">TABLE</span></code>,
 <code class="docutils literal notranslate"><span class="pre">SAVEPOINT</span></code>, <code class="docutils literal notranslate"><span class="pre">PREPARE</span></code>, and similar).  Statements that fail to parse
 entirely or are opaque are reported as a conservative database-wide write
@@ -331,17 +331,18 @@ FOR UPDATE maps to <code class="docutils literal notranslate"><span class="pre">
 rules: Read-Read is independent, everything else (RW, WR, WW) conflicts.</p>
 <p><strong>Stage 6 – Endpoint suppression</strong> (<code class="docutils literal notranslate"><span class="pre">_sql_endpoint_suppression.py</span></code>,
 invoked from <code class="docutils literal notranslate"><span class="pre">_sql_cursor.py</span></code>).
-While the original <code class="docutils literal notranslate"><span class="pre">cursor.execute()</span></code> runs, a context manager sets
-<code class="docutils literal notranslate"><span class="pre">_sql_suppress</span> <span class="pre">=</span> <span class="pre">True</span></code> in thread-local storage and adds the OS thread
-ID to a shared <code class="docutils literal notranslate"><span class="pre">_suppress_tids</span></code> set.  This prevents the coarser
-socket-level detection from double-reporting the same operation –
-both in Python (<code class="docutils literal notranslate"><span class="pre">_report_socket_io</span></code> checks TLS) and in the LD_PRELOAD
-bridge (<code class="docutils literal notranslate"><span class="pre">_PreloadBridge.listener</span></code> checks the shared set).</p>
+While the original <code class="docutils literal notranslate"><span class="pre">cursor.execute()</span></code> runs, an <code class="docutils literal notranslate"><span class="pre">EndpointIOSuppression</span></code>
+context manager sets the task-aware <code class="docutils literal notranslate"><span class="pre">_endpoint_io_suppression_state</span></code>
+<code class="docutils literal notranslate"><span class="pre">ContextVar</span></code> (in <code class="docutils literal notranslate"><span class="pre">_io_detection.py</span></code>) and adds the OS thread ID to a shared
+<code class="docutils literal notranslate"><span class="pre">_suppress_tids</span></code> set.  This prevents the coarser socket-level detection from
+double-reporting the same operation — both in Python (the socket monkey-patch
+checks the <code class="docutils literal notranslate"><span class="pre">ContextVar</span></code>) and in the <code class="docutils literal notranslate"><span class="pre">LD_PRELOAD</span></code> bridge
+(<code class="docutils literal notranslate"><span class="pre">_PreloadBridge.listener</span></code> checks the shared set).</p>
 </section>
 <section id="the-refinement-hierarchy">
 <h2>The Refinement Hierarchy<a class="headerlink" href="#the-refinement-hierarchy" title="Link to this heading">¶</a></h2>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>Row-level  &lt;  Table-level  &lt;  Endpoint-level
-(finest)                      (coarsest)
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>Row-level  &lt;  Table-level  &lt;  Database-wide  &lt;  Endpoint-level
+(finest)                                        (coarsest)
 </pre></div>
 </div>
 <p>Each layer is a sound refinement of the one below.  Endpoint-level
@@ -717,7 +718,7 @@ OSDI 2023.</p></li>
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

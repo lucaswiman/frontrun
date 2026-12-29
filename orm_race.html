@@ -386,6 +386,7 @@ on its own:</p>
     <span class="n">threads</span><span class="o">=</span><span class="p">[</span><span class="n">_thread_fn</span><span class="p">,</span> <span class="n">_thread_fn</span><span class="p">],</span>
     <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">s</span><span class="p">:</span> <span class="n">_read_count</span><span class="p">()</span> <span class="o">==</span> <span class="mi">2</span><span class="p">,</span>
     <span class="n">max_attempts</span><span class="o">=</span><span class="mi">50</span><span class="p">,</span>
+    <span class="n">reproduce_on_failure</span><span class="o">=</span><span class="mi">5</span><span class="p">,</span>
     <span class="n">seed</span><span class="o">=</span><span class="mi">42</span><span class="p">,</span>
     <span class="n">detect_io</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>    <span class="c1"># psycopg2 uses C-level sockets</span>
 <span class="p">)</span>
@@ -643,7 +644,7 @@ frontrun<span class="w"> </span>.venv-3.11/bin/python<span class="w"> </span>exa
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

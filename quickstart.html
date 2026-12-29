@@ -267,10 +267,9 @@
 <h2>Finding a race automatically<a class="headerlink" href="#finding-a-race-automatically" title="Link to this heading">¶</a></h2>
 <p>The front door is <a class="reference internal" href="api_reference.html#frontrun.explore" title="frontrun.explore"><code class="xref py py-func docutils literal notranslate"><span class="pre">frontrun.explore()</span></code></a>: hand it a way to build shared
 state, some workers, and an invariant, and DPOR systematically explores
-meaningfully different thread interleavings (up to <code class="docutils literal notranslate"><span class="pre">preemption_bound=2</span></code> by
-default) until one breaks the invariant or the explored space is clean. Pass
-<code class="docutils literal notranslate"><span class="pre">preemption_bound=None</span></code> and check <code class="docutils literal notranslate"><span class="pre">result.exhausted</span> <span class="pre">is</span> <span class="pre">True</span></code> for an
-unbounded proof over modeled accesses. No annotations needed:</p>
+meaningfully different thread interleavings until one breaks the invariant or
+the explored space is clean — no annotations, no <code class="docutils literal notranslate"><span class="pre">sleep()</span></code> tuning, and no
+flaky retries:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">frontrun</span>
 
 <span class="k">class</span><span class="w"> </span><span class="nc">Counter</span><span class="p">:</span>
@@ -291,11 +290,29 @@ unbounded proof over modeled accesses. No annotations needed:</p>
     <span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>
 </pre></div>
 </div>
-<p>Run it through the <code class="docutils literal notranslate"><span class="pre">frontrun</span></code> CLI wrapper — plain <code class="docutils literal notranslate"><span class="pre">pytest</span></code> skips
-<code class="docutils literal notranslate"><span class="pre">frontrun.explore()</span></code> tests (see <a class="reference internal" href="installation.html"><span class="doc">Installation</span></a>):</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>frontrun<span class="w"> </span>pytest<span class="w"> </span>test_counter.py
+<p>Run it directly with plain <code class="docutils literal notranslate"><span class="pre">pytest</span></code> — no wrapper or special flags needed
+for pure-Python threading code:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pytest<span class="w"> </span>test_counter.py
 </pre></div>
 </div>
+<p>For pre-imported libraries or timed acquires on pre-existing locks, pass
+<code class="docutils literal notranslate"><span class="pre">pytest</span> <span class="pre">--frontrun-patch-locks</span></code> to patch <code class="docutils literal notranslate"><span class="pre">threading</span></code> and <code class="docutils literal notranslate"><span class="pre">queue</span></code> before
+<code class="docutils literal notranslate"><span class="pre">conftest.py</span></code> and test imports (and skip native-lock inspection overhead).
+For tests involving C-level I/O, run <code class="docutils literal notranslate"><span class="pre">frontrun</span> <span class="pre">pytest</span> <span class="pre">test_counter.py</span></code>.
+Plain <code class="docutils literal notranslate"><span class="pre">pytest</span></code> emits a once-per-process
+<code class="xref py py-class docutils literal notranslate"><span class="pre">FrontrunEnvironmentWarning</span></code> (a <code class="docutils literal notranslate"><span class="pre">UserWarning</span></code> subclass);
+see the <a class="reference internal" href="installation.html#pytest-plugin"><span class="std std-ref">pytest plugin guide</span></a> for full details.</p>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p><strong>Coverage &amp; bounds:</strong> By default, DPOR explores up to
+<code class="docutils literal notranslate"><span class="pre">preemption_bound=2</span></code> preemptions per execution. Pass
+<code class="docutils literal notranslate"><span class="pre">preemption_bound=None</span></code> for unbounded coverage over modeled accesses and
+check <code class="docutils literal notranslate"><span class="pre">result.exhausted</span> <span class="pre">is</span> <span class="pre">True</span></code> (reported uniformly as a <code class="docutils literal notranslate"><span class="pre">bool</span></code> across
+thread, async, marker, and process modes).</p>
+</div>
+<p>If you use an AI coding agent (Claude Code, OpenAI Codex, or Antigravity), you
+can also install the bundled Frontrun skill with
+<code class="docutils literal notranslate"><span class="pre">gh</span> <span class="pre">skill</span> <span class="pre">install</span> <span class="pre">lucaswiman/frontrun</span> <span class="pre">frontrun</span></code>.</p>
 <p>The failure output names the conflicting accesses, shows the interleaved
 source-line trace, and replays the counterexample schedule to confirm it
 reproduces deterministically. See <a class="reference internal" href="dpor_guide.html"><span class="doc">DPOR in Practice</span></a> for the practical guide,
@@ -573,7 +590,7 @@ when multiple assertions appear in one test:</p>
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

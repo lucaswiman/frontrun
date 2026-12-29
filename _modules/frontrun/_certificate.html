@@ -246,7 +246,7 @@
           <h1>Source code for frontrun._certificate</h1><div class="highlight"><pre>
 <span></span><span class="sd">"""Pass-certificate chokepoint: the only sanctioned producer of ``property_holds=True``.</span>
 
-<span class="sd">A pass is a certificate, not a default (see :doc:`docs/design-principles`,</span>
+<span class="sd">A pass is a certificate, not a default (see :doc:`design-principles`,</span>
 <span class="sd">"Fail closed").  Every exploration strategy routes its "no failure found"</span>
 <span class="sd">endpoint through :func:`certify_pass` with the evidence it actually gathered;</span>
 <span class="sd">the chokepoint decides between the three verdicts:</span>
@@ -321,15 +321,14 @@
     <span class="n">executions</span><span class="p">:</span> <span class="nb">int</span>
     <span class="n">workers_executed</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="nb">bool</span><span class="p">]</span>
     <span class="n">degradation_events</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">()</span>
-    <span class="n">exhausted_claim</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">exhausted_claim</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
     <span class="n">vacuous_reason</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_make_inconclusive</span><span class="p">(</span><span class="n">result</span><span class="p">:</span> <span class="n">InterleavingResult</span><span class="p">,</span> <span class="n">reason</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">InterleavingResult</span><span class="p">:</span>
     <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="n">result</span><span class="o">.</span><span class="n">inconclusive_reason</span> <span class="o">=</span> <span class="n">reason</span>
-    <span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">exhausted</span> <span class="ow">is</span> <span class="kc">True</span><span class="p">:</span>
-        <span class="n">result</span><span class="o">.</span><span class="n">exhausted</span> <span class="o">=</span> <span class="kc">False</span>
+    <span class="n">result</span><span class="o">.</span><span class="n">exhausted</span> <span class="o">=</span> <span class="kc">False</span>
     <span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">explanation</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">result</span><span class="o">.</span><span class="n">explanation</span> <span class="o">=</span> <span class="n">reason</span>
     <span class="k">return</span> <span class="n">result</span>
@@ -349,7 +348,11 @@
     <span class="kn">from</span><span class="w"> </span><span class="nn">frontrun.common</span><span class="w"> </span><span class="kn">import</span> <span class="n">InterleavingResult</span>
 
     <span class="k">if</span> <span class="n">result</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">result</span> <span class="o">=</span> <span class="n">InterleavingResult</span><span class="p">(</span><span class="n">property_holds</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">num_explored</span><span class="o">=</span><span class="n">evidence</span><span class="o">.</span><span class="n">executions</span><span class="p">)</span>
+        <span class="n">result</span> <span class="o">=</span> <span class="n">InterleavingResult</span><span class="p">(</span>
+            <span class="n">property_holds</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+            <span class="n">num_explored</span><span class="o">=</span><span class="n">evidence</span><span class="o">.</span><span class="n">executions</span><span class="p">,</span>
+            <span class="n">exhausted</span><span class="o">=</span><span class="n">evidence</span><span class="o">.</span><span class="n">exhausted_claim</span><span class="p">,</span>
+        <span class="p">)</span>
     <span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">result</span><span class="o">.</span><span class="n">counterexample</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">result</span><span class="o">.</span><span class="n">failures</span><span class="p">:</span>
         <span class="k">raise</span> <span class="n">FrontrunInternalError</span><span class="p">(</span>
             <span class="s2">"certify_pass() called on a result that already carries a verdict or failure: "</span>
@@ -364,11 +367,10 @@
             <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">result</span><span class="o">.</span><span class="n">num_explored</span><span class="si">}</span><span class="s2"> were explored"</span>
         <span class="p">)</span>
 
-    <span class="c1"># Exhaustiveness is an independent axis: fill in the strategy's claim, or</span>
-    <span class="c1"># demote an over-claim, but never upgrade a demotion already on the result.</span>
-    <span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">exhausted</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">result</span><span class="o">.</span><span class="n">exhausted</span> <span class="o">=</span> <span class="n">evidence</span><span class="o">.</span><span class="n">exhausted_claim</span>
-    <span class="k">elif</span> <span class="n">evidence</span><span class="o">.</span><span class="n">exhausted_claim</span> <span class="ow">is</span> <span class="kc">False</span><span class="p">:</span>
+    <span class="c1"># Exhaustiveness is an independent axis: certification can only demote an</span>
+    <span class="c1"># over-claim, never upgrade a result that is already False (e.g. truncated</span>
+    <span class="c1"># or row-lock-redirected).</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">evidence</span><span class="o">.</span><span class="n">exhausted_claim</span><span class="p">:</span>
         <span class="n">result</span><span class="o">.</span><span class="n">exhausted</span> <span class="o">=</span> <span class="kc">False</span>
 
     <span class="k">if</span> <span class="n">evidence</span><span class="o">.</span><span class="n">executions</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
@@ -433,7 +435,7 @@
       
     </aside>
   </div>
-</div><script src="../../_static/documentation_options.js?v=486e5634"></script>
+</div><script src="../../_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../../_static/scripts/furo.js?v=46bd48cc"></script>

@@ -188,9 +188,10 @@ Conflict detection
 ~~~~~~~~~~~~~~~~~~~
 
 Every shared-memory access is reported to the engine with a thread ID, an
-object ID, and a kind (read or write). The engine maintains an ``ObjectState``
-for each object, recording the last access of any kind and the last write
-access separately.
+object ID, and a kind (read, write, weak-write, or weak-read). The engine
+maintains an ``ObjectState`` for each object, recording per-thread
+``AccessSpan`` entries (earliest and latest access) separately for each of the
+four ``AccessKind`` variants.
 
 When a new access arrives the engine asks: *what was the last dependent access
 to this object?*  The dependency (or **conflict**) relation is:
@@ -278,8 +279,8 @@ The exploration tree
 The engine maintains a ``Path`` --- a sequence of ``Branch`` nodes, one per
 scheduling decision. Each branch records:
 
-- The **status** of every thread at that point (disabled, pending, active,
-  visited, blocked, or yielded).
+- The **status** of every thread at that point (``Disabled``, ``Pending``,
+  ``Active``, or ``Visited``; blocking is tracked separately on ``Thread``).
 - Which thread was **chosen** (the ``active_thread``).
 - The cumulative **preemption count** (how many times a runnable thread was
   preempted in favor of a different thread up to this point).
@@ -394,9 +395,9 @@ races:
 When the current execution finishes, ``step()`` walks backward through the
 branch list:
 
-1. Save the active thread's access information in the trace cache
-   (``prev_thread_all_accesses``) for sleep set propagation in future
-   executions.
+1. Save the active thread's access information in the branch's explored-step
+   records (``Branch::explored_steps``) and step-count-indexed future-access
+   cache for sleep set propagation in future executions.
 2. Mark the current branch's active thread as ``Visited`` and add it to
    the sleep set.
 3. Remove the current thread's branch from the wakeup tree.
@@ -421,17 +422,20 @@ The propagation works in two stages:
    asleep; if conflicting, *q* is woken.
 
 2. **At new branches**: Beyond the replay prefix, sleep set propagation uses
-   the **trace cache** (``prev_thread_all_accesses``) --- the union of all
-   accesses each thread performed in the previous execution. This conservative
+   per-branch ``ExploredStep`` snapshots (``explored_steps`` /
+   ``propagated_sleep_steps``) and the step-count-indexed future-access cache
+   --- the union of each thread's remaining accesses from its current step
+   onward in the previous execution. This conservative
    approximation considers ALL of a sleeping thread's future accesses, not
    just one position's snapshot. If any future access would conflict, the
    thread is woken.
 
-The independence check (``access_kinds_conflict()``) mirrors the engine's
+The independence check (``AccessKind::conflicts()``) mirrors the engine's
 conflict semantics:
 
 - **Read + Read**: independent (reads commute)
-- **WeakWrite + WeakWrite**: independent (different keys on same container)
+- **WeakWrite + WeakWrite** / **WeakWrite + WeakRead** / **WeakRead + Read** / **WeakRead + WeakRead**: independent
+- **Read + WeakWrite**: dependent
 - **Write + anything**: dependent (writes conflict with all access kinds)
 
 This is particularly effective for *writer-readers* patterns: when a writer
@@ -521,29 +525,27 @@ least one is a write). Events :math:`e_1` and :math:`e_2` are **independent**
 (different objects). Events :math:`e_2` and :math:`e_3` are **independent**
 (same thread --- program-ordered).
 
-A naive scheduler would explore all interleavings:
+A naive scheduler respecting program order (:math:`e_2` must precede
+:math:`e_3` within thread 1) would explore all 3 valid interleavings:
 
 .. math::
 
-   &(1)\; e_1, e_2, e_3 \qquad
-    (2)\; e_1, e_3, e_2 \qquad
-    (3)\; e_2, e_1, e_3 \\
-   &(4)\; e_2, e_3, e_1 \qquad
-    (5)\; e_3, e_1, e_2 \qquad
-    (6)\; e_3, e_2, e_1
+   (1)\; e_1, e_2, e_3 \qquad
+   (2)\; e_2, e_1, e_3 \qquad
+   (3)\; e_2, e_3, e_1
 
 But interleavings that only swap independent events produce the same result.
-For example, (1) :math:`e_1, e_2, e_3` and (3) :math:`e_2, e_1, e_3` differ
+For example, (1) :math:`e_1, e_2, e_3` and (2) :math:`e_2, e_1, e_3` differ
 only in the order of :math:`e_1` and :math:`e_2`, which are independent --- so
 they are equivalent. The equivalence classes (called `Mazurkiewicz traces
 <https://en.wikipedia.org/wiki/Trace_theory>`_) are:
 
 .. math::
 
-   \{(1), (3)\} \quad \text{and} \quad \{(4), (5), (6), (2)\}
+   \{(1), (2)\} \quad \text{and} \quad \{(3)\}
 
 DPOR explores **one representative per class** --- here just 2 executions
-instead of 6. The reduction is even more dramatic with more threads and more
+instead of 3. The reduction is even more dramatic with more threads and more
 thread-local work.
 
 
@@ -672,10 +674,10 @@ grow:
      - 6
      - 1
      - 6x
-   * - 3 threads, 2 ops each, one shared object
+   * - 3 threads, 2 ops each (RMW), one shared object (exhaustive, unbounded)
      - 90
-     - 6
-     - 15x
+     - 36
+     - 2.5x
 
 For threads accessing disjoint objects the reduction is total (one execution
 regardless of operation count). When threads share objects, the explored set
@@ -692,7 +694,8 @@ writer), not :math:`(N+1)!` --- the reader orderings are equivalent.
 Data structures
 ---------------
 
-The implementation is split across seven Rust modules in ``crates/dpor/src/``:
+The implementation is split across seven core Rust modules (plus ``lib.rs``
+for the PyO3 bindings) in ``crates/dpor/src/``:
 
 ``vv.rs`` --- Vector clocks
     ``VersionVec``: a contiguous ``Vec<u32>`` indexed by thread ID with
@@ -727,8 +730,9 @@ The implementation is split across seven Rust modules in ``crates/dpor/src/``:
     tree, a sleep set, and per-thread access records. ``Path`` drives
     scheduling (with sleep set propagation and wakeup subtree guidance),
     backtracking (with ``notdep`` sequence computation), and depth-first
-    advancement. The ``prev_thread_all_accesses`` trace cache enables sleep
-    set propagation to new branches beyond the replay prefix.
+    advancement. Per-branch ``ExploredStep`` records (``explored_steps`` /
+    ``propagated_sleep_steps``) and the step-count-indexed future-access cache
+    enable sleep set propagation to new branches beyond the replay prefix.
 
 ``engine.rs`` --- Orchestration
     ``DporEngine`` ties everything together. ``Execution`` holds per-run state
@@ -785,10 +789,12 @@ module. The two Python-visible classes are ``PyDporEngine`` and
     (``StableObjectIds``) rather than ``id(obj)`` to ensure object keys are
     consistent across executions.
 
-``report_sync(execution, thread_id, event_type, sync_id)``
+``report_sync(execution, thread_id, event_type, sync_id, path_id=None)``
     Report a synchronization event. ``event_type`` is one of
-    ``"lock_acquire"``, ``"lock_release"``, ``"thread_join"``,
-    ``"thread_spawn"``. ``sync_id`` identifies the lock or thread.
+    ``"lock_acquire"``, ``"lock_release"``, ``"lock_attempt_ok"``,
+    ``"lock_attempt_fail"``, ``"thread_join"``, or ``"thread_spawn"``.
+    ``sync_id`` identifies the lock or thread, and ``path_id`` optionally
+    pins the event to a specific branch index.
 
 ``next_execution()``
     Advance to the next unexplored path. Returns ``False`` when exploration
@@ -801,7 +807,8 @@ module. The two Python-visible classes are ``PyDporEngine`` and
     Mark a thread as blocked or unblocked (e.g., waiting on a lock).
 
 Properties: ``engine.executions_completed``, ``engine.tree_depth``,
-``engine.num_threads``, ``execution.schedule_trace``, ``execution.aborted``.
+``engine.path_position``, ``engine.num_threads``, ``execution.schedule_trace``,
+``execution.schedule_len``, ``execution.aborted``, ``execution.truncated``.
 
 
 Complexity
@@ -810,9 +817,10 @@ Complexity
 **Per access:** :math:`O(T)` where :math:`T` is the number of threads,
 dominated by the vector-clock comparison.
 
-**Space:** :math:`O(D \cdot T + O)` where :math:`D` is the exploration tree
-depth and :math:`O` is the number of unique shared objects. Only the last two
-accesses per object are retained.
+**Space:** :math:`O(D \cdot T + O \cdot T)` where :math:`D` is the exploration
+tree depth, :math:`T` is the number of threads, and :math:`O` is the number of
+unique shared objects (each object retains per-thread ``AccessSpan`` entries
+for each of the four access kinds).
 
 **Executions:** In the worst case exponential in the number of dependent
 operations, but in practice DPOR prunes the vast majority of redundant

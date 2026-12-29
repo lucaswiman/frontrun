@@ -405,7 +405,7 @@ This means thread IDs need not be known up front.</p>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">dpor_vv</span></code></p></td>
 <td><p>Every scheduling step</p></td>
-<td><p>Lock acquire, lock release, thread spawn, thread join</p></td>
+<td><p>Lock acquire (stores on release), thread spawn, thread join</p></td>
 <td><p>Primary race detection for shared-memory accesses. Includes lock
 edges, so accesses protected by the same lock appear ordered (no
 false race).</p></td>
@@ -808,7 +808,7 @@ Python tracing.</p></li>
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>

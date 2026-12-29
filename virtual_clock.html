@@ -290,7 +290,7 @@ deterministic, and replayable like any other interleaving.</p>
     <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">c</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="n">expired</span><span class="p">(),</span>
     <span class="n">clock</span><span class="o">=</span><span class="s2">"virtual"</span><span class="p">,</span>               <span class="c1"># default "real"</span>
 <span class="p">)</span>
-<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span>
+<span class="n">result</span><span class="o">.</span><span class="n">assert_holds</span><span class="p">()</span>
 </pre></div>
 </div>
 <p>Both sync (threads) and async (asyncio tasks) workers are supported, with
@@ -372,12 +372,14 @@ to move timer firings around:</p>
 <span class="n">result</span> <span class="o">=</span> <span class="n">frontrun</span><span class="o">.</span><span class="n">explore</span><span class="p">(</span>
     <span class="n">setup</span><span class="o">=</span><span class="n">State</span><span class="p">,</span>
     <span class="n">workers</span><span class="o">=</span><span class="p">[</span><span class="n">rmw_worker</span><span class="p">,</span> <span class="n">delayed_writer</span><span class="p">],</span>
-    <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">s</span><span class="p">:</span> <span class="n">s</span><span class="o">.</span><span class="n">x</span> <span class="o">==</span> <span class="mi">100</span><span class="p">,</span>
+    <span class="n">invariant</span><span class="o">=</span><span class="k">lambda</span> <span class="n">s</span><span class="p">:</span> <span class="n">s</span><span class="o">.</span><span class="n">x</span> <span class="ow">in</span> <span class="p">(</span><span class="mi">100</span><span class="p">,</span> <span class="mi">101</span><span class="p">),</span>  <span class="c1"># either serial order is valid</span>
     <span class="n">clock</span><span class="o">=</span><span class="s2">"explored"</span><span class="p">,</span>
 <span class="p">)</span>
-<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span> <span class="ow">is</span> <span class="kc">False</span>   <span class="c1"># found: timer fired inside the RMW window</span>
+<span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">property_holds</span> <span class="ow">is</span> <span class="kc">False</span>  <span class="c1"># the increment overwrote 100 with 1</span>
 </pre></div>
 </div>
+<p>The two serial orders leave <code class="docutils literal notranslate"><span class="pre">x</span></code> at 100 or 101. Only a write between the
+read and the increment’s write can leave <code class="docutils literal notranslate"><span class="pre">x</span></code> at 1.</p>
 <p>Under <code class="docutils literal notranslate"><span class="pre">clock=&quot;virtual&quot;</span></code> the same test passes (the delayed write always
 lands last); under <code class="docutils literal notranslate"><span class="pre">clock=&quot;explored&quot;</span></code> DPOR finds the interleaving where
 the timer fires between the read and the write, and the counterexample
@@ -648,7 +650,7 @@ when it occurs.</p>
       
     </aside>
   </div>
-</div><script src="_static/documentation_options.js?v=486e5634"></script>
+</div><script src="_static/documentation_options.js?v=39bb1c6d"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/scripts/furo.js?v=46bd48cc"></script>
