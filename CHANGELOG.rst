@@ -3,6 +3,56 @@ Changelog
 
 All releases: https://github.com/lucaswiman/frontrun/releases
 
+0.9.0 (2026-12-28)
+------------------
+
+* **Zero-config pure-Python threading.** Synchronous DPOR and random thread
+  exploration now run directly under plain ``pytest`` and ``python`` instead of
+  auto-skipping when launched without the ``frontrun`` CLI. Scoped lock
+  patching and pre-opcode interception cover common operations on pre-existing
+  ``threading.Lock`` and ``threading.RLock`` objects in traced Python code
+  (failing closed as inconclusive on unsupported timed or dynamically
+  unresolved native calls) and emit a once-per-process
+  ``FrontrunEnvironmentWarning``. Running with ``pytest --frontrun-patch-locks``
+  or ``frontrun pytest`` patches primitives before initial ``conftest.py``
+  imports and skips native-lock inspection overhead.
+
+* **Behavior change: uniform ``InterleavingResult.exhausted`` boolean.**
+  ``InterleavingResult.exhausted`` is now a ``bool`` across thread DPOR, async
+  DPOR, random exploration, marker schedule exploration, and cross-process
+  execution (replacing ``None`` on thread and async runs). It is ``True`` only
+  when an exhaustive strategy (such as DPOR with ``preemption_bound=None``)
+  completed without hitting bounds, early stops, timeouts, or schedule
+  divergence, and ``False`` otherwise.
+
+* **Typing, PEP 561, and ORM helper ergonomics.** Added ``frontrun/py.typed``
+  and ``@overload`` signatures for ``frontrun.explore()`` and the
+  ``frontrun.contrib`` ORM helpers. ``django_dpor()`` and
+  ``sqlalchemy_dpor()`` now accept ``workers=`` + ``count=`` with automatic
+  sync/async detection alongside ``threads=`` and ``tasks=``.
+
+* **First-class Agent Skill packaging.** Added the portable coding-agent skill
+  at ``skills/frontrun/SKILL.md`` (installable via
+  ``gh skill install lucaswiman/frontrun frontrun`` or natively for Claude
+  Code, OpenAI Codex, and Antigravity), keeping a root ``SKILL.md`` symlink for
+  compatibility.
+
+* **Three-pass soundness, determinism, and performance hardening.** Extensive
+  fixes across the Rust DPOR engine (sleep-set propagation, deferred
+  lock-release wakeups, GC finalizer re-entry guards, bounds checks),
+  ``LD_PRELOAD`` I/O interception and wire extraction, sync/async cooperative
+  primitives and virtual timeouts, SQL/Redis access identity and conservative
+  fallbacks, cross-process fail-closed handling, HTML report XSS/leak fixes,
+  ``build_backend.py`` artifact resolution, and TLA+ specifications.
+
+* **Production/Stable classifier and documentation refresh.** Upgraded the PyPI
+  development status classifier to ``5 - Production/Stable``, refreshed the
+  QuickStart and case studies (featuring ``kafka-python`` and
+  ``python-socketio``), renamed ``search.rst`` to ``search_strategies.rst`` to
+  avoid Sphinx overwriting the guide, fixed API reference rendering, added
+  docs SEO/sitemap and manual version-deploy improvements, and tightened
+  examples to distinguish inconclusive runs from counterexamples.
+
 0.8.0 (2026-11-25)
 ------------------
 
