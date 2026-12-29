@@ -101,7 +101,7 @@ No markers needed --- it detects shared-memory conflicts automatically:
        invariant=lambda c: c.value == 2,
    )
 
-   assert result.property_holds, result.explanation
+   result.assert_holds()
 
 Output when the race is found:
 
@@ -154,7 +154,7 @@ state in C extensions), but the error traces are less interpretable:
        seed=42,
    )
 
-   assert result.property_holds, result.explanation
+   result.assert_holds()
 
 Output:
 
@@ -237,11 +237,13 @@ Interactive HTML Exploration Reports
 lets you step through every explored execution, inspect thread switch-points,
 and see the conflicting attribute accesses that caused each reordering.
 
-**Generating a report from pytest** --- pass ``--frontrun-report PATH`` to the
-``frontrun`` test runner:
+**Generating a report from pytest** --- pass ``--frontrun-report PATH`` to
+``pytest`` (or ``frontrun pytest`` when C-level ``LD_PRELOAD`` I/O interception
+is needed):
 
 .. code-block:: bash
 
+   pytest tests/ --frontrun-report dpor_report.html
    frontrun pytest tests/ --frontrun-report dpor_report.html
 
 **Generating a report from a script** --- set ``_global_report_path`` before
@@ -303,7 +305,9 @@ making it easy to pinpoint exactly which access caused the conflict.
 - `Dining philosophers (3) <_static/dpor_dining_philosophers.html>`_:
   Three philosophers always grab the left fork first, creating a circular wait.
 
-Run any example directly to regenerate its report::
+Run any example directly to regenerate its report (the ``frontrun`` wrapper
+enables C-level ``LD_PRELOAD`` I/O interception and startup lock patching;
+pure-Python scripts also run directly under plain ``python``)::
 
     frontrun python examples/dpor_bank_transfer.py my_report.html
     frontrun python examples/dpor_bank_transfer_locked.py my_report.html

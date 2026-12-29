@@ -155,6 +155,25 @@ class TestTraceFilter:
         # But user code is still traced
         assert filt.should_trace_file("/home/user/myproject/app.py") is True
 
+    def test_plain_package_name_matches_package_and_submodules(self) -> None:
+        """A plain package name with no glob chars matches both ``pkg`` and ``pkg.*``."""
+        sp_dir = _get_site_packages()
+        filt = TraceFilter(trace_packages=["mylib"])
+        assert filt.should_trace_file(os.path.join(sp_dir, "mylib", "__init__.py")) is True
+        assert filt.should_trace_file(os.path.join(sp_dir, "mylib", "views.py")) is True
+        assert filt.should_trace_file(os.path.join(sp_dir, "mylib", "sub", "helpers.py")) is True
+        # Must NOT match unrelated packages that merely share a string prefix
+        assert filt.should_trace_file(os.path.join(sp_dir, "mylib_other", "__init__.py")) is False
+        assert filt.should_trace_file(os.path.join(sp_dir, "mylib_other", "views.py")) is False
+
+    def test_plain_dotted_subpackage_matches_init_and_children(self) -> None:
+        sp_dir = _get_site_packages()
+        filt = TraceFilter(trace_packages=["django.contrib.sites"])
+        assert filt.should_trace_file(os.path.join(sp_dir, "django", "contrib", "sites", "__init__.py")) is True
+        assert filt.should_trace_file(os.path.join(sp_dir, "django", "contrib", "sites", "models.py")) is True
+        assert filt.should_trace_file(os.path.join(sp_dir, "django", "contrib", "sites_extra", "models.py")) is False
+        assert filt.should_trace_file(os.path.join(sp_dir, "django", "contrib", "auth", "models.py")) is False
+
 
 # ---------------------------------------------------------------------------
 # Unit tests for active filter context management

@@ -29,12 +29,14 @@ from __future__ import annotations
 
 import functools
 import inspect
-from collections.abc import Callable
-from typing import Any, Literal
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from typing import Any, Literal, TypeVar, overload
 
 from frontrun._strategy import ASYNC_STRATEGIES, STRATEGIES
 from frontrun._virtual_clock import ClockMode, validate_clock_options
-from frontrun.common import _is_async_callable, any_async
+from frontrun.common import InterleavingResult, _is_async_callable, any_async
+
+_StateT = TypeVar("_StateT")
 
 Strategy = Literal["dpor", "random"]
 Execution = Literal["thread", "process"]
@@ -81,9 +83,231 @@ _PROCESS_UNSUPPORTED_OPTIONS = frozenset(
 _PROCESS_ONLY_OPTIONS = frozenset({"reuse_workers"})
 
 
+@overload
+def explore(
+    setup: Callable[[], _StateT],
+    workers: Callable[[_StateT], None],
+    invariant: Callable[[_StateT], bool],
+    *,
+    count: int,
+    strategy: Strategy = "dpor",
+    execution: Execution = "thread",
+    clock: Clock = "real",
+    clock_diagnostics: bool = False,
+    max_executions: int | None = None,
+    preemption_bound: int | None = 2,
+    max_branches: int = 100_000,
+    timeout_per_run: float = 5.0,
+    stop_on_first: bool = True,
+    detect_io: bool = True,
+    reuse_workers: bool = False,
+    deadlock_timeout: float | None = None,
+    reproduce_on_failure: int = 10,
+    total_timeout: float | None = None,
+    warn_nondeterministic_sql: bool = True,
+    lock_timeout: int | None = None,
+    trace_packages: Sequence[str] | None = None,
+    track_dunder_dict_accesses: bool = False,
+    search: str | None = None,
+    patch_sleep: bool = True,
+    serializable_invariant: Callable[[_StateT], Any] | bool = False,
+    error_on_any_race: bool = False,
+    max_attempts: int = 200,
+    max_ops: int | None = None,
+    seed: int | None = None,
+    debug: bool = False,
+    detect_sql: bool = False,
+) -> InterleavingResult: ...
+
+
+@overload
+def explore(
+    setup: Callable[[], _StateT],
+    workers: Sequence[Callable[[_StateT], None]],
+    invariant: Callable[[_StateT], bool],
+    *,
+    count: None = None,
+    strategy: Strategy = "dpor",
+    execution: Execution = "thread",
+    clock: Clock = "real",
+    clock_diagnostics: bool = False,
+    max_executions: int | None = None,
+    preemption_bound: int | None = 2,
+    max_branches: int = 100_000,
+    timeout_per_run: float = 5.0,
+    stop_on_first: bool = True,
+    detect_io: bool = True,
+    reuse_workers: bool = False,
+    deadlock_timeout: float | None = None,
+    reproduce_on_failure: int = 10,
+    total_timeout: float | None = None,
+    warn_nondeterministic_sql: bool = True,
+    lock_timeout: int | None = None,
+    trace_packages: Sequence[str] | None = None,
+    track_dunder_dict_accesses: bool = False,
+    search: str | None = None,
+    patch_sleep: bool = True,
+    serializable_invariant: Callable[[_StateT], Any] | bool = False,
+    error_on_any_race: bool = False,
+    max_attempts: int = 200,
+    max_ops: int | None = None,
+    seed: int | None = None,
+    debug: bool = False,
+    detect_sql: bool = False,
+) -> InterleavingResult: ...
+
+
+@overload
+def explore(
+    setup: Callable[[], _StateT],
+    workers: Callable[[_StateT], Awaitable[Any]],
+    invariant: Callable[[_StateT], bool],
+    *,
+    count: int,
+    strategy: Strategy = "dpor",
+    execution: Literal["thread"] = "thread",
+    clock: Clock = "real",
+    clock_diagnostics: bool = False,
+    max_executions: int | None = None,
+    preemption_bound: int | None = 2,
+    max_branches: int = 100_000,
+    timeout_per_run: float = 5.0,
+    stop_on_first: bool = True,
+    detect_io: bool = True,
+    reuse_workers: Literal[False] = False,
+    deadlock_timeout: float | None = None,
+    reproduce_on_failure: int = 10,
+    total_timeout: float | None = None,
+    warn_nondeterministic_sql: bool = True,
+    lock_timeout: int | None = None,
+    trace_packages: Sequence[str] | None = None,
+    track_dunder_dict_accesses: bool = False,
+    search: str | None = None,
+    patch_sleep: bool = True,
+    serializable_invariant: Callable[[_StateT], Any] | bool = False,
+    error_on_any_race: bool = False,
+    max_attempts: int = 200,
+    max_ops: int | None = None,
+    seed: int | None = None,
+    debug: bool = False,
+    detect_sql: bool = False,
+) -> Coroutine[Any, Any, InterleavingResult]: ...
+
+
+@overload
+def explore(
+    setup: Callable[[], _StateT],
+    workers: Sequence[Callable[[_StateT], Awaitable[Any]]],
+    invariant: Callable[[_StateT], bool],
+    *,
+    count: None = None,
+    strategy: Strategy = "dpor",
+    execution: Literal["thread"] = "thread",
+    clock: Clock = "real",
+    clock_diagnostics: bool = False,
+    max_executions: int | None = None,
+    preemption_bound: int | None = 2,
+    max_branches: int = 100_000,
+    timeout_per_run: float = 5.0,
+    stop_on_first: bool = True,
+    detect_io: bool = True,
+    reuse_workers: Literal[False] = False,
+    deadlock_timeout: float | None = None,
+    reproduce_on_failure: int = 10,
+    total_timeout: float | None = None,
+    warn_nondeterministic_sql: bool = True,
+    lock_timeout: int | None = None,
+    trace_packages: Sequence[str] | None = None,
+    track_dunder_dict_accesses: bool = False,
+    search: str | None = None,
+    patch_sleep: bool = True,
+    serializable_invariant: Callable[[_StateT], Any] | bool = False,
+    error_on_any_race: bool = False,
+    max_attempts: int = 200,
+    max_ops: int | None = None,
+    seed: int | None = None,
+    debug: bool = False,
+    detect_sql: bool = False,
+) -> Coroutine[Any, Any, InterleavingResult]: ...
+
+
+@overload
+def explore(
+    setup: Callable[[], _StateT],
+    workers: Callable[[_StateT], object],
+    invariant: Callable[[_StateT], bool],
+    *,
+    count: int,
+    strategy: Strategy = "dpor",
+    execution: Execution = "thread",
+    clock: Clock = "real",
+    clock_diagnostics: bool = False,
+    max_executions: int | None = None,
+    preemption_bound: int | None = 2,
+    max_branches: int = 100_000,
+    timeout_per_run: float = 5.0,
+    stop_on_first: bool = True,
+    detect_io: bool = True,
+    reuse_workers: bool = False,
+    deadlock_timeout: float | None = None,
+    reproduce_on_failure: int = 10,
+    total_timeout: float | None = None,
+    warn_nondeterministic_sql: bool = True,
+    lock_timeout: int | None = None,
+    trace_packages: Sequence[str] | None = None,
+    track_dunder_dict_accesses: bool = False,
+    search: str | None = None,
+    patch_sleep: bool = True,
+    serializable_invariant: Callable[[_StateT], Any] | bool = False,
+    error_on_any_race: bool = False,
+    max_attempts: int = 200,
+    max_ops: int | None = None,
+    seed: int | None = None,
+    debug: bool = False,
+    detect_sql: bool = False,
+) -> InterleavingResult: ...
+
+
+@overload
+def explore(
+    setup: Callable[[], _StateT],
+    workers: Sequence[Callable[[_StateT], object]],
+    invariant: Callable[[_StateT], bool],
+    *,
+    count: None = None,
+    strategy: Strategy = "dpor",
+    execution: Execution = "thread",
+    clock: Clock = "real",
+    clock_diagnostics: bool = False,
+    max_executions: int | None = None,
+    preemption_bound: int | None = 2,
+    max_branches: int = 100_000,
+    timeout_per_run: float = 5.0,
+    stop_on_first: bool = True,
+    detect_io: bool = True,
+    reuse_workers: bool = False,
+    deadlock_timeout: float | None = None,
+    reproduce_on_failure: int = 10,
+    total_timeout: float | None = None,
+    warn_nondeterministic_sql: bool = True,
+    lock_timeout: int | None = None,
+    trace_packages: Sequence[str] | None = None,
+    track_dunder_dict_accesses: bool = False,
+    search: str | None = None,
+    patch_sleep: bool = True,
+    serializable_invariant: Callable[[_StateT], Any] | bool = False,
+    error_on_any_race: bool = False,
+    max_attempts: int = 200,
+    max_ops: int | None = None,
+    seed: int | None = None,
+    debug: bool = False,
+    detect_sql: bool = False,
+) -> InterleavingResult: ...
+
+
 def explore(
     setup: Callable[[], Any],
-    workers: Callable[[Any], Any] | list[Callable[[Any], Any]] | tuple[Callable[[Any], Any], ...],
+    workers: Callable[[Any], Any] | Sequence[Callable[[Any], Any]],
     invariant: Callable[[Any], bool],
     *,
     count: int | None = None,
@@ -105,7 +329,7 @@ def explore(
     total_timeout: float | None = None,
     warn_nondeterministic_sql: bool = True,
     lock_timeout: int | None = None,
-    trace_packages: list[str] | None = None,
+    trace_packages: Sequence[str] | None = None,
     track_dunder_dict_accesses: bool = False,
     search: str | None = None,
     patch_sleep: bool = True,
@@ -131,9 +355,10 @@ def explore(
             functions) run as asyncio tasks.
         invariant: Predicate over shared state; must be True after all
             workers complete.
-        count: When ``workers`` is a single callable, replicate it this many
-            times. Must be positive. Cannot be used when ``workers`` is a
-            list/tuple.
+        count: Required when ``workers`` is a single callable: replicates it
+            this many times (e.g. ``count=2``). Must be positive. Cannot be
+            used when ``workers`` is a list/tuple. Pass ``count=1`` or
+            ``workers=[fn]`` to explicitly explore a single worker.
         strategy: ``"dpor"`` (default) for systematic DPOR exploration, or
             ``"random"`` for random schedule sampling.
         execution: ``"thread"`` (default) runs workers as threads/async tasks in
@@ -224,7 +449,8 @@ def explore(
         that resolves to one (async workers).
 
     Raises:
-        ValueError: If ``count`` and a list of workers are both provided,
+        ValueError: If a single callable is passed for ``workers`` without
+            ``count``, if ``count`` and a list of workers are both provided,
             ``count <= 0``,
             ``strategy``, ``execution`` or ``clock`` is
             unrecognised, or a non-real ``clock`` is combined with
@@ -439,26 +665,31 @@ def _reject_unsupported_strategy_options(strategy: str, unsupported: frozenset[s
 
 
 def _resolve_workers(
-    workers: Callable[[Any], Any] | list[Callable[[Any], Any]] | tuple[Callable[[Any], Any], ...],
+    workers: Callable[[Any], Any] | Sequence[Callable[[Any], Any]],
     count: int | None,
+    *,
+    api_name: str = "explore",
 ) -> list[Callable[[Any], Any]]:
     """Expand workers + count into a concrete list."""
-    if isinstance(workers, (list, tuple)):
+    if isinstance(workers, Sequence):
         if count is not None:
             raise ValueError(
-                "explore(): 'count' cannot be used when 'workers' is already a list or tuple. "
+                f"{api_name}(): 'count' cannot be used when 'workers' is already a list or tuple. "
                 "Either pass a single callable with count=N, or pass a list without count."
             )
         worker_list = list(workers)
     else:
-        if count is not None:
-            if count <= 0:
-                raise ValueError(f"explore(): count must be a positive integer, got {count!r}")
-            worker_list = [workers] * count
-        else:
-            worker_list = [workers]
+        if count is None:
+            raise ValueError(
+                f"{api_name}(): passing a single callable for 'workers' requires 'count' (e.g. count=2) "
+                "so you do not accidentally explore only 1 worker. "
+                "Pass count=1 or workers=[fn] to run a single worker."
+            )
+        if count <= 0:
+            raise ValueError(f"{api_name}(): count must be a positive integer, got {count!r}")
+        worker_list = [workers] * count
 
     if not worker_list:
-        raise ValueError("explore(): workers list is empty")
+        raise ValueError(f"{api_name}(): workers list is empty")
 
     return worker_list

@@ -1,7 +1,8 @@
 """
 Bytecode-level deterministic concurrency testing.
 
-Uses sys.settrace with f_trace_opcodes to intercept execution at every
+Uses sys.monitoring on Python 3.12+ (falling back to sys.settrace with
+f_trace_opcodes on Python 3.11) to intercept execution at every
 bytecode instruction, enabling fine-grained control over thread interleaving.
 
 This pairs naturally with property-based testing: rather than specifying exact
@@ -46,12 +47,15 @@ from typing import Any, TypeVar
 
 from frontrun._certificate import PassEvidence, certify_pass
 from frontrun._cooperative import (
+    SchedulerCondition,
+    UnmodeledLockCallError,
     clear_context,
-    patch_locks,
-    real_condition,
+    flush_pending_raw_lock_ops,
+    inspect_native_locks,
+    patch_locks_for_run,
     real_lock,
     set_context,
-    unpatch_locks,
+    unpatch_locks_for_run,
     unpatch_sleep,
 )
 from frontrun._cooperative import (
@@ -68,10 +72,14 @@ from frontrun._io_detection import (
 )
 from frontrun._opcode_observer import (
     OpcodeTraceHandle,
+    ShadowStack,
     install_thread_opcode_trace,
+    intercept_raw_lock_for_random,
+    random_shadow_limit,
     start_opcode_trace,
     stop_opcode_trace,
     uninstall_thread_opcode_trace,
+    unwind_shadow_stack_for_exception,
 )
 from frontrun._random_schedules import (
     burst_round,
@@ -91,7 +99,7 @@ from frontrun._virtual_clock import (
     clock_scope,
     warn_if_captured_time_reference,
 )
-from frontrun.cli import require_active as _require_frontrun_env
+from frontrun.cli import warn_if_unpatched_env as _warn_if_unpatched_env
 from frontrun.common import (
     InterleavingResult,
     _call_sync_setup,
@@ -168,7 +176,7 @@ class OpcodeScheduler:
         self._extend_rng = random.Random(hash(tuple(schedule)) & 0xFFFFFFFF)
         self._index = 0
         self._lock = real_lock()
-        self._condition = real_condition(self._lock)
+        self._condition = SchedulerCondition(self._lock)
         # Shared virtual-clock protocol.  Random exploration has no DPOR engine,
         # so the block/unblock/sync callbacks default to no-ops; the port still
         # owns the single DeadlineCoordinator and the blocking-spin flags.
@@ -541,11 +549,28 @@ class BytecodeShuffler:
 
     def __init__(self, scheduler: OpcodeScheduler, detect_io: bool = True):
         self.scheduler = scheduler
+        self.inspect_native_locks = inspect_native_locks()
         self.detect_io = detect_io
         self.threads: list[threading.Thread] = []
         self.errors: dict[int, BaseException] = {}
         self.worker_originated_errors: dict[int, BaseException] = {}
         self._opcode_handle: OpcodeTraceHandle | None = None
+        self._shadow_stacks: dict[int, ShadowStack] = {}
+        self._shadow_stacks_lock = real_lock()
+
+    def get_shadow_stack(self, frame_id: int) -> ShadowStack:
+        stack = self._shadow_stacks.get(frame_id)
+        if stack is None:
+            with self._shadow_stacks_lock:
+                stack = self._shadow_stacks.get(frame_id)
+                if stack is None:
+                    stack = ShadowStack()
+                    self._shadow_stacks[frame_id] = stack
+        return stack
+
+    def remove_shadow_stack(self, frame_id: int) -> None:
+        with self._shadow_stacks_lock:
+            self._shadow_stacks.pop(frame_id, None)
 
     def patch_scope(self, *, patch_sleep: bool = True):
         # The time.* patch is owned by the caller's clock_scope, held once
@@ -553,7 +578,7 @@ class BytecodeShuffler:
         return instrumentation_scope(
             [
                 (install_wait_for_graph, uninstall_wait_for_graph, True),
-                (patch_locks, unpatch_locks, True),
+                (patch_locks_for_run, unpatch_locks_for_run, True),
                 (patch_io, unpatch_io, self.detect_io),
                 (patch_sql, unpatch_sql, self.detect_io),
                 (_patch_sleep, unpatch_sleep, patch_sleep),
@@ -568,13 +593,17 @@ class BytecodeShuffler:
         only constructs the trace callback; per-thread activation happens
         in :meth:`_thread_runtime` via ``install_thread_opcode_trace``.
 
-        Uses the OPTIMIZER tool ID slot (DPOR uses PROFILER) and skips
-        PY_RETURN registration since BytecodeShuffler does not maintain a
-        shadow stack.
+        Uses the OPTIMIZER tool ID slot (DPOR uses PROFILER). Only the
+        portions of frames that can feed native calls need a shadow stack.
         """
         scheduler = self.scheduler
         recorder = scheduler.trace_recorder
+        inspect_locks = self.inspect_native_locks
         from frontrun._cooperative import _scheduler_tls
+
+        # Keep a single immutable snapshot. Different managed threads may
+        # switch frames between reading this cache and using its contents.
+        last: tuple[Any, int] = (None, -1)
 
         def _get_tid() -> int | None:
             tid = getattr(_scheduler_tls, "thread_id", None)
@@ -588,9 +617,18 @@ class BytecodeShuffler:
             return tid  # type: ignore[no-any-return]
 
         def _on_opcode(code: Any, offset: int, frame: Any, tid: int) -> bool:
+            nonlocal last
             if scheduler._clock_diagnostics:
                 warn_if_captured_time_reference(frame)
             scheduler.wait_for_turn(tid)
+            if inspect_locks:
+                cached_code, limit = last
+                if code is not cached_code:
+                    limit = random_shadow_limit(code)
+                    last = (code, limit)
+                if offset <= limit:
+                    shadow = self.get_shadow_stack(id(frame))
+                    intercept_raw_lock_for_random(code, offset, frame, shadow)
             if recorder is not None:
                 recorder.record_from_opcode(tid, frame)
             # Signal "yielded" so make_settrace_callback applies the CPython
@@ -603,13 +641,19 @@ class BytecodeShuffler:
             # the settrace path; 3.12+ monitoring ignores this return value).
             return True
 
+        def _on_exception_handled(code: Any, offset: int, frame: Any, _tid: int) -> None:
+            unwind_shadow_stack_for_exception(code, offset, frame, self)
+
         self._opcode_handle = start_opcode_trace(
             get_thread_id=_get_tid,
             on_opcode=_on_opcode,
+            remove_shadow_stack=self.remove_shadow_stack if inspect_locks else None,
+            on_exception_handled=_on_exception_handled if inspect_locks else None,
             is_active=lambda: not (scheduler._finished or scheduler._error),
             tool_name="frontrun-bytecode",
             tool_kind="optimizer",
-            monitor_returns=False,
+            monitor_returns=inspect_locks,
+            inspect_locks=inspect_locks,
         )
 
     def _stop_opcode_trace(self) -> None:
@@ -677,6 +721,8 @@ class BytecodeShuffler:
         finally:
             if handle is not None:
                 uninstall_thread_opcode_trace(handle)
+            if self.inspect_native_locks:
+                flush_pending_raw_lock_ops()
             self._teardown_io_reporter()
             set_dpor_scheduler(None)
             set_dpor_thread_id(None)
@@ -870,7 +916,7 @@ def run_with_schedule(
                 _recorded_schedule[:] = scheduler.schedule[: scheduler._index]
         # Re-raise DeadlockError so callers (e.g. reproduction logic) can
         # detect that a deadlock occurred during replay.
-        if isinstance(scheduler._error, DeadlockError):
+        if isinstance(scheduler._error, (DeadlockError, UnmodeledLockCallError)):
             raise scheduler._error
         # Surface a timeout (from runner.run or a scheduler-recorded
         # TimeoutError) instead of returning a state that timed-out daemon
@@ -909,10 +955,10 @@ def explore_random(
 
     .. note::
 
-       When running under **pytest**, this function requires the
-       ``frontrun`` CLI wrapper (``frontrun pytest ...``) or the
-       ``--frontrun-patch-locks`` flag.  Without it, the test is
-       automatically skipped.
+       Plain ``python`` and ``pytest`` use scoped patching and intercept native
+       lock calls in traced Python code. With ``pytest --frontrun-patch-locks``
+       or ``frontrun pytest``, patching starts before initial ``conftest.py``
+       imports and workers skip native lock inspection.
 
     Generates random opcode-level schedules and tests whether the invariant
     holds under each one. If a violation is found, returns immediately with
@@ -973,7 +1019,7 @@ def explore_random(
         field reports how many distinct execution orderings were observed,
         providing a lower bound on exploration coverage.
     """
-    _require_frontrun_env("explore_random")
+    _warn_if_unpatched_env("explore_random")
     clock_config = validate_random_exploration_params(
         max_attempts=max_attempts,
         total_timeout=total_timeout,
@@ -1037,6 +1083,12 @@ def explore_random(
                 result.explanation = (
                     f"Deadlock detected after {result.num_explored} interleaving(s).\n\n{dl_err.cycle_description}"
                 )
+                return result
+            except UnmodeledLockCallError as gap:
+                result.num_explored += 1
+                seen_schedule_hashes.add(hash(tuple(schedule)))
+                result.unique_interleavings = len(seen_schedule_hashes)
+                result.inconclusive_reason = result.explanation = str(gap)
                 return result
             except _MaxOpsExhaustedError:
                 result.num_explored += 1
@@ -1134,7 +1186,7 @@ def explore_random(
                                 replay_failed, _ = check_invariant(invariant, replay_state)
                             if replay_failed:
                                 successes += 1
-                        except (_WorkerExecutionError, DeadlockError, _MaxOpsExhaustedError):
+                        except (_WorkerExecutionError, DeadlockError, _MaxOpsExhaustedError, UnmodeledLockCallError):
                             pass
                         except TimeoutError:
                             # Python threads cannot be killed safely; stop launching

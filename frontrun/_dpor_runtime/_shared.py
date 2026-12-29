@@ -14,13 +14,14 @@ from typing import Any, TypeVar
 
 from frontrun._cooperative import (
     clear_context,
-    patch_locks,
+    inspect_native_locks,
+    patch_locks_for_run,
     patch_sleep,
     real_condition,
     real_lock,
     set_context,
     set_sync_reporter,
-    unpatch_locks,
+    unpatch_locks_for_run,
     unpatch_sleep,
 )
 from frontrun._deadlock import DeadlockError, SchedulerAbort, install_wait_for_graph, uninstall_wait_for_graph
@@ -61,7 +62,7 @@ from frontrun._sql_cursor import (
 from frontrun._sql_insert_tracker import clear_insert_tracker, ensure_no_uncaptured_inserts
 from frontrun._trace_format import TraceRecorder, build_call_chain, format_trace
 from frontrun._tracing import should_trace_file as _should_trace_file
-from frontrun.cli import require_active as _require_frontrun_env
+from frontrun.cli import warn_if_unpatched_env as _warn_if_unpatched_env
 from frontrun.common import (
     InterleavingResult,
     _call_sync_setup,

@@ -37,12 +37,10 @@ schedule), so the soundness assertions are one-directional:
     counterexample schedule and an explanation, and its replay reproduces
     the violation whenever reproduction was attempted.
 
-Certification proxy: thread-execution DPOR leaves ``InterleavingResult.
-exhausted`` as ``None``, and ``engine.next_execution()`` returns False both
-on tree exhaustion and on hitting ``max_executions``.  With
-``max_executions=N``, a completed pass with ``num_explored < N`` can only
-mean the tree was exhausted; ``num_explored == N`` is conservatively treated
-as uncertified.
+Certification: thread-execution DPOR reports ``InterleavingResult.exhausted``
+as ``True`` only when ``preemption_bound=None`` and the wakeup tree finishes
+without hitting ``max_executions=N`` or any truncation/divergence; hitting the
+cap (``num_explored == N``) conservatively reports ``exhausted=False``.
 """
 
 from __future__ import annotations

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from frontrun._certificate import PassEvidence, certify_pass
+from frontrun._cooperative import UnmodeledLockCallError
 from frontrun._dpor_core import (
     compute_serializable_baseline_sync,
     dpor_exploration_iter,
@@ -12,11 +13,11 @@ from frontrun._dpor_core import (
     record_dpor_failure,
 )
 from frontrun._tracing import trace_filter_scope
-from frontrun._virtual_clock import ClockConfig, ClockMode, clock_scope
+from frontrun._virtual_clock import ClockConfig, ClockMode, clock_scope, real_monotonic
 from frontrun.common import _call_sync_setup, _reject_deferred_sync_result
 
 from ._shared import *
-from ._shared import _require_frontrun_env
+from ._shared import _warn_if_unpatched_env
 from .preload_bridge import _PreloadBridge
 from .replay import _reproduce_dpor_counterexample_with_status
 from .runner import DporBytecodeRunner
@@ -159,12 +160,12 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
 
     .. note::
 
-       When running under **pytest**, this function requires the
-       ``frontrun`` CLI wrapper (``frontrun pytest ...``) or the
-       ``--frontrun-patch-locks`` flag.  Without it, the test is
-       automatically skipped.
+       Plain ``python`` and ``pytest`` use scoped patching and intercept native
+       lock calls in traced Python code. With ``pytest --frontrun-patch-locks``
+       or ``frontrun pytest``, patching starts before initial ``conftest.py``
+       imports and workers skip native lock inspection.
     """
-    _require_frontrun_env("frontrun.explore")
+    _warn_if_unpatched_env("frontrun.explore")
     clock_config = ClockConfig(mode=clock, diagnostics=clock_diagnostics).validate(
         patch_sleep=patch_sleep,
         serializable_invariant=serializable_invariant,
@@ -186,8 +187,11 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
     )
 
     # Verdict-less accumulator: the pass verdict is only stamped by
-    # certify_pass() at the end, from evidence gathered below.
+    # certify_pass() at the end, from evidence gathered below.  ``result.exhausted``
+    # stays False (fail-closed) until the search loop finishes cleanly without
+    # bounds, early stops, truncation, deadlocks, or schedule divergence.
     result = InterleavingResult(property_holds=None)
+    exhausted = preemption_bound is None
     workers_entered = [False] * num_threads
     completed_executions = 0
     degradation_events: list[str] = []
@@ -288,7 +292,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
             if report is None or report_path is None:
                 return
             was_deadlock = isinstance(scheduler._error, DeadlockError)
-            was_truncated = scheduler._truncated
+            was_truncated = scheduler._truncated or isinstance(scheduler._error, UnmodeledLockCallError)
             was_timeout = isinstance(scheduler._error, TimeoutError)
             this_exec_failed = bool(result.failures and result.failures[-1][0] == result.num_explored)
             if not _collecting_report:
@@ -475,11 +479,11 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                     # acquire_row_locks can redirect to the holder), so the
                     # engine's schedule and the physical execution can diverge at
                     # row-lock boundaries and derived executions may be silently
-                    # pruned. Thread mode normally leaves ``exhausted`` unset
-                    # (None); demote it to an explicit False — sticky for the
-                    # rest of this exploration since ``result`` is never reset —
-                    # without touching property_holds/failure reporting.
+                    # pruned. Demote coverage to False — sticky for the rest of
+                    # this exploration — without touching property_holds/failure
+                    # reporting.
                     if scheduler._row_lock_redirected:
+                        exhausted = False
                         result.exhausted = False
 
                     # Check for deadlock before running the invariant — a deadlock
@@ -498,6 +502,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                         # times out, survivors may continue outside scheduler
                         # control and no later execution is trustworthy, so the
                         # search stops here and never claims full coverage.
+                        exhausted = False
                         result.exhausted = False
                         _record_execution(emit=True)
                         if result.property_holds is False:
@@ -515,7 +520,13 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                         )
                         result.explanation = result.inconclusive_reason
                         return result
+                    if isinstance(scheduler._error, UnmodeledLockCallError):
+                        exhausted = False
+                        degradation_events.append(str(scheduler._error))
+                        _record_execution(emit=True)
+                        break
                     if scheduler_truncated:
+                        exhausted = False
                         result.exhausted = False
                         trunc_msg = (
                             f"DPOR execution {result.num_explored} was truncated at max_branches={max_branches} "
@@ -526,6 +537,10 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
                         _record_execution(emit=True)
                         break
                     if _deadlock_err is not None:
+                        # An aborted deadlocked execution unwinds before its
+                        # remaining accesses can seed the wakeup tree, so full
+                        # coverage cannot be claimed even with stop_on_first=False.
+                        exhausted = False
                         with engine_lock:
                             schedule = execution.schedule_trace
                         schedule_list = record_dpor_failure(
@@ -641,6 +656,16 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
 
                     # Collect report data before next_execution() consumes pending races
                     _record_execution()
+            else:
+                # The iterator ended on its own. That is genuine exhaustion
+                # only if no bound truncated the search: next_execution()
+                # returns False identically for an empty wakeup tree and a hit
+                # max_executions cap, and dpor_exploration_iter also exits when
+                # total_deadline expires.
+                if max_executions is not None and result.num_explored >= max_executions:
+                    exhausted = False
+                elif total_deadline is not None and real_monotonic() > total_deadline:
+                    exhausted = False
 
     finally:
         clear_instr_cache()
@@ -649,6 +674,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
             preload_dispatcher.stop()
             if preload_dispatcher.error_count > 0:
                 degradation_events.extend(preload_dispatcher.errors)
+                exhausted = False
                 result.exhausted = False
         set_object_key_reverse_map(None)
 
@@ -656,6 +682,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
     if report is not None and report_path is not None:
         generate_html_report(report, report_path)
 
+    result.exhausted = exhausted
     if result.property_holds is False:
         # Failures recorded with stop_on_first=False fall through to here.
         return result
@@ -666,6 +693,7 @@ def _explore_dpor(  # pyright: ignore[reportUnusedFunction]  # called cross-modu
             executions=completed_executions,
             workers_executed=workers_entered,
             degradation_events=degradation_events,
+            exhausted_claim=exhausted,
             vacuous_reason=(
                 f"total_timeout={total_timeout!r}s elapsed before any interleaving completed; "
                 "increase total_timeout or reduce the workload"

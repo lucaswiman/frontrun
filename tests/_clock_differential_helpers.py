@@ -8,7 +8,7 @@ from frontrun.common import InterleavingResult
 
 def certified_pass(result: InterleavingResult, cap: int) -> bool:
     """Recognize a full-coverage pass without treating a cap hit as proof."""
-    return bool(result.property_holds and result.exhausted is not False and result.num_explored < cap)
+    return bool(result.property_holds and result.exhausted is True and result.num_explored < cap)
 
 
 def found_counterexample(result: InterleavingResult) -> bool:

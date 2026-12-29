@@ -6,7 +6,7 @@ Deterministic concurrency testing for Python.
 pip install frontrun
 ```
 
-Frontrun runs your concurrent code under a scheduler it controls, explores the ways threads (or asyncio tasks, or OS processes) can interleave, and — when an interleaving breaks your invariant — hands you a deterministic, replayable counterexample plus a causal explanation of exactly which operations conflicted. Races either reproduce every time or are absent within the explored granularity and bounds (default `preemption_bound=2`; pass `preemption_bound=None` and check `exhausted=True` for unbounded completeness over modeled accesses): no `sleep()` tuning, no stress loops, no flaky retries. In the spirit of Rust's [loom](https://github.com/tokio-rs/loom), for Python.
+Frontrun runs your concurrent code under a scheduler it controls, explores the ways threads (or asyncio tasks, or OS processes) can interleave, and — when an interleaving breaks your invariant — hands you a deterministic, replayable counterexample plus a causal explanation of exactly which operations conflicted. Races either reproduce every time or do not exist within the explored bounds — no `sleep()` tuning, no stress loops, no flaky retries. In the spirit of Rust's [loom](https://github.com/tokio-rs/loom), for Python.
 
 ## Sixty seconds: find a race and prove it
 
@@ -33,6 +33,12 @@ def test_counter_is_atomic():
     result.assert_holds()
 ```
 
+Run it directly with plain `pytest` (no wrapper or flags needed for pure-Python code):
+
+```bash
+pytest test_counter.py
+```
+
 The test fails, and the failure message is the deliverable — a causal trace of the conflicting accesses:
 
 ```
@@ -54,11 +60,46 @@ Race condition found after 2 interleavings.
 
 Behind that output: frontrun detected the shared-memory accesses at the bytecode level, used DPOR (dynamic partial order reduction, powered by a Rust engine with vector clocks), stopped on the first failing interleaving (execution 2 of 6 total; with `stop_on_first=False` and `preemption_bound=None`, DPOR explores 4 distinct traces out of 6, or 6 under the default `preemption_bound=2`), and replayed the counterexample schedule 10 more times to confirm it reproduces deterministically. For a detailed walkthrough of how this works, see the [DPOR algorithm documentation](docs/dpor.rst).
 
+> **Coverage & bounds:** By default, DPOR explores up to `preemption_bound=2` preemptions per execution — enough to catch almost all real bugs quickly. Pass `preemption_bound=None` for unbounded coverage over all modeled accesses and check `result.exhausted is True` (reported consistently as a `bool` across thread, async, marker, and cross-process modes).
+
+**Running your test suite:** Plain `pytest` and `python` work out of the box for pure-Python threading tests (emitting a once-per-process `FrontrunEnvironmentWarning`, a `UserWarning` subclass). Pass `pytest --frontrun-patch-locks` to patch `threading` and `queue` before `conftest.py` and test imports (skipping native-lock inspection overhead and covering timed lock acquires on pre-imported locks). For C-level `LD_PRELOAD` I/O interception (Postgres/libpq, SQLite, Redis C clients), run `frontrun pytest test_counter.py`. See the [pytest plugin guide](docs/installation.rst#pytest-plugin) for details.
+
+## Use with AI Coding Agents (Skill)
+
+Frontrun ships an [Agent Skill](skills/frontrun/SKILL.md) that teaches coding agents how to hunt for race conditions, write `frontrun.explore()` harnesses, triage real bugs from false alarms, and pin deterministic regression tests.
+
+**Recommended (GitHub CLI v2.90+):**
+
+```bash
+gh skill install lucaswiman/frontrun frontrun
+```
+
+Target a specific agent or scope (`--scope user` or `--scope project`):
+
+```bash
+gh skill install lucaswiman/frontrun frontrun --agent claude-code
+gh skill install lucaswiman/frontrun frontrun --agent codex
+gh skill install lucaswiman/frontrun frontrun --agent antigravity
+```
+
+**Native installation (without `gh skill`):**
+
+- **Claude Code:** download [skills/frontrun/SKILL.md](skills/frontrun/SKILL.md) to `.claude/skills/frontrun/SKILL.md` (project) or `~/.claude/skills/frontrun/SKILL.md` (user)
+- **OpenAI Codex:** download [skills/frontrun/SKILL.md](skills/frontrun/SKILL.md) to `.agents/skills/frontrun/SKILL.md` (project) or `~/.codex/skills/frontrun/SKILL.md` (user)
+- **Antigravity (`agy`):** download [skills/frontrun/SKILL.md](skills/frontrun/SKILL.md) to `.agents/skills/frontrun/SKILL.md` (project) or `~/.gemini/config/skills/frontrun/SKILL.md` (user)
+
+```bash
+# Example: install directly into a project for Codex / Antigravity
+mkdir -p .agents/skills/frontrun
+curl -fsSL https://raw.githubusercontent.com/lucaswiman/frontrun/main/skills/frontrun/SKILL.md \
+  -o .agents/skills/frontrun/SKILL.md
+```
+
 ## Not just toy counters: real, unmodified libraries
 
-The counter above is deliberately small so the mechanics are clear, but the same `frontrun.explore()` workflow runs unchanged against code you already depend on — no forks, no injected `sleep()`, no rewritten internals. Two worked examples, each reproduced 10/10 against the released package, both in libraries whose *documented* usage is to share one object across threads (see [case studies](docs/case_studies.rst) for the full traces and reproduction commands):
+The counter above is deliberately small so the mechanics are clear, but the same `frontrun.explore()` workflow runs unchanged against code you already depend on — no forks, no injected `sleep()`, no rewritten internals. Two worked examples, each reproduced 10/10 against the upstream package, both in libraries whose *documented* usage shares one object across threads (see [case studies](docs/case_studies.rst) for the full traces and reproduction commands):
 
-- **[sendgrid](docs/case_studies.rst)** (6.12.5, via python-http-client 3.3.7; ~10M downloads/month) — the docs' own pattern is a module-level `SendGridAPIClient` reused across requests. That client's `request_headers` dict is shared and mutated without a lock, so two concurrent requests setting per-call headers race, and one request's outgoing headers (`Authorization` override, subuser, custom `X-`) are built from the other's. DPOR points at the shared `request_headers.update()` in `client.py:145`.
+- **[kafka-python](docs/case_studies.rst)** (~21M downloads/month) — `ClusterMetadata.update_metadata()` swaps `self._partitions` under `self._lock` on the background sender thread, while `partitions_for_topic()` reads `self._partitions` twice without holding the lock. When a refresh drops a topic between the membership check and the dict lookup, the reader crashes with an uncaught `KeyError`. DPOR pinpoints the read–write–read conflict on `ClusterMetadata._partitions` (`cluster.py:282`, `624`, `284`).
 - **[python-socketio](docs/case_studies.rst)** (5.16.3, ~5.6M downloads/month) — under `async_mode='threading'`, two clients entering rooms in the same fresh namespace both pass the `namespace not in self.rooms` check before either writes, so the second `self.rooms[namespace] = {}` overwrites the first and a client's room registration is silently lost. DPOR reports the write-write conflict on the shared dict at `base_manager.py:116`.
 
 These are ordinary check-then-act and read-modify-write patterns — easy to write, hard to see in review, and narrow enough under the GIL that they usually pass. frontrun makes the losing interleaving deterministic and hands you a replayable counterexample.
@@ -100,7 +141,7 @@ The timeline shows each thread's lock acquisitions (green), context switches (pi
 
 ### 2. Bytecode Exploration (Random Strategy)
 
-Bytecode exploration generates random opcode-level schedules and checks an invariant under each one, in the style of [Hypothesis](https://hypothesis.readthedocs.io/). Each thread fires a [`sys.settrace`](https://docs.python.org/3/library/sys.html#sys.settrace) callback at every bytecode instruction, pausing to wait for its scheduler turn. No markers or annotations needed.
+Bytecode exploration generates random opcode-level schedules and checks an invariant under each one, in the style of [Hypothesis](https://hypothesis.readthedocs.io/). Each thread fires an opcode callback via [`sys.monitoring`](https://docs.python.org/3/library/sys.monitoring.html) on Python 3.12+ (falling back to [`sys.settrace`](https://docs.python.org/3/library/sys.html#sys.settrace) on 3.11) at every bytecode instruction, pausing to wait for its scheduler turn. No markers or annotations needed.
 
 The random strategy often finds races very quickly — sometimes on the first attempt. It can also find races that are invisible to DPOR, because it doesn't need to understand *why* a schedule is bad; it just checks whether the invariant holds after the threads finish. If a C extension mutates shared state in a way that breaks your invariant, random exploration will stumble into it. DPOR won't, because it can't see the C-level mutation.
 
@@ -220,10 +261,41 @@ def test_transfer_has_no_lost_update():
 Both the bytecode explorer and DPOR automatically detect socket and file I/O operations (enabled by default via `detect_io=True`). When two threads access the same network endpoint or file path, the operation is reported as a conflict so the scheduler explores their reorderings.
 
 **Python-level detection** (monkey-patching):
-- **Sockets:** `connect`, `send`, `sendall`, `sendto`, `recv`, `recv_into`, `recvfrom`
-- **Files:** `open()` (read vs write determined by mode)
+- **Sockets:** `connect`, `connect_ex`, `send`, `sendall`, `sendto`, `sendmsg`, `recv`, `recv_into`, `recvfrom`, `recvfrom_into`, `recvmsg`, `recvmsg_into`
+- **Files:** `open()` and `io.open()` (read vs write determined by mode)
 
 Resource identity is derived from the socket's peer address (`host:port`) or the file's resolved path — two threads hitting the same endpoint or file conflict; different endpoints are independent.
+
+### ORM & Database Helpers (`frontrun.contrib`)
+
+For Django and SQLAlchemy tests, `frontrun.contrib` handles per-worker database connection setup/teardown, stale connection cleanup between executions, and PostgreSQL `SET lock_timeout` injection automatically (accepting `workers=` + optional `count=`, or explicit `threads=` / `tasks=`):
+
+```python
+from frontrun.contrib.django import django_dpor
+from frontrun.contrib.sqlalchemy import get_connection, sqlalchemy_dpor
+
+# Django (sync or async — auto-detected from workers)
+result = django_dpor(
+    setup=State,
+    workers=[worker_a, worker_b],
+    invariant=lambda s: s.balance == 200,
+    lock_timeout=500,  # milliseconds; prevents C-level row-lock hangs
+)
+result.assert_holds()
+
+# SQLAlchemy (sync or async; use get_connection() / get_async_connection() inside workers)
+result = sqlalchemy_dpor(
+    engine=engine,
+    setup=State,
+    workers=worker_fn,
+    count=2,
+    invariant=lambda s: read_count() == 2,
+    lock_timeout=500,
+)
+result.assert_holds()
+```
+
+See the [ORM helpers section of the DPOR guide](docs/dpor_guide.rst) for full sync and async examples.
 
 ### Redis Key-Level Conflict Detection
 
@@ -407,7 +479,7 @@ Works for sync and async workers with both `strategy="dpor"` and `strategy="rand
 
 ### C-Level I/O Interception
 
-When run under the `frontrun` CLI, a native `LD_PRELOAD` library (`libfrontrun_io.so`) intercepts libc I/O functions directly — `connect`, `send`, `sendto`, `sendmsg`, `write`, `writev`, `recv`, `recvfrom`, `recvmsg`, `read`, `readv`, `close`. This covers opaque C extensions that Python-level patching can't see: database drivers (libpq, mysqlclient), Redis clients, HTTP libraries, and anything else that does its own I/O in C.
+When run under the `frontrun` CLI, a native `LD_PRELOAD` library (`libfrontrun_io.so`) intercepts libc I/O functions directly — `connect`, `send`, `sendto`, `sendmsg`, `write`, `writev`, `recv`, `recvfrom`, `recvmsg`, `read`, `readv`, `close`, `close_range`, `dup2`, `dup3`. This covers opaque C extensions that Python-level patching can't see: database drivers (libpq, mysqlclient), Redis clients, HTTP libraries, and anything else that does its own I/O in C.
 
 The library maintains a process-global map from file descriptor to resource ID (e.g. `connect(fd, 127.0.0.1:5432)` records `fd=7 → "socket:127.0.0.1:5432"`), so every subsequent `send`/`recv` on that descriptor is reported as a read or write on a stable resource the scheduler can reason about. Events stream to the Python side over a pipe in arrival order. See [How It Works Under the Hood](docs/internals.rst) for the transport details and the `IOEventDispatcher` API.
 
@@ -422,11 +494,11 @@ result = frontrun.explore(
     setup=make_state,
     workers=[thread_a, thread_b],
     invariant=check_invariant,
-    trace_packages=["mylib.*", "django_filters.*"],
+    trace_packages=["mylib", "django_filters"],
 )
 ```
 
-Patterns use [`fnmatch`](https://docs.python.org/3/library/fnmatch.html) syntax and are matched against dotted module names (e.g. `django_filters.views`). All exploration entry points (`explore`, `explore_random`, and their async variants) accept this parameter. See [trace filtering docs](docs/trace_filtering.rst) for details.
+Plain dotted package names (no glob characters) match both the package itself (`__init__.py`) and all submodules (`mylib.*`) without matching sibling prefixes like `mylib_other`. Patterns containing [`fnmatch`](https://docs.python.org/3/library/fnmatch.html) wildcards (`*`, `?`, `[`) use exact fnmatch matching (e.g. `"django_*"`, `"mylib.*"`). Thread and async exploration entry points (`explore`, `explore_random`, and their async variants) accept this parameter; `execution="process"` rejects `trace_packages=`. See [trace filtering docs](docs/trace_filtering.rst) for details.
 
 ## Async Support
 
@@ -535,23 +607,16 @@ The CLI:
 
 ## Pytest Plugin
 
-Frontrun ships a pytest plugin (registered via the `pytest11` entry point) that
-patches `threading.Lock`, `threading.RLock`, `queue.Queue`, and related
-primitives with cooperative versions **before test collection**.
-
-Patching is **on by default when running under the `frontrun` CLI**. When
-running plain `pytest` without the CLI, patching is off unless explicitly
-requested:
+Frontrun ships a pytest plugin (registered via the `pytest11` entry point) that patches `threading` and `queue` primitives before initial `conftest.py` and test imports. Startup patching is off under plain `pytest` (so unrelated tests never see patched threading internals) and on by default under the `frontrun` CLI:
 
 ```bash
-frontrun pytest                    # cooperative lock patching is active (auto)
-pytest --frontrun-patch-locks      # explicitly enable without CLI
-pytest --no-frontrun-patch-locks   # explicitly disable even under CLI
+pytest                                      # scoped patching during exploration (pure Python)
+pytest --frontrun-patch-locks               # startup patching before conftest imports
+frontrun pytest                             # startup patching + C-level LD_PRELOAD I/O interception
+frontrun pytest --no-frontrun-patch-locks   # scoped patching + C-level LD_PRELOAD I/O interception
 ```
 
-Tests that use `frontrun.explore()` or `frontrun.explore_random()` will be
-**automatically skipped** when run without the frontrun CLI, preventing
-confusing failures when the environment isn't properly set up.
+Plain `pytest` emits a once-per-process `FrontrunEnvironmentWarning` (a `UserWarning` subclass, filterable with `ignore::frontrun.FrontrunEnvironmentWarning`). See the [pytest plugin guide](docs/installation.rst#pytest-plugin) for coverage details.
 
 ## Platform Compatibility
 

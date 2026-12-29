@@ -27,10 +27,19 @@ import weakref
 from collections import deque
 from collections.abc import Callable
 from itertools import chain, dropwhile, islice
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
+from frontrun._cooperative import (
+    _RAW_LOCK_TYPES,
+    _scheduler_tls,
+    abort_lock_call,
+    flush_pending_raw_lock_ops,
+    intercept_raw_lock_acquire,
+    queue_raw_lock_release,
+    real_lock,
+    report_raw_lock_locked,
+)
 from frontrun._cooperative import CooperativeLock as _CooperativeLock
-from frontrun._cooperative import real_lock
 from frontrun._tracing import is_cmdline_user_code as _is_cmdline_user_code
 from frontrun._tracing import is_dynamic_code as _is_dynamic_code
 from frontrun._tracing import should_trace_file as _should_trace_file
@@ -58,9 +67,11 @@ __all__ = [
     "get_object_key_reverse_map",
     "install_thread_line_trace",
     "install_thread_opcode_trace",
+    "intercept_raw_lock_for_random",
     "make_monitoring_callbacks",
     "make_settrace_callback",
     "process_opcode_with_coarsening",
+    "random_shadow_limit",
     "set_object_key_reverse_map",
     "setup_opcode_monitoring",
     "start_opcode_trace",
@@ -88,10 +99,11 @@ class ShadowStack:
     to identify which object is being accessed.
     """
 
-    __slots__ = ("last_opcode", "pending_fallthrough_pop_offset", "stack")
+    __slots__ = ("kw_names", "last_opcode", "pending_fallthrough_pop_offset", "stack")
 
     def __init__(self) -> None:
         self.stack: list[Any] = []
+        self.kw_names: tuple[str, ...] = ()
         self.last_opcode: str | None = None
         self.pending_fallthrough_pop_offset: int | None = None
 
@@ -107,6 +119,7 @@ class ShadowStack:
 
     def clear(self) -> None:
         self.stack.clear()
+        self.kw_names = ()
         self.last_opcode = None
         self.pending_fallthrough_pop_offset = None
 
@@ -125,6 +138,9 @@ _INSTR_CACHE: weakref.WeakKeyDictionary[Any, dict[int, dis.Instruction]] = weakr
 #   (opname, arg, argval, is_direct_shared, stack_effect, is_subscr_binop, is_inplace_binop)
 _FastInstr = tuple[str, int, Any, bool, int | None, bool, bool]
 _FAST_INSTR_CACHE: weakref.WeakKeyDictionary[Any, dict[int, _FastInstr]] = weakref.WeakKeyDictionary()
+# A single weak, identity-checked entry avoids hashing the code object on
+# every instruction (often twice, once to schedule and once to observe).
+_last_fast: tuple[weakref.ReferenceType[Any], dict[int, _FastInstr]] | None = None
 # Exception handler table per code object: target_offset -> (stack_depth, push_lasti)
 _EXC_HANDLER_CACHE: weakref.WeakKeyDictionary[Any, dict[int, tuple[int, bool]]] = weakref.WeakKeyDictionary()
 # Must use real_lock() — not threading.Lock() — to avoid cooperative re-entry
@@ -205,15 +221,18 @@ def _get_instructions(code: Any) -> dict[int, dis.Instruction]:
 
 def _get_fast_instructions(code: Any) -> dict[int, _FastInstr]:
     """Get pre-analyzed per-offset tuples for *code*."""
+    global _last_fast
+    last = _last_fast
+    if last is not None and last[0]() is code:
+        return last[1]
     cached = _FAST_INSTR_CACHE.get(code)
-    if cached is not None:
-        return cached
-    with _INSTR_CACHE_LOCK:
-        cached = _FAST_INSTR_CACHE.get(code)
-        if cached is not None:
-            return cached
-        _, fast, _ = _populate_code_caches(code)
-        return fast
+    if cached is None:
+        with _INSTR_CACHE_LOCK:
+            cached = _FAST_INSTR_CACHE.get(code)
+            if cached is None:
+                _, cached, _ = _populate_code_caches(code)
+    _last_fast = (weakref.ref(code), cached)
+    return cached
 
 
 def _get_exc_handlers(code: Any) -> dict[int, tuple[int, bool]]:
@@ -243,6 +262,7 @@ def unwind_shadow_stack_for_exception(code: Any, offset: int, frame: Any, schedu
     depth, push_lasti = entry
     shadow = scheduler.get_shadow_stack(id(frame))
     shadow.pending_fallthrough_pop_offset = None
+    shadow.kw_names = ()
     if len(shadow.stack) > depth:
         del shadow.stack[depth:]
     else:
@@ -255,7 +275,9 @@ def unwind_shadow_stack_for_exception(code: Any, offset: int, frame: Any, schedu
 
 def clear_instr_cache() -> None:
     """Clear the instruction caches."""
+    global _last_fast
     with _INSTR_CACHE_LOCK:
+        _last_fast = None
         _INSTR_CACHE.clear()
         _FAST_INSTR_CACHE.clear()
         _EXC_HANDLER_CACHE.clear()
@@ -281,12 +303,32 @@ _WRAPPER_DESCRIPTOR_TYPE = type(object.__setattr__)  # wrapper_descriptor
 _METHOD_DESCRIPTOR_TYPE = type(list.append)  # method_descriptor (unbound builtin C methods)
 _METHOD_WRAPPER_TYPE = type("".__str__)  # method-wrapper
 
+
 # Pure immutable value types.  types.ModuleType is intentionally excluded:
 # module attributes are mutable (e.g. setattr(mod, "x", 1) vs mod.x = 2).
 # For bound C functions whose __self__ is a module (e.g. math.sqrt, builtins.int),
 # Strategy 2 uses _C_METHOD_SKIP_SELF_TYPES so calling module-level C functions
 # does not report spurious writes on the module itself.
-_IMMUTABLE_TYPES = (str, bytes, int, float, bool, complex, tuple, frozenset, range, type(None))
+
+
+class _ShadowKwargs:
+    """A snapshot of exact dicts merged into an empty **kwargs temporary."""
+
+    __slots__ = ("pairs",)
+
+    def __init__(self) -> None:
+        self.pairs: tuple[tuple[Any, Any], ...] | None = ()
+
+    def merge(self, source: Any) -> None:
+        # Never run user mapping, hashing or equality hooks in the observer.
+        # Unknown input poisons the whole snapshot, including earlier merges.
+        if self.pairs is None or type(source) is not dict:
+            self.pairs = None
+        else:
+            self.pairs += tuple(source.items())
+
+
+_IMMUTABLE_TYPES = (str, bytes, int, float, bool, complex, tuple, frozenset, range, type(None), _ShadowKwargs)
 _C_METHOD_SKIP_SELF_TYPES = _IMMUTABLE_TYPES + (types.ModuleType,)
 
 # File-backed I/O types whose conflicts are tracked by the I/O detection layer
@@ -317,8 +359,10 @@ _IO_WRAPPER_TYPES: tuple[type, ...] = (
 _io_client_types: list[type] = [
     # socket objects: per-connection, tracked by I/O detection layer
     __import__("socket").socket,
-    # Cooperative lock: tracked by report_sync, not Python attributes
+    # Cooperative and raw C locks: tracked by report_sync / raw lock interception,
+    # not Python attribute/C-method writes.
     _CooperativeLock,
+    *_RAW_LOCK_TYPES,
 ]
 try:
     import redis as _redis_module  # type: ignore[import-untyped]
@@ -680,10 +724,15 @@ class StableObjectIds:
                     queue.append(slot_descriptors[name].__get__(obj, obj_type))
                 except AttributeError:
                     pass
-        if isinstance(obj, (list, tuple, deque)):
-            queue.extend(obj)
-        elif isinstance(obj, dict):
-            queue.extend(obj.values())
+        # Traverse builtin storage without invoking subclass iteration hooks.
+        if issubclass(obj_type, list):
+            queue.extend(list.__iter__(cast(list[Any], obj)))
+        elif issubclass(obj_type, tuple):
+            queue.extend(tuple.__iter__(cast(tuple[Any, ...], obj)))
+        elif issubclass(obj_type, deque):
+            queue.extend(deque.__iter__(cast(deque[Any], obj)))
+        elif issubclass(obj_type, dict):
+            queue.extend(dict.values(cast(dict[Any, Any], obj)))
 
     def is_preregistered(self, obj: object) -> bool:
         """Whether *obj* got its stable ID from :meth:`pre_register`."""
@@ -1375,17 +1424,17 @@ def _process_opcode(
             if _owner_cls is not None:
                 _report_attr_access(engine, execution, thread_id, _owner_cls, attr, elock, sids, "read")
         if recorder is not None and obj is not None:
-            recorder.record(thread_id, frame, opcode=op, access_type="read", attr_name=attr, obj=obj)
+            recorder.record(thread_id, frame, opcode="LOAD_ATTR", access_type="read", attr_name=attr, obj=obj)
         if obj is not None:
             try:
                 val = _safe_getattr(obj, attr)
             except Exception:
                 val = None
-            shadow.push(val)
+            shadow.push(val if val is not None else _unknown_method(attr))
             if val is not None and type(val) is not _BUILTIN_METHOD_TYPE and isinstance(val, (list, dict, set)):
                 _report_access(engine, execution, thread_id, val, "__cmethods__", elock, sids, "weak_read")
         else:
-            shadow.push(None)
+            shadow.push(_unknown_method(attr))
         if _PY_VERSION >= (3, 12) and instr_arg & 1:
             if _PY_VERSION >= (3, 13):
                 shadow.push(None)
@@ -1429,9 +1478,9 @@ def _process_opcode(
                 _method_val = _safe_getattr(obj, attr)
             except Exception:
                 _method_val = None
-            shadow.push(_method_val)
+            shadow.push(_method_val if _method_val is not None else _unknown_method(attr))
         else:
-            shadow.push(None)
+            shadow.push(_unknown_method(attr))
         shadow.push(None)
 
     elif op == "LOAD_SUPER_ATTR":
@@ -1482,6 +1531,18 @@ def _process_opcode(
             except Exception:
                 val = None
             shadow.push(val)
+        else:
+            shadow.push(None)
+        shadow.push(None)
+
+    elif op == "BEFORE_WITH":
+        cm = shadow.pop()
+        if cm is not None:
+            try:
+                exit_fn = _safe_getattr(cm, "__exit__")
+            except Exception:
+                exit_fn = None
+            shadow.push(exit_fn)
         else:
             shadow.push(None)
         shadow.push(None)
@@ -1631,6 +1692,8 @@ def _process_opcode(
             _report_access(engine, execution, thread_id, src, "__cmethods__", elock, sids, "read")
         if dst is not None and not isinstance(dst, _IMMUTABLE_TYPES):
             _report_access(engine, execution, thread_id, dst, "__cmethods__", elock, sids, "write")
+        if isinstance(dst, _ShadowKwargs):
+            dst.merge(src if op == "DICT_MERGE" else None)
 
     # === Arithmetic and binary operations ===
 
@@ -1732,6 +1795,15 @@ def _process_opcode(
         tuple_items.reverse()
         shadow.push(tuple(tuple_items))
 
+    elif op == "BUILD_MAP" and instr_arg == 0:
+        shadow.push(_ShadowKwargs())
+    elif op in ("BUILD_LIST", "BUILD_MAP", "BUILD_CONST_KEY_MAP", "LIST_TO_TUPLE"):
+        # Record the stack effect only. Reconstructing these containers can
+        # execute user-defined iteration, comparison or hashing a second time.
+        for _ in range(1 - (precomputed_effect or 0)):
+            shadow.pop()
+        shadow.push(None)
+
     elif op == "BUILD_SLICE":
         argc = instr_arg or 2
         items: list[Any] = [shadow.pop() for _ in range(argc)]
@@ -1797,10 +1869,13 @@ def _process_opcode(
 
     # === Function/method calls ===
 
+    elif op == "KW_NAMES":
+        shadow.kw_names = code.co_consts[instr_arg]
     elif op == "PRECALL":
         pass
 
     elif op in _CALL_OPCODES:
+        shadow.kw_names = ()
         _, arg_top_offset, eff_argc = _call_stack_layout(op, instr_arg, len(shadow.stack))
         _constructor_source: Any = None
         _slen = len(shadow.stack)
@@ -1811,7 +1886,7 @@ def _process_opcode(
         _ex_unknown = False
         if op == "CALL_FUNCTION_EX":
             _star = shadow.stack[-arg_top_offset] if 0 < arg_top_offset <= _slen else None
-            if isinstance(_star, (tuple, list)):
+            if type(_star) is tuple or type(_star) is list:
                 _ex_args = _star
             else:
                 _ex_unknown = True
@@ -2178,10 +2253,28 @@ def setup_opcode_monitoring(
     return tool_id
 
 
-def _force_free_tool_id(tool_id: int) -> None:
-    """Unregister all callbacks and free *tool_id* (caller verified staleness)."""
+def _force_free_tool_id(
+    tool_id: int,
+    *,
+    enabled_codes: dict[int, Any] | None = None,
+    enabled_lock: Any = None,
+) -> None:
+    """Unregister all callbacks, clear local events, and free *tool_id*."""
     mon = sys.monitoring
     mon.set_events(tool_id, 0)  # type: ignore[attr-defined]
+    if enabled_codes is not None:
+        if enabled_lock is not None:
+            with enabled_lock:
+                codes = list(enabled_codes.values())
+                enabled_codes.clear()
+        else:
+            codes = list(enabled_codes.values())
+            enabled_codes.clear()
+        for code in codes:
+            try:
+                mon.set_local_events(tool_id, code, 0)  # type: ignore[attr-defined]
+            except ValueError:
+                pass
     mon.register_callback(tool_id, mon.events.PY_START, None)  # type: ignore[attr-defined]
     mon.register_callback(tool_id, mon.events.PY_RESUME, None)  # type: ignore[attr-defined]
     mon.register_callback(tool_id, mon.events.PY_RETURN, None)  # type: ignore[attr-defined]
@@ -2191,7 +2284,12 @@ def _force_free_tool_id(tool_id: int) -> None:
     mon.free_tool_id(tool_id)  # type: ignore[attr-defined]
 
 
-def teardown_opcode_monitoring(tool_id: int | None) -> None:
+def teardown_opcode_monitoring(
+    tool_id: int | None,
+    *,
+    enabled_codes: dict[int, Any] | None = None,
+    enabled_lock: Any = None,
+) -> None:
     """Tear down sys.monitoring for opcode tracing."""
     if tool_id is None:
         return
@@ -2202,7 +2300,336 @@ def teardown_opcode_monitoring(tool_id: int | None) -> None:
         if owner is not None and owner[0] == threading.get_ident():
             del _TOOL_OWNERS[tool_id]
             if sys.monitoring.get_tool(tool_id) == owner[1]:  # type: ignore[attr-defined]
-                _force_free_tool_id(tool_id)
+                _force_free_tool_id(tool_id, enabled_codes=enabled_codes, enabled_lock=enabled_lock)
+
+
+# ---------------------------------------------------------------------------
+# Raw C lock opcode detection (for unpatched _thread.lock / _thread.RLock)
+# ---------------------------------------------------------------------------
+
+_RAW_LOCK_SPECIAL_OPS = frozenset({"BEFORE_WITH", "WITH_EXCEPT_START"})
+
+
+_UNKNOWN_LOCK_METHOD = object()
+
+
+def _unknown_method(name: str) -> Any:
+    # A descriptor, for example, may have produced the receiver. Never
+    # execute it from the observer to recover the value.
+    return _UNKNOWN_LOCK_METHOD if name in ("acquire", "release", "locked") else None
+
+
+def _parse_raw_lock_acquire_args(
+    shadow: ShadowStack, opname: str, arg: int, *, pos_offset: int = 0
+) -> tuple[bool, float]:
+    """Extract ``(blocking, timeout)`` for a pre-opcode raw C lock acquire call.
+
+    Only a proven untimed acquisition or immediate probe is safe here.
+    Unknown values must never silently become a blocking wait, and a positive
+    timeout cannot be modeled faithfully pre-opcode because CPython will still
+    execute the native ``CALL`` afterward.
+    """
+    _, offset, argc = _call_stack_layout(opname, arg, len(shadow.stack))
+    if opname == "CALL_FUNCTION_EX":
+        star = shadow.peek(offset - 1)
+        kw = shadow.peek(0) if offset == 2 else None
+        if type(star) not in (tuple, list):
+            abort_lock_call("unresolved unpacked arguments")
+        if kw is None:
+            if _PY_VERSION < (3, 14) and (arg & 1):
+                abort_lock_call("unresolved unpacked keyword arguments")
+            kw_pairs: tuple[tuple[Any, Any], ...] = ()
+        elif type(kw) is _ShadowKwargs:
+            if kw.pairs is None:
+                abort_lock_call("unresolved unpacked keyword arguments")
+            kw_pairs = kw.pairs
+        elif type(kw) is dict:
+            kw_pairs = tuple(kw.items())
+        else:
+            abort_lock_call("unresolved unpacked keyword arguments")
+        names = tuple(name for name, _ in kw_pairs)
+        args = list(star[pos_offset:]) + [value for _, value in kw_pairs]
+    else:
+        names = shadow.peek(0) if opname == "CALL_KW" else shadow.kw_names
+        if type(names) is not tuple or len(names) > argc - pos_offset:
+            abort_lock_call("unresolved keyword names")
+        args = [shadow.peek(offset + i) for i in reversed(range(argc - pos_offset))]
+    positional = len(args) - len(names)
+    if positional > 2 or any(type(name) is not str for name in names):
+        abort_lock_call("unresolved arguments")
+    params = ("blocking", "timeout")[:positional] + names
+    if len(set(params)) != len(args) or not set(params) <= {"blocking", "timeout"}:
+        abort_lock_call("invalid arguments")
+    kwargs = dict(zip(params, args, strict=True))
+    blocking = kwargs.get("blocking", True)
+    timeout = kwargs.get("timeout", -1)
+    if type(blocking) not in (bool, int) or type(timeout) not in (int, float, bool):
+        abort_lock_call("unresolved arguments")
+    if timeout > 0:
+        abort_lock_call("timed acquisition")
+    return bool(blocking), timeout
+
+
+def _detect_raw_lock_op(opname: str, arg: int, shadow: ShadowStack) -> tuple[Any, str, Any, Any] | None:
+    """Return ``(raw_lock, op_kind, blocking, timeout)`` if this opcode targets a raw C lock."""
+    if opname == "BEFORE_WITH":
+        cm = shadow.peek(0)
+        if type(cm) in _RAW_LOCK_TYPES:
+            return cm, "acquire", True, -1.0
+        return None
+
+    if opname == "WITH_EXCEPT_START":
+        stack = shadow.stack
+        slen = len(stack)
+        for depth in (5, 4, 6):
+            if depth <= slen:
+                cand = stack[-depth]
+                cand_type = type(cand)
+                if (
+                    (cand_type is _BUILTIN_METHOD_TYPE or cand_type is _METHOD_WRAPPER_TYPE)
+                    and getattr(cand, "__name__", None) == "__exit__"
+                    and type(getattr(cand, "__self__", None)) in _RAW_LOCK_TYPES
+                ):
+                    return cand.__self__, "release", True, -1.0
+        return None
+
+    if opname not in _CALL_OPCODES:
+        return None
+
+    for item in _iter_call_callable_candidates(shadow, opname, arg):
+        if item is _UNKNOWN_LOCK_METHOD:
+            abort_lock_call("unresolved receiver")
+        item_type = type(item)
+        if item_type is _BUILTIN_METHOD_TYPE or item_type is _METHOD_WRAPPER_TYPE:
+            self_obj = getattr(item, "__self__", None)
+            if type(self_obj) in _RAW_LOCK_TYPES:
+                mname = getattr(item, "__name__", None)
+                if mname == "__enter__":
+                    return self_obj, "acquire", True, -1.0
+                if mname == "acquire":
+                    blocking, timeout = _parse_raw_lock_acquire_args(shadow, opname, arg)
+                    return self_obj, "acquire", blocking, timeout
+                if mname in ("release", "__exit__"):
+                    return self_obj, "release", True, -1.0
+                if mname == "locked":
+                    return self_obj, "locked", True, -1.0
+                return None
+        elif item_type is _WRAPPER_DESCRIPTOR_TYPE or item_type is _METHOD_DESCRIPTOR_TYPE:
+            objclass = getattr(item, "__objclass__", None)
+            if objclass in _RAW_LOCK_TYPES:
+                mname = getattr(item, "__name__", None)
+                _, arg_top_offset, eff_argc = _call_stack_layout(opname, arg, len(shadow.stack))
+                target = None
+                if opname == "CALL_FUNCTION_EX":
+                    star = shadow.stack[-arg_top_offset] if 0 < arg_top_offset <= len(shadow.stack) else None
+                    if (type(star) is tuple or type(star) is list) and star:
+                        target = star[0]
+                elif eff_argc >= 1:
+                    depth = eff_argc + arg_top_offset
+                    if arg_top_offset < depth <= len(shadow.stack):
+                        target = shadow.stack[-depth]
+                if type(target) in _RAW_LOCK_TYPES:
+                    if mname == "__enter__":
+                        return target, "acquire", True, -1.0
+                    if mname == "acquire":
+                        blocking, timeout = _parse_raw_lock_acquire_args(shadow, opname, arg, pos_offset=1)
+                        return target, "acquire", blocking, timeout
+                    if mname in ("release", "__exit__"):
+                        return target, "release", True, -1.0
+                    if mname == "locked":
+                        return target, "locked", True, -1.0
+                return None
+    return None
+
+
+def random_shadow_limit(code: types.CodeType) -> int:
+    """Last offset that could feed a native call in a random worker frame.
+
+    Only discard a tail of the frame. Keep the whole frame if control can
+    jump back into the tracked prefix or an exception can resume it. A call
+    through a local/global alias still needs inspection even when its name
+    has nothing to do with locks.
+    """
+    if code.co_exceptiontable:
+        return len(code.co_code)
+    fast = _get_fast_instructions(code)
+    first_target = len(code.co_code)
+    limit = -1
+    for offset, ins in _get_instructions(code).items():
+        op = fast[offset][0]
+        if ins.is_jump_target:
+            first_target = min(first_target, offset)
+        if op in _CALL_OPCODES or op in _RAW_LOCK_SPECIAL_OPS:
+            limit = offset
+    return limit if limit < first_target else len(code.co_code)
+
+
+def _advance_lightweight_shadow_stack(
+    code: Any, offset: int, frame: Any, shadow: ShadowStack, fast: _FastInstr
+) -> None:
+    """Update *shadow* without reporting accesses (used by BytecodeShuffler)."""
+    op, instr_arg, instr_argval, _, precomputed_effect, is_subscr_binop, _ = fast
+    pending_pop_offset = shadow.pending_fallthrough_pop_offset
+    if pending_pop_offset is not None:
+        shadow.pending_fallthrough_pop_offset = None
+        if offset == pending_pop_offset:
+            shadow.pop()
+    previous_opcode = shadow.last_opcode
+    shadow.last_opcode = op
+
+    if op in ("LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_BORROW", "LOAD_FAST_AND_CLEAR", "LOAD_DEREF"):
+        shadow.push(frame.f_locals.get(instr_argval))
+    elif op in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"):
+        if isinstance(instr_argval, tuple) and len(instr_argval) == 2:
+            shadow.push(frame.f_locals.get(instr_argval[0]))
+            shadow.push(frame.f_locals.get(instr_argval[1]))
+        else:
+            shadow.push(None)
+            shadow.push(None)
+    elif op == "LOAD_GLOBAL":
+        val = frame.f_globals.get(instr_argval)
+        if val is None:
+            fb = getattr(frame, "f_builtins", None)
+            if isinstance(fb, dict):
+                val = fb.get(instr_argval)
+        if instr_arg & 1:
+            if _PY_VERSION >= (3, 13):
+                shadow.push(val)
+                shadow.push(None)
+            else:
+                shadow.push(None)
+                shadow.push(val)
+        else:
+            shadow.push(val)
+    elif op == "LOAD_NAME":
+        val = frame.f_locals.get(instr_argval)
+        if val is None:
+            val = frame.f_globals.get(instr_argval)
+        if val is None:
+            fb = getattr(frame, "f_builtins", None)
+            if isinstance(fb, dict):
+                val = fb.get(instr_argval)
+        shadow.push(val)
+    elif op in ("LOAD_CONST", "LOAD_CONST_IMMORTAL", "LOAD_CONST_MORTAL", "LOAD_COMMON_CONSTANT"):
+        shadow.push(instr_argval)
+    elif op == "LOAD_SMALL_INT":
+        shadow.push(instr_arg)
+    elif op == "COPY":
+        if instr_arg > 0 and len(shadow.stack) >= instr_arg:
+            shadow.push(shadow.stack[-instr_arg])
+        else:
+            shadow.push(None)
+    elif op == "SWAP":
+        if instr_arg > 0 and len(shadow.stack) >= instr_arg:
+            shadow.stack[-1], shadow.stack[-instr_arg] = shadow.stack[-instr_arg], shadow.stack[-1]
+    elif op == "LOAD_ATTR":
+        obj = shadow.pop()
+        val = _safe_getattr(obj, instr_argval) if obj is not None else None
+        shadow.push(val if val is not None else _unknown_method(instr_argval))
+        if _PY_VERSION >= (3, 12) and instr_arg & 1:
+            if _PY_VERSION >= (3, 13):
+                shadow.push(None)
+            elif shadow.stack:
+                shadow.stack.insert(-1, None)
+            else:
+                shadow.push(None)
+    elif op == "LOAD_METHOD":
+        obj = shadow.pop()
+        val = _safe_getattr(obj, instr_argval) if obj is not None else None
+        shadow.push(val if val is not None else _unknown_method(instr_argval))
+        shadow.push(None)
+    elif op == "LOAD_SPECIAL":
+        attr = _SPECIAL_NAMES.get(instr_arg, f"__special_{instr_arg}__")
+        obj = shadow.pop()
+        shadow.push(_safe_getattr(obj, attr) if obj is not None else None)
+        shadow.push(None)
+    elif op == "BEFORE_WITH":
+        cm = shadow.pop()
+        shadow.push(_safe_getattr(cm, "__exit__") if cm is not None else None)
+        shadow.push(None)
+    elif op == "BINARY_SUBSCR" or (op == "BINARY_OP" and is_subscr_binop):
+        key = shadow.pop()
+        container = shadow.pop()
+        shadow.push(_safe_subscr_get(container, key))
+    elif op == "BUILD_TUPLE":
+        argc = instr_arg or 0
+        tuple_items: list[Any] = [shadow.pop() for _ in range(argc)]
+        tuple_items.reverse()
+        shadow.push(tuple(tuple_items))
+    elif op == "DICT_MERGE" or op == "DICT_UPDATE":
+        src = shadow.pop()
+        dst = shadow.peek(instr_arg - 1) if instr_arg > 0 else None
+        if isinstance(dst, _ShadowKwargs):
+            dst.merge(src if op == "DICT_MERGE" else None)
+    elif op == "BUILD_MAP" and instr_arg == 0:
+        shadow.push(_ShadowKwargs())
+    elif op in ("BUILD_LIST", "BUILD_MAP", "BUILD_CONST_KEY_MAP", "LIST_TO_TUPLE"):
+        # Record the stack effect only. Reconstructing these containers can
+        # execute user-defined iteration, comparison or hashing a second time.
+        for _ in range(1 - (precomputed_effect or 0)):
+            shadow.pop()
+        shadow.push(None)
+
+    elif op in _PEEK_BOOL_JUMP_OPCODES:
+        shadow.pending_fallthrough_pop_offset = _next_instruction_offset(code, offset)
+    elif op == "POP_ITER":
+        if previous_opcode == "FOR_ITER":
+            shadow.pop()
+        shadow.pop()
+        if _PY_VERSION >= (3, 15):
+            shadow.pop()
+    elif op == "STORE_FAST_LOAD_FAST":
+        shadow.pop()
+        if isinstance(instr_argval, tuple) and len(instr_argval) == 2:
+            shadow.push(frame.f_locals.get(instr_argval[1]))
+        else:
+            shadow.push(None)
+    elif op == "KW_NAMES":
+        shadow.kw_names = code.co_consts[instr_arg]
+    elif op == "PRECALL":
+        pass
+    elif op in _CALL_OPCODES:
+        shadow.kw_names = ()
+        if precomputed_effect is not None:
+            effect = precomputed_effect
+            if _PY_VERSION[:2] == (3, 11) and op == "CALL" and instr_arg > 0:
+                effect -= instr_arg
+            for _ in range(max(0, -effect)):
+                shadow.pop()
+            for _ in range(max(0, effect)):
+                shadow.push(None)
+        else:
+            shadow.clear()
+        if shadow.stack:
+            shadow.stack[-1] = None
+        else:
+            shadow.push(None)
+    elif precomputed_effect is not None:
+        for _ in range(max(0, -precomputed_effect)):
+            shadow.pop()
+        for _ in range(max(0, precomputed_effect)):
+            shadow.push(None)
+    else:
+        shadow.clear()
+
+
+def intercept_raw_lock_for_random(code: Any, offset: int, frame: Any, shadow: ShadowStack) -> None:
+    """Detect and cooperatively intercept raw C lock ops for random bytecode exploration."""
+    fast = _get_fast_instructions(code).get(offset)
+    if fast is None:
+        return
+    opname, arg = fast[0], fast[1]
+    if opname in _CALL_OPCODES or opname in _RAW_LOCK_SPECIAL_OPS:
+        raw_op = _detect_raw_lock_op(opname, arg, shadow)
+        if raw_op is not None:
+            raw_lock, kind, blocking, timeout = raw_op
+            if kind == "acquire":
+                intercept_raw_lock_acquire(raw_lock, blocking=blocking, timeout=timeout)
+            elif kind == "release":
+                queue_raw_lock_release(raw_lock)
+            elif kind == "locked":
+                report_raw_lock_locked(raw_lock)
+    _advance_lightweight_shadow_stack(code, offset, frame, shadow, fast)
 
 
 # ---------------------------------------------------------------------------
@@ -2217,12 +2644,30 @@ def process_opcode_with_coarsening(
     scheduler: Any,
     thread_id: int,
     detect_io: bool,
+    inspect_locks: bool = True,
 ) -> bool:
     """Process an opcode with scheduling coarsening, returning whether we yielded."""
     fast = _get_fast_instructions(code).get(offset)
     if fast is None:
         return False
     opname, arg, _, is_direct_shared, _, _, is_inplace = fast
+    if inspect_locks and (opname in _CALL_OPCODES or opname in _RAW_LOCK_SPECIAL_OPS):
+        shadow = scheduler.get_shadow_stack(id(frame))
+        raw_op = _detect_raw_lock_op(opname, arg, shadow)
+        if raw_op is not None:
+            raw_lock, kind, blocking, timeout = raw_op
+            if kind == "acquire":
+                intercept_raw_lock_acquire(raw_lock, blocking=blocking, timeout=timeout)
+                _process_opcode(frame, scheduler, thread_id)
+                return True
+            if kind == "release":
+                queue_raw_lock_release(raw_lock)
+                _process_opcode(frame, scheduler, thread_id)
+                return False
+            if kind == "locked":
+                report_raw_lock_locked(raw_lock)
+                _process_opcode(frame, scheduler, thread_id)
+                return False
     if is_direct_shared:
         scheduler.report_and_wait(frame, thread_id)
         return True
@@ -2268,11 +2713,14 @@ def make_settrace_callback(
     on_exception_handled: Any = None,
     detect_io: bool = False,
     is_active: Any = None,
+    inspect_locks: bool = True,
 ) -> Any:
     """Create a ``sys.settrace`` callback for opcode tracing."""
     pending_exc_frames: set[int] = set()
 
     def trace(frame: Any, event: str, arg: Any) -> Any:
+        if inspect_locks and getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+            flush_pending_raw_lock_ops()
         if is_active is not None and not is_active():
             return None
 
@@ -2311,6 +2759,8 @@ def make_settrace_callback(
         if event == "return":
             fid = id(frame)
             pending_exc_frames.discard(fid)
+            if remove_shadow_stack is None:
+                return trace
             # Do not wipe shadow stack when a generator/coroutine yields (3.11).
             fast = _get_fast_instructions(frame.f_code).get(frame.f_lasti)
             if fast is None or fast[0] not in ("YIELD_VALUE", "RETURN_GENERATOR"):
@@ -2329,6 +2779,7 @@ def make_monitoring_callbacks(
     remove_shadow_stack: Any,
     detect_io: bool = False,
     is_active: Any = None,
+    inspect_locks: bool = True,
 ) -> tuple[Any, Any, Any, Any]:
     """Create ``sys.monitoring`` callbacks for opcode tracing."""
     mon = sys.monitoring
@@ -2348,6 +2799,8 @@ def make_monitoring_callbacks(
         return None
 
     def handle_py_return(code: Any, instruction_offset: int, retval: Any) -> Any:
+        if inspect_locks and getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+            flush_pending_raw_lock_ops()
         if not _should_trace_file(code.co_filename):
             return mon.DISABLE  # type: ignore[attr-defined]
         thread_id = get_thread_id()
@@ -2357,6 +2810,8 @@ def make_monitoring_callbacks(
         return None
 
     def handle_py_unwind(code: Any, instruction_offset: int, exc: Any) -> Any:
+        if inspect_locks and getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+            flush_pending_raw_lock_ops()
         if not _should_trace_file(code.co_filename):
             return None
         thread_id = get_thread_id()
@@ -2366,6 +2821,8 @@ def make_monitoring_callbacks(
         return None
 
     def handle_instruction(code: Any, instruction_offset: int) -> Any:
+        if inspect_locks and getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+            flush_pending_raw_lock_ops()
         if not _should_trace_file(code.co_filename):
             return mon.DISABLE  # type: ignore[attr-defined]
         if is_active is not None and not is_active():
@@ -2436,7 +2893,7 @@ class OpcodeTraceHandle:
     backend) and to tear down the global monitoring tool (monitoring backend).
     """
 
-    __slots__ = ("_settrace_callback", "_tool_id", "using_monitoring")
+    __slots__ = ("_enabled_codes", "_enabled_lock", "_settrace_callback", "_tool_id", "using_monitoring")
 
     def __init__(
         self,
@@ -2444,10 +2901,14 @@ class OpcodeTraceHandle:
         using_monitoring: bool,
         tool_id: int | None,
         settrace_callback: Any,
+        enabled_codes: dict[int, Any] | None = None,
+        enabled_lock: Any = None,
     ) -> None:
         self.using_monitoring = using_monitoring
         self._tool_id = tool_id
         self._settrace_callback = settrace_callback
+        self._enabled_codes = enabled_codes
+        self._enabled_lock = enabled_lock
 
 
 def start_opcode_trace(
@@ -2461,6 +2922,7 @@ def start_opcode_trace(
     tool_name: str = "frontrun",
     tool_kind: ToolKind = "profiler",
     monitor_returns: bool = True,
+    inspect_locks: bool = True,
 ) -> OpcodeTraceHandle:
     """Start opcode-level tracing using the appropriate backend.
 
@@ -2481,6 +2943,14 @@ def start_opcode_trace(
         tool_id_val = _resolve_tool_id(tool_kind)
         local_events = mon.events.INSTRUCTION | (mon.events.PY_RETURN if monitor_returns else 0)  # type: ignore[attr-defined]
         enabled_lock = real_lock()
+        # Track code objects by identity (holding a reference until teardown so
+        # id() cannot be reused mid-session).  Using id(code) avoids CodeType.__eq__
+        # conflating distinct exec()/eval() code objects with identical bytecode,
+        # and calling set_local_events() unconditionally on first entry avoids a
+        # CPython 3.12 bug where freeing another tool (e.g. OPTIMIZER_ID)
+        # de-instruments bytecode while leaving stale get_local_events() bits on
+        # PROFILER_ID.
+        enabled_codes: dict[int, Any] = {}
 
         _, handle_py_return, handle_py_unwind, handle_instruction = make_monitoring_callbacks(
             get_thread_id=get_thread_id,
@@ -2488,6 +2958,7 @@ def start_opcode_trace(
             remove_shadow_stack=_remove_shadow_stack,
             detect_io=detect_io,
             is_active=is_active,
+            inspect_locks=inspect_locks,
         )
 
         def _enable_local_for_code(code: Any) -> Any:
@@ -2502,17 +2973,15 @@ def start_opcode_trace(
                     caller = frame.f_back
                     if caller is None or not _should_trace_file(caller.f_code.co_filename):
                         return None
-            # Query per-code local events directly rather than tracking seen codes in a
-            # Python set: PyCodeObject.__eq__ compares by bytecode value, so two distinct
-            # exec()/eval()/compile() code objects with identical source compare equal and
-            # a set would skip enabling local events on the second code object.
-            try:
-                if (mon.get_local_events(tool_id_val, code) & local_events) != local_events:  # type: ignore[attr-defined]
-                    with enabled_lock:
-                        if (mon.get_local_events(tool_id_val, code) & local_events) != local_events:  # type: ignore[attr-defined]
+            cid = id(code)
+            if cid not in enabled_codes:
+                with enabled_lock:
+                    if cid not in enabled_codes:
+                        try:
                             mon.set_local_events(tool_id_val, code, local_events)  # type: ignore[attr-defined]
-            except ValueError:
-                return None
+                            enabled_codes[cid] = code
+                        except ValueError:
+                            return None
             return None
 
         def handle_py_start(code: Any, instruction_offset: int) -> Any:
@@ -2533,6 +3002,8 @@ def start_opcode_trace(
         if on_exception_handled is not None:
 
             def _handle_exc(code: Any, instruction_offset: int, exc: Any) -> Any:
+                if inspect_locks and getattr(_scheduler_tls, "_pending_raw_lock_ops", None):
+                    flush_pending_raw_lock_ops()
                 if not _should_trace_file(code.co_filename):
                     return None
                 if _is_dynamic_code(code.co_filename):
@@ -2563,15 +3034,22 @@ def start_opcode_trace(
             monitor_returns=monitor_returns,
             local_instruction_events=True,
         )
-        return OpcodeTraceHandle(using_monitoring=True, tool_id=tool_id, settrace_callback=None)
+        return OpcodeTraceHandle(
+            using_monitoring=True,
+            tool_id=tool_id,
+            settrace_callback=None,
+            enabled_codes=enabled_codes,
+            enabled_lock=enabled_lock,
+        )
 
     trace_callback = make_settrace_callback(
         get_thread_id=get_thread_id,
         on_opcode=on_opcode,
-        remove_shadow_stack=_remove_shadow_stack,
+        remove_shadow_stack=remove_shadow_stack,
         on_exception_handled=on_exception_handled,
         detect_io=detect_io,
         is_active=is_active,
+        inspect_locks=inspect_locks,
     )
     return OpcodeTraceHandle(using_monitoring=False, tool_id=None, settrace_callback=trace_callback)
 
@@ -2602,7 +3080,11 @@ def uninstall_thread_opcode_trace(handle: OpcodeTraceHandle) -> None:
 def stop_opcode_trace(handle: OpcodeTraceHandle) -> None:
     """Stop opcode tracing and free any backend resources."""
     if handle.using_monitoring:
-        teardown_opcode_monitoring(handle._tool_id)
+        teardown_opcode_monitoring(
+            handle._tool_id,
+            enabled_codes=handle._enabled_codes,
+            enabled_lock=handle._enabled_lock,
+        )
 
 
 def install_thread_line_trace(trace_fn: Any) -> None:

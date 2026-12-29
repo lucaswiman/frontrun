@@ -35,8 +35,8 @@ With SQL detection enabled, the data flows through six stages:
 **Stage 1 -- SQL parsing** (``_sql_parsing.py``).
 ``parse_sql_access(sql)`` returns a ``SqlAccessResult`` whose main fields
 are ``read_tables``, ``write_tables``, ``lock_intent``, and ``tx_op``
-(plus ``temporal_clauses``, ``delete_tables``, ``opaque``, and the parsed
-``ast``).
+(plus ``temporal_clauses``, ``delete_tables``, ``insert_tables``,
+``statements``, ``opaque``, and the parsed ``ast``).
 All statements go through sqlglot for full AST analysis; string-based
 handling exists only for constructs sqlglot cannot parse (``LOCK TABLE``,
 ``SAVEPOINT``, ``PREPARE``, and similar).  Statements that fail to parse
@@ -85,12 +85,13 @@ rules: Read-Read is independent, everything else (RW, WR, WW) conflicts.
 
 **Stage 6 -- Endpoint suppression** (``_sql_endpoint_suppression.py``,
 invoked from ``_sql_cursor.py``).
-While the original ``cursor.execute()`` runs, a context manager sets
-``_sql_suppress = True`` in thread-local storage and adds the OS thread
-ID to a shared ``_suppress_tids`` set.  This prevents the coarser
-socket-level detection from double-reporting the same operation --
-both in Python (``_report_socket_io`` checks TLS) and in the LD_PRELOAD
-bridge (``_PreloadBridge.listener`` checks the shared set).
+While the original ``cursor.execute()`` runs, an ``EndpointIOSuppression``
+context manager sets the task-aware ``_endpoint_io_suppression_state``
+``ContextVar`` (in ``_io_detection.py``) and adds the OS thread ID to a shared
+``_suppress_tids`` set.  This prevents the coarser socket-level detection from
+double-reporting the same operation --- both in Python (the socket monkey-patch
+checks the ``ContextVar``) and in the ``LD_PRELOAD`` bridge
+(``_PreloadBridge.listener`` checks the shared set).
 
 
 The Refinement Hierarchy

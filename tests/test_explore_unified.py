@@ -330,6 +330,139 @@ def test_workers_tuple_without_count():
     assert isinstance(result, InterleavingResult)
 
 
+def test_single_callable_without_count_raises():
+    """Passing a single callable for workers without count= must raise rather than silently running 1 worker."""
+    with pytest.raises(ValueError, match="count"):
+        frontrun.explore(
+            setup=Counter,
+            workers=Counter.increment,
+            invariant=counter_invariant,
+        )
+
+
+def test_explore_static_overloads_for_sync_and_async(tmp_path):
+    """frontrun.explore() exposes sync/async @overloads so pyright infers InterleavingResult vs Coroutine."""
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+    from typing import get_overloads
+
+    overloads = get_overloads(frontrun.explore)
+    assert len(overloads) >= 2, f"expected sync/async @overloads on frontrun.explore, got {overloads}"
+
+    pyright_bin = Path(sys.executable).parent / "pyright"
+    pyright_cmd = str(pyright_bin) if pyright_bin.is_file() else shutil.which("pyright")
+    if pyright_cmd is None:
+        pytest.skip("pyright not installed in active environment")
+
+    snippet = tmp_path / "check_explore_types.py"
+    snippet.write_text(
+        """\
+import asyncio
+from collections.abc import Coroutine
+from typing import Any, assert_type
+
+import frontrun
+from frontrun.common import InterleavingResult
+
+
+class Counter:
+    def __init__(self) -> None:
+        self.value = 0
+
+    def increment(self) -> None:
+        self.value += 1
+
+    def get_val(self) -> int:
+        return self.value
+
+
+class AsyncCounter:
+    def __init__(self) -> None:
+        self.value = 0
+
+    async def increment(self) -> None:
+        self.value += 1
+
+
+def any_returning(c: Counter) -> Any:
+    return c.value
+
+
+def check_sync() -> None:
+    r1 = frontrun.explore(
+        setup=Counter,
+        workers=Counter.increment,
+        count=2,
+        invariant=lambda c: c.value == 2,
+    )
+    assert_type(r1, InterleavingResult)
+
+    r2 = frontrun.explore(
+        setup=Counter,
+        workers=[Counter.increment, Counter.increment],
+        invariant=lambda c: c.value == 2,
+        trace_packages=("mylib",),
+    )
+    assert_type(r2, InterleavingResult)
+
+    r3 = frontrun.explore(
+        setup=Counter,
+        workers=[lambda c: c.get_val()],
+        invariant=lambda c: c.value == 0,
+    )
+    assert_type(r3, InterleavingResult)
+
+    r4 = frontrun.explore(
+        setup=Counter,
+        workers=any_returning,
+        count=2,
+        invariant=lambda c: c.value == 2,
+    )
+    assert_type(r4, InterleavingResult)
+
+    r5 = frontrun.explore(
+        setup=Counter,
+        workers=Counter.increment,
+        count=2,
+        invariant=lambda c: c.value == 2,
+        execution="process",
+    )
+    assert_type(r5, InterleavingResult)
+
+
+async def check_async() -> None:
+    c1 = frontrun.explore(
+        setup=AsyncCounter,
+        workers=AsyncCounter.increment,
+        count=2,
+        invariant=lambda c: c.value == 2,
+    )
+    r1 = await assert_type(c1, Coroutine[Any, Any, InterleavingResult])
+    assert_type(r1, InterleavingResult)
+
+    c2 = frontrun.explore(
+        setup=AsyncCounter,
+        workers=[AsyncCounter.increment, lambda c: asyncio.sleep(0)],
+        invariant=lambda c: c.value == 2,
+    )
+    r2 = await assert_type(c2, Coroutine[Any, Any, InterleavingResult])
+    assert_type(r2, InterleavingResult)
+""",
+        encoding="utf-8",
+    )
+    repo_root = Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [pyright_cmd, "--pythonpath", sys.executable, str(snippet)],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"pyright failed:\n{proc.stdout}\n{proc.stderr}"
+
+
 # ---------------------------------------------------------------------------
 # (d) AssertionError in invariant → explanation
 # ---------------------------------------------------------------------------

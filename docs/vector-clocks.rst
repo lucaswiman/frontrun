@@ -126,7 +126,7 @@ Each thread in the DPOR engine maintains **two** vector clocks:
      - Purpose
    * - ``dpor_vv``
      - Every scheduling step
-     - Lock acquire, lock release, thread spawn, thread join
+     - Lock acquire (stores on release), thread spawn, thread join
      - Primary race detection for shared-memory accesses. Includes lock
        edges, so accesses protected by the same lock appear ordered (no
        false race).

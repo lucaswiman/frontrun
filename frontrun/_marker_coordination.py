@@ -256,6 +256,7 @@ class ThreadCoordinator:
         self.current_step = 0
         self.lock = real_lock()
         self.condition = real_condition(self.lock)
+        self.condition._frontrun_internal = True  # type: ignore[attr-defined]
         self.completed = False
         self.error: Exception | None = None
         # Execution serialization lock: ensures only one thread runs between

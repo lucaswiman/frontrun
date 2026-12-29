@@ -143,6 +143,7 @@ on its own:
        threads=[_thread_fn, _thread_fn],
        invariant=lambda s: _read_count() == 2,
        max_attempts=50,
+       reproduce_on_failure=5,
        seed=42,
        detect_io=False,    # psycopg2 uses C-level sockets
    )

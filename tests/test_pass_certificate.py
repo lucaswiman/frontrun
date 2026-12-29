@@ -369,3 +369,270 @@ def test_property_holds_true_literal_only_in_certificate_module() -> None:
         "property_holds=True may only be produced by frontrun._certificate.certify_pass; "
         "route these through the chokepoint:\n" + "\n".join(offenders)
     )
+
+
+# ---------------------------------------------------------------------------
+# unified honest exhaustiveness: result.exhausted is always bool (never None)
+# ---------------------------------------------------------------------------
+
+
+class TestUnifiedExhaustedBool:
+    """Every exploration mode reports exhausted as a strict bool (never None)."""
+
+    def test_sync_dpor_unbounded_vs_bounded_and_early_stop(self) -> None:
+        import threading
+
+        class SafeCounter:
+            def __init__(self) -> None:
+                self.lock = threading.Lock()
+                self.value = 0
+
+            def inc(self) -> None:
+                with self.lock:
+                    v = self.value
+                    self.value = v + 1
+
+        unbounded = frontrun.explore(
+            setup=SafeCounter,
+            workers=SafeCounter.inc,
+            count=2,
+            invariant=lambda c: c.value == 2,
+            preemption_bound=None,
+            detect_io=False,
+        )
+        unbounded.assert_holds()
+        assert unbounded.exhausted is True
+
+        bounded = frontrun.explore(
+            setup=SafeCounter,
+            workers=SafeCounter.inc,
+            count=2,
+            invariant=lambda c: c.value == 2,
+            preemption_bound=2,
+            detect_io=False,
+        )
+        bounded.assert_holds()
+        assert bounded.exhausted is False
+
+        capped = frontrun.explore(
+            setup=SafeCounter,
+            workers=SafeCounter.inc,
+            count=2,
+            invariant=lambda c: c.value == 2,
+            preemption_bound=None,
+            max_executions=1,
+            detect_io=False,
+        )
+        capped.assert_holds()
+        assert capped.exhausted is False
+
+        early_fail = frontrun.explore(
+            setup=_Counter,
+            workers=[_unsafe_increment, _unsafe_increment],
+            invariant=lambda c: c.value == 2,
+            preemption_bound=None,
+            stop_on_first=True,
+            detect_io=False,
+            reproduce_on_failure=0,
+        )
+        assert early_fail.property_holds is False
+        assert early_fail.exhausted is False
+
+        full_fail = frontrun.explore(
+            setup=_Counter,
+            workers=[_unsafe_increment, _unsafe_increment],
+            invariant=lambda c: c.value == 2,
+            preemption_bound=None,
+            stop_on_first=False,
+            detect_io=False,
+            reproduce_on_failure=0,
+        )
+        assert full_fail.property_holds is False
+        assert full_fail.exhausted is True
+
+    def test_sync_dpor_deadlock_with_stop_on_first_false_is_not_exhausted(self) -> None:
+        import threading
+
+        class Locks:
+            def __init__(self) -> None:
+                self.a = threading.Lock()
+                self.b = threading.Lock()
+
+        def t0(s: Locks) -> None:
+            with s.a, s.b:
+                pass
+
+        def t1(s: Locks) -> None:
+            with s.b, s.a:
+                pass
+
+        res = frontrun.explore(
+            setup=Locks,
+            workers=[t0, t1],
+            invariant=lambda _s: True,
+            preemption_bound=None,
+            stop_on_first=False,
+            detect_io=False,
+            reproduce_on_failure=0,
+        )
+        assert res.property_holds is False
+        assert res.exhausted is False
+
+    def test_async_dpor_unbounded_vs_bounded_and_early_stop(self) -> None:
+        class AsyncSafe:
+            def __init__(self) -> None:
+                self.lock = asyncio.Lock()
+                self.value = 0
+
+            async def inc(self) -> None:
+                async with self.lock:
+                    v = self.value
+                    await asyncio.sleep(0)
+                    self.value = v + 1
+
+        class AsyncRacy:
+            def __init__(self) -> None:
+                self.value = 0
+
+            async def inc(self) -> None:
+                v = self.value
+                await asyncio.sleep(0)
+                self.value = v + 1
+
+        async def _run() -> None:
+            unbounded = await frontrun.explore(
+                setup=AsyncSafe,
+                workers=AsyncSafe.inc,
+                count=2,
+                invariant=lambda c: c.value == 2,
+                preemption_bound=None,
+                detect_io=False,
+            )
+            unbounded.assert_holds()
+            assert unbounded.exhausted is True
+
+            bounded = await frontrun.explore(
+                setup=AsyncSafe,
+                workers=AsyncSafe.inc,
+                count=2,
+                invariant=lambda c: c.value == 2,
+                preemption_bound=2,
+                detect_io=False,
+            )
+            bounded.assert_holds()
+            assert bounded.exhausted is False
+
+            capped = await frontrun.explore(
+                setup=AsyncSafe,
+                workers=AsyncSafe.inc,
+                count=2,
+                invariant=lambda c: c.value == 2,
+                preemption_bound=None,
+                max_executions=1,
+                detect_io=False,
+            )
+            capped.assert_holds()
+            assert capped.exhausted is False
+
+            early_fail = await frontrun.explore(
+                setup=AsyncRacy,
+                workers=AsyncRacy.inc,
+                count=2,
+                invariant=lambda c: c.value == 2,
+                preemption_bound=None,
+                stop_on_first=True,
+                detect_io=False,
+                reproduce_on_failure=0,
+            )
+            assert early_fail.property_holds is False
+            assert early_fail.exhausted is False
+
+            full_fail = await frontrun.explore(
+                setup=AsyncRacy,
+                workers=AsyncRacy.inc,
+                count=2,
+                invariant=lambda c: c.value == 2,
+                preemption_bound=None,
+                stop_on_first=False,
+                detect_io=False,
+                reproduce_on_failure=0,
+            )
+            assert full_fail.property_holds is False
+            assert full_fail.exhausted is True
+
+        asyncio.run(_run())
+
+    def test_marker_and_random_strategies_report_bool_exhausted(self) -> None:
+        from frontrun.trace_markers import explore_marker_interleavings
+
+        class MarkedCounter:
+            def __init__(self) -> None:
+                self.value = 0
+
+            def inc(self) -> None:
+                v = self.value  # frontrun: read
+                self.value = v + 1  # frontrun: write
+
+        pass_markers = explore_marker_interleavings(
+            setup=MarkedCounter,
+            threads={
+                "t1": (MarkedCounter.inc, ["read", "write"]),
+                "t2": (MarkedCounter.inc, ["read", "write"]),
+            },
+            invariant=lambda c: c.value >= 1,
+        )
+        pass_markers.assert_holds()
+        assert pass_markers.exhausted is True
+
+        early_markers = explore_marker_interleavings(
+            setup=MarkedCounter,
+            threads={
+                "t1": (MarkedCounter.inc, ["read", "write"]),
+                "t2": (MarkedCounter.inc, ["read", "write"]),
+            },
+            invariant=lambda c: c.value == 2,
+            stop_on_first=True,
+        )
+        assert early_markers.property_holds is False
+        assert early_markers.exhausted is False
+
+        full_markers = explore_marker_interleavings(
+            setup=MarkedCounter,
+            threads={
+                "t1": (MarkedCounter.inc, ["read", "write"]),
+                "t2": (MarkedCounter.inc, ["read", "write"]),
+            },
+            invariant=lambda c: c.value == 2,
+            stop_on_first=False,
+        )
+        assert full_markers.property_holds is False
+        assert full_markers.exhausted is True
+
+        rand_sync = frontrun.explore(
+            setup=_Counter,
+            workers=[_safe_noop, _safe_noop],
+            invariant=lambda _c: True,
+            strategy="random",
+            max_attempts=3,
+            seed=0,
+            detect_io=False,
+        )
+        rand_sync.assert_holds()
+        assert rand_sync.exhausted is False
+
+        async def _async_noop(_c: _Counter) -> None:
+            await asyncio.sleep(0)
+
+        rand_async = asyncio.run(
+            frontrun.explore(
+                setup=_Counter,
+                workers=[_async_noop, _async_noop],
+                invariant=lambda _c: True,
+                strategy="random",
+                max_attempts=3,
+                seed=0,
+                detect_io=False,
+            )
+        )
+        rand_async.assert_holds()
+        assert rand_async.exhausted is False

@@ -1,6 +1,6 @@
 """Pass-certificate chokepoint: the only sanctioned producer of ``property_holds=True``.
 
-A pass is a certificate, not a default (see :doc:`docs/design-principles`,
+A pass is a certificate, not a default (see :doc:`design-principles`,
 "Fail closed").  Every exploration strategy routes its "no failure found"
 endpoint through :func:`certify_pass` with the evidence it actually gathered;
 the chokepoint decides between the three verdicts:
@@ -69,15 +69,14 @@ class PassEvidence:
     executions: int
     workers_executed: Sequence[bool]
     degradation_events: Sequence[str] = ()
-    exhausted_claim: bool | None = None
+    exhausted_claim: bool = False
     vacuous_reason: str | None = None
 
 
 def _make_inconclusive(result: InterleavingResult, reason: str) -> InterleavingResult:
     result.property_holds = None
     result.inconclusive_reason = reason
-    if result.exhausted is True:
-        result.exhausted = False
+    result.exhausted = False
     if result.explanation is None:
         result.explanation = reason
     return result
@@ -97,7 +96,11 @@ def certify_pass(*, evidence: PassEvidence, result: InterleavingResult | None = 
     from frontrun.common import InterleavingResult
 
     if result is None:
-        result = InterleavingResult(property_holds=None, num_explored=evidence.executions)
+        result = InterleavingResult(
+            property_holds=None,
+            num_explored=evidence.executions,
+            exhausted=evidence.exhausted_claim,
+        )
     if result.property_holds is not None or result.counterexample is not None or result.failures:
         raise FrontrunInternalError(
             "certify_pass() called on a result that already carries a verdict or failure: "
@@ -112,11 +115,10 @@ def certify_pass(*, evidence: PassEvidence, result: InterleavingResult | None = 
             f"{result.num_explored} were explored"
         )
 
-    # Exhaustiveness is an independent axis: fill in the strategy's claim, or
-    # demote an over-claim, but never upgrade a demotion already on the result.
-    if result.exhausted is None:
-        result.exhausted = evidence.exhausted_claim
-    elif evidence.exhausted_claim is False:
+    # Exhaustiveness is an independent axis: certification can only demote an
+    # over-claim, never upgrade a result that is already False (e.g. truncated
+    # or row-lock-redirected).
+    if not evidence.exhausted_claim:
         result.exhausted = False
 
     if evidence.executions == 0:

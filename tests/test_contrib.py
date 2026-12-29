@@ -202,5 +202,113 @@ def test_dispatch_threads_or_tasks_requires_exactly_one_mode() -> None:
         )
 
 
+def test_dispatch_workers_auto_detects_sync_and_async_with_count() -> None:
+    from frontrun.contrib._shared import dispatch_threads_or_tasks
+
+    sync_calls: list[dict[str, Any]] = []
+    async_calls: list[dict[str, Any]] = []
+
+    def sync_impl(*args: Any, **kwargs: Any) -> str:
+        sync_calls.append(kwargs)
+        return "sync"
+
+    async def async_impl(*args: Any, **kwargs: Any) -> str:
+        async_calls.append(kwargs)
+        return "async"
+
+    def sync_worker(_s: Any) -> None:
+        return None
+
+    async def async_worker(_s: Any) -> None:
+        return None
+
+    assert dispatch_threads_or_tasks(sync_impl, async_impl, setup=object, workers=[sync_worker, sync_worker]) == "sync"
+    assert sync_calls[-1]["threads"] == [sync_worker, sync_worker]
+    assert "workers" not in sync_calls[-1]
+    assert "count" not in sync_calls[-1]
+
+    assert dispatch_threads_or_tasks(sync_impl, async_impl, setup=object, workers=sync_worker, count=3) == "sync"
+    assert sync_calls[-1]["threads"] == [sync_worker, sync_worker, sync_worker]
+
+    res = asyncio.run(dispatch_threads_or_tasks(sync_impl, async_impl, setup=object, workers=async_worker, count=2))
+    assert res == "async"
+    assert async_calls[-1]["tasks"] == [async_worker, async_worker]
+    assert "workers" not in async_calls[-1]
+
+    res2 = asyncio.run(
+        dispatch_threads_or_tasks(sync_impl, async_impl, setup=object, workers=[async_worker, async_worker])
+    )
+    assert res2 == "async"
+    assert async_calls[-1]["tasks"] == [async_worker, async_worker]
+
+
+def test_dispatch_workers_validation_errors() -> None:
+    from frontrun.contrib._shared import dispatch_threads_or_tasks
+
+    def sync_impl(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    async def async_impl(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    def worker(_s: Any) -> None:
+        return None
+
+    with pytest.raises(ValueError, match="count"):
+        dispatch_threads_or_tasks(sync_impl, async_impl, setup=object, workers=worker)
+
+    with pytest.raises(ValueError, match="count"):
+        dispatch_threads_or_tasks(sync_impl, async_impl, setup=object, threads=[worker], count=2)
+
+    with pytest.raises(TypeError, match="requires exactly one"):
+        dispatch_threads_or_tasks(sync_impl, async_impl, setup=object, workers=[worker], threads=[worker])
+
+
+def test_django_and_sqlalchemy_dpor_accept_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    import frontrun.contrib.django as django_mod
+    import frontrun.contrib.sqlalchemy as sa_mod
+
+    sync_dj = MagicMock(return_value="dj_sync")
+    async_dj = AsyncMock(return_value="dj_async")
+    monkeypatch.setattr(django_mod, "_sync_django_dpor", sync_dj)
+    monkeypatch.setattr(django_mod, "async_django_dpor", async_dj)
+
+    sync_sa = MagicMock(return_value="sa_sync")
+    async_sa = AsyncMock(return_value="sa_async")
+    monkeypatch.setattr(sa_mod, "_sync_sqlalchemy_dpor", sync_sa)
+    monkeypatch.setattr(sa_mod, "async_sqlalchemy_dpor", async_sa)
+
+    def sync_w(_s: Any) -> None:
+        return None
+
+    async def async_w(_s: Any) -> None:
+        return None
+
+    assert django_mod.django_dpor(setup=object, workers=sync_w, count=2, invariant=lambda _: True) == "dj_sync"
+    assert sync_dj.call_args.kwargs["threads"] == [sync_w, sync_w]
+
+    assert (
+        asyncio.run(django_mod.django_dpor(setup=object, workers=async_w, count=2, invariant=lambda _: True))
+        == "dj_async"
+    )
+    assert async_dj.await_args.kwargs["tasks"] == [async_w, async_w]
+
+    eng = MagicMock()
+    assert (
+        sa_mod.sqlalchemy_dpor(engine=eng, setup=object, workers=sync_w, count=2, invariant=lambda _: True) == "sa_sync"
+    )
+    assert sync_sa.call_args.kwargs["threads"] == [sync_w, sync_w]
+
+    assert (
+        asyncio.run(
+            sa_mod.sqlalchemy_dpor(engine=eng, setup=object, workers=async_w, count=2, invariant=lambda _: True)
+        )
+        == "sa_async"
+    )
+    assert async_sa.await_args.kwargs["tasks"] == [async_w, async_w]
+
+
 async def _noop() -> None:
     return None

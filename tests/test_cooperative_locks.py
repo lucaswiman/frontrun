@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import _thread
 import math
 import sysconfig
 import threading
@@ -143,10 +142,17 @@ def _explore(lock_factory, acquire_kwargs=None):
     )
 
 
+@pytest.mark.usefixtures("zero_config_locks")
+def test_preimported_threading_trylock_finds_and_replays_lost_wakeup():
+    # Save the public constructor before explore() patches threading for setup.
+    result = _explore(threading.Lock, {"blocking": False})
+    assert result.property_holds is False, "DPOR missed the queue-drainer lost wakeup"
+    assert result.reproduction_successes >= 8
+
+
 @pytest.mark.parametrize(
     ("lock_factory", "acquire_kwargs"),
     [
-        pytest.param(_thread.allocate_lock, {"blocking": False}, id="native-trylock"),
         pytest.param(CooperativeLock, {"blocking": False}, id="cooperative-trylock"),
         pytest.param(threading.Lock, {"blocking": False}, id="patched-threading-trylock"),
         pytest.param(CooperativeLock, {"timeout": 0}, id="lock-zero-timeout"),
