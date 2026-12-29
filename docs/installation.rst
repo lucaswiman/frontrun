@@ -1,7 +1,8 @@
 Installation
 =============
 
-Frontrun requires Python 3.11 or later.
+Frontrun requires Python 3.11 or later. Supported free-threaded builds are
+Python 3.14t and 3.15t.
 
 .. code-block:: bash
 
@@ -66,7 +67,9 @@ CLI can find it.
 Pytest Plugin
 -------------
 
-Installing frontrun registers a pytest plugin via the ``pytest11`` entry point.
+Install ``pytest`` separately with ``pip install pytest`` (and
+``pytest-asyncio`` with ``pytest --asyncio-mode=auto`` for ``async def``
+tests). Installing frontrun registers a pytest plugin via the ``pytest11`` entry point.
 When enabled, the plugin patches ``threading.Lock``, ``threading.RLock``,
 ``queue.Queue``, and related primitives with cooperative versions before pytest
 imports the initial ``conftest.py`` files and test modules.

@@ -37,7 +37,7 @@ With SQL detection enabled, the data flows through six stages:
 are ``read_tables``, ``write_tables``, ``lock_intent``, and ``tx_op``
 (plus ``temporal_clauses``, ``delete_tables``, ``insert_tables``,
 ``statements``, ``opaque``, and the parsed ``ast``).
-All statements go through sqlglot for full AST analysis; string-based
+Install ``frontrun[sql]`` for sqlglot's full AST analysis; string-based
 handling exists only for constructs sqlglot cannot parse (``LOCK TABLE``,
 ``SAVEPOINT``, ``PREPARE``, and similar).  Statements that fail to parse
 entirely or are opaque are reported as a conservative database-wide write
@@ -99,8 +99,8 @@ The Refinement Hierarchy
 
 .. code-block:: text
 
-   Row-level  <  Table-level  <  Endpoint-level
-   (finest)                      (coarsest)
+   Row-level  <  Table-level  <  Database-wide  <  Endpoint-level
+   (finest)                                        (coarsest)
 
 Each layer is a sound refinement of the one below.  Endpoint-level
 treats all SQL to the same host:port as conflicting -- sound but

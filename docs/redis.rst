@@ -15,7 +15,7 @@ Consider two threads operating on the same Redis server.  Thread A executes:
 
 .. code-block:: python
 
-   val = r.get("counter")      # reads key "counter"
+   val = int(r.get("counter")) # reads key "counter"
    r.set("counter", val + 1)   # writes key "counter"
 
 Thread B executes:
@@ -78,17 +78,18 @@ if present) so unknown mutations are never silently dropped.
 (``r.get()``, ``r.set()``, ``r.hset()``, etc.) funnels through.  The wrapper:
 
 1. Calls ``parse_redis_access()`` on the command and arguments.
-2. Suppresses the coarser endpoint-level socket I/O report for this call
-   (via ``EndpointIOSuppression``, backed by a task-aware ``ContextVar`` that
-   the socket monkey-patch checks).
-3. Calls the real ``execute_command()`` to execute the command on Redis.
-4. Reports each read key as a ``"read"`` and each write key as a ``"write"``
+2. Reports each read key as a ``"read"`` and each write key as a ``"write"``
    via the active ``IOReporter`` callback, on resource ID
    ``redis:<key>:db=redis:<host>:<port>/<db>``.
+3. Calls the real ``execute_command()`` with endpoint-level socket reports
+   suppressed when accesses were reported (via ``EndpointIOSuppression``,
+   backed by a task-aware ``ContextVar`` that the socket monkey-patch checks).
 
 The ``:db=`` suffix scopes each key to its server *and* database number, so
-keys on different Redis servers (or different logical databases of the same
-server) are always independent, even if they have the same name.
+ordinary single-key operations on different Redis servers or different logical
+databases of the same server are independent even if they use the same key name.
+Server-wide writes such as ``FLUSHALL`` and unrecognised coarse-fallback
+commands still conflict across databases.
 
 **Stage 3 -- DPOR engine** (same Rust engine as for bytecode and SQL).
 The engine receives ``(thread_id, resource_id, access_kind)`` tuples and tracks
@@ -147,15 +148,12 @@ pipeline execution.
 Transaction support (MULTI/EXEC)
 ----------------------------------
 
-``MULTI``/``EXEC`` blocks are handled as follows:
-
-- ``MULTI`` is flagged as transaction control; no resource is reported.
-- Commands inside the transaction are classified normally and their read/write
-  sets are buffered.
-- ``EXEC`` flushes the buffered sets atomically to the DPOR engine.
-- ``DISCARD`` clears the buffer without reporting.
-
-This mirrors the SQL transaction grouping behaviour (``BEGIN``/``COMMIT``).
+A redis-py transactional pipeline queues commands locally in its command stack,
+then sends them wrapped in ``MULTI`` and ``EXEC`` at ``execute()``.  Frontrun
+reports all queued accesses together inside the pipeline's scheduling envelope.
+A preceding ``WATCH`` runs immediately and reports its watched keys as reads;
+raw ``EXEC`` also re-reports any watched keys so conflicting writes between
+``WATCH`` and ``EXEC`` are explored.
 
 
 Activation
@@ -207,10 +205,13 @@ that can genuinely change the result.
 Command coverage verification
 -------------------------------
 
-The test suite (``tests/test_redis_parsing.py`` and
-``tests/test_redis_parsing_exhaustive.py``) verifies that all core Redis
-commands in ``_COMMAND_KEY_SPECS`` are handled explicitly and that unrecognized
-commands fail closed via the conservative keyspace-write fallback.
+The test suite (``tests/test_redis_parsing.py``,
+``tests/test_redis_parsing_exhaustive.py``, and
+``tests/test_redis_scope_completeness.py``) verifies that all core Redis
+commands in ``_COMMAND_KEY_SPECS`` are handled explicitly, that unrecognized
+commands and failed key extractions fail closed via the conservative
+keyspace-write fallback, and that cross-database and server-wide accesses
+conflict as expected.
 
 This coverage test is run as part of ``make test``.
 

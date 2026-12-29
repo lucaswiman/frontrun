@@ -6,7 +6,6 @@ Common Data Structures
 
 .. automodule:: frontrun.common
    :members:
-   :undoc-members:
    :show-inheritance:
 
 .. autoexception:: frontrun.InconclusiveExploration
@@ -59,6 +58,7 @@ Trace Markers
 
 .. automodule:: frontrun.trace_markers
    :members:
+   :exclude-members: marker_schedule_strategy, all_marker_schedules, explore_marker_interleavings
    :undoc-members:
    :show-inheritance:
 
