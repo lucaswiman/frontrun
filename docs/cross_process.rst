@@ -68,8 +68,8 @@ async interface (including ``count=`` to replicate a worker) and returns the sam
 :class:`~frontrun.common.InterleavingResult` (``property_holds`` /
 ``counterexample`` / ``explanation`` / ``assert_holds``).
 
-Install the ``process`` extra (``pip install frontrun[process]``), which pulls in
-dill for serialising workers. Two differences are inherent to using processes:
+Install the ``process`` extra (``pip install "frontrun[process]"``), which pulls in
+dill for serialising workers and sqlglot for SQL interception. Two differences are inherent to using processes:
 
 * Workers are **serialised with dill**, so closures and lambdas work as well as
   module-level functions (dill handles more than the stdlib pickle that
@@ -173,12 +173,13 @@ callables, it spawns each worker as a real OS process running a
            setup=lambda: reset_counter(db),   # your DB reset helper
            invariant=lambda _state: read_counter(db) == 2,
        )
-       assert not result.ok
+       assert result.ok is False
        assert result.failure_kind == "invariant"
        assert result.failing_schedule is not None
 
-``processes`` is a mapping of label → :class:`~frontrun.Subprocess` (labels are
-preserved in ``result.worker_labels``) or a plain sequence. ``Subprocess(target, args)`` names a
+Pass a mapping of labels to :class:`~frontrun.Subprocess` objects, a plain
+sequence, or a single spec with ``count=N`` (mapping labels are preserved in
+``result.worker_labels``). ``Subprocess(target, args)`` names a
 ``"module:callable"`` and its positional ``args``; the args are passed to the
 child as **JSON through the environment**, so they must be JSON-serialisable
 **and survive a JSON round-trip**: a tuple arrives as a list and a dict with
@@ -209,9 +210,11 @@ that handle is passed to ``invariant(state)``, which checks the state afterwards
      - Meaning
    * - ``ok``
      - ``True`` if at least one interleaving completed and no failure was
-       found, ``False`` for a concrete failure, or ``None`` when no
-       interleaving completed (for example, ``total_timeout`` expired during
-       worker startup).  Treat ``None`` as inconclusive, not as a pass.
+       found, ``False`` for a concrete failure, or ``None`` for an
+       inconclusive run (for example, ``total_timeout`` expired before any
+       interleaving completed, or an execution was incomplete even after
+       earlier interleavings completed).  Treat ``None`` as inconclusive,
+       not as a pass.
    * - ``failure``
      - Human-readable description of the first violation, or ``None``.
    * - ``failure_kind``
@@ -221,6 +224,12 @@ that handle is passed to ``invariant(state)``, which checks the state afterwards
        with ``ok=None``, ``failure_kind=None``, and ``failing_schedule=None``,
        recording the reason in ``truncation`` instead of returning an
        unverified counterexample.
+   * - ``truncation``
+     - Why exploration stopped early, when known, or ``None``. Check this
+       field when ``ok is None`` (for example, ``max_branches`` or
+       ``max_steps_per_run`` truncation, a scheduler timeout, or a redirected
+       row-lock turn). A budget that limits completed runs can also leave
+       ``ok=True`` with ``exhausted=False`` and a truncation message.
    * - ``failing_schedule``
      - The interleaving (a list of worker ids) that triggered the failure. For
        a deadlock this is the schedulable prefix that led into the detected
@@ -315,10 +324,14 @@ Deadlock detection
 ------------------
 
 When workers take row locks (``SELECT ... FOR UPDATE``) in conflicting orders,
-the coordinator's wait-for graph detects the cycle and reports
-``failure_kind == "deadlock"`` --- the same machinery as the in-process DPOR
-path. This needs a store with real row locks (PostgreSQL/MySQL); SQLite has
-none, so the example requires a running Postgres:
+the coordinator checks its wait-for graph for cycles. A cycle with an exact
+schedule reports ``failure_kind == "deadlock"`` (for example under
+``strategy="exhaustive"``, which enumerates lock orders without DPOR
+redirects). Under DPOR, if physical row-lock contention redirects a turn after
+the engine already committed it, the coordinator fails closed with ``ok=None``
+and records the observed cycle in ``result.truncation``. This needs a store
+with real row locks (PostgreSQL/MySQL); SQLite uses a database-wide write lock
+and lacks ``SELECT ... FOR UPDATE``, so the example requires a running Postgres:
 
 .. code-block:: python
 
@@ -377,7 +390,7 @@ performs a racy GET/SET, while the coordinator resets and checks the counter:
            setup=reset_redis_counter,
            invariant=lambda _state: read_redis_counter() == 2,
        )
-       assert not result.ok
+       assert result.ok is False
        assert result.failure_kind == "invariant"
 
 Redis exploration requires ``sqlglot`` (``pip install "frontrun[sql]"``) plus
@@ -425,7 +438,8 @@ or select the marker directly:
 
 .. code-block:: bash
 
-   make test-e2e-3.14                 # only the cross-process e2e tests, 3.14 venv
+   make test-e2e-3.14                 # cross-process e2e tests needing no external services
+   make test-integration-3.14         # includes e2e tests marked integration (Redis/Postgres)
    pytest -m e2e                      # or select the marker directly
 
 The SQLite tests need nothing beyond the standard library. The Redis tests are

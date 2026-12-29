@@ -299,7 +299,7 @@ See the [ORM helpers section of the DPOR guide](docs/dpor_guide.rst) for full sy
 
 ### Redis Key-Level Conflict Detection
 
-DPOR goes beyond coarse socket-level detection for Redis: it intercepts `execute_command()` on redis-py clients, classifies each command as a read or write on specific keys, and reports per-key resource IDs to the engine. Two threads operating on different Redis keys are independent; only operations on the same key (with at least one write) trigger interleaving exploration.
+DPOR goes beyond coarse socket-level detection for Redis: it intercepts `execute_command()` on redis-py clients, classifies each command as a read or write on specific keys, and reports per-key resource IDs to the engine. Ordinary operations on different Redis keys are independent; database-wide commands and commands with unknown scope can conflict across keys.
 
 **Sync DPOR** — Redis patching is active automatically when `detect_io=True` (the default):
 
@@ -374,7 +374,7 @@ The same key-level precision applies to hashes (`HGET`/`HSET`), lists, sets, sor
 
 The approaches above interleave concurrency *within one Python process*. Cross-process exploration extends DPOR to **separate Python processes** that contend on shared *external* state (SQL and Redis). Each worker runs frontrun's SQL/Redis interception and coordinates with a parent over a socket; the Rust DPOR engine drives the search at external-access granularity, pruning equivalent interleavings and detecting cross-worker `SELECT FOR UPDATE` deadlocks.
 
-`frontrun.explore(..., execution="process")` mirrors the threads/async interface (install the `process` extra: `pip install frontrun[process]`). The only differences are inherent to processes: workers are serialised with **dill** (so closures and lambdas work, not just module-level functions), and `setup()` returns a **handle** to the external state (e.g. a SQLite path or DB URL) that is passed to each `worker(state)` and to `invariant(state)`. `setup` and `invariant` run in the coordinator process; workers run in their own spawned processes. It returns the same `InterleavingResult` as threads/async.
+`frontrun.explore(..., execution="process")` mirrors the threads/async interface (install the `process` extra: `pip install "frontrun[process]"`, which pulls in dill and sqlglot). The only differences are inherent to processes: workers are serialised with **dill** (so closures and lambdas work, not just module-level functions), and `setup()` returns a **handle** to the external state (e.g. a SQLite path or DB URL) that is passed to each `worker(state)` and to `invariant(state)`. `setup` and `invariant` run in the coordinator process; workers run in their own spawned processes. It returns the same `InterleavingResult` as threads/async.
 
 This multiprocessing path must be launched from a file-backed `.py` module, not stdin, `python -c`, or a REPL/notebook cell. For those environments, use `explore_processes()` with importable `"module:callable"` targets.
 
@@ -438,7 +438,9 @@ result = frontrun.explore_processes(
     strategy="exhaustive",
     max_iterations=50,
 )
-if not result.ok:
+if result.ok is None:
+    raise RuntimeError(result.truncation or "Inconclusive exploration")
+if result.ok is False:
     raise AssertionError(result.failure)
 ```
 
@@ -469,7 +471,7 @@ def delayed_writer(s):    # a retry/timer firing one virtual second later
 result = frontrun.explore(
     setup=State,
     workers=[rmw_worker, delayed_writer],
-    invariant=lambda s: s.x == 100,
+    invariant=lambda s: s.x in (100, 101),  # either serial order is valid
     clock="explored",
 )
 assert result.property_holds is False  # found: the timer fired inside the RMW window
@@ -639,7 +641,9 @@ Plain `pytest` emits a once-per-process `FrontrunEnvironmentWarning` (a `UserWar
 
 `InterleavingResult` exposes a convenience helper that raises `AssertionError`
 with the race explanation on failure, `InconclusiveExploration` when the verdict
-is inconclusive (`property_holds=None`), and returns `None` silently on success:
+is inconclusive (`property_holds=None`), and returns `None` silently on success.
+When testing that Frontrun finds a known bug, assert `result.property_holds is False`
+so an inconclusive run (`None`) cannot satisfy the assertion:
 
 ```python
 result = frontrun.explore(setup=setup, workers=[thread1, thread2], invariant=invariant)
@@ -655,10 +659,7 @@ result.assert_holds(msg_prefix="transfer race: ")
 ### Running Tests
 
 ```bash
-# Build everything and run tests
-make test-3.11
-
-# Or via the frontrun CLI
-make build-dpor-3.11 build-io
-frontrun .venv-3.11/bin/pytest -v
+make test-3.14              # fast suite
+make test-e2e-3.14          # subprocess tests without external services
+make test-integration-3.14  # integration tests, including Redis and PostgreSQL
 ```

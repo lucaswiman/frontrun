@@ -52,7 +52,7 @@ wrong tool to prove it: the marker executor serializes execution between
 markers, so a thread that blocks on the lock while its peer is paused at a
 marker stalls the schedule (the run fails with a ``TimeoutError`` rather
 than certifying anything). Use DPOR instead — it understands lock blocking
-and explores every meaningfully different interleaving:
+and explores alternative lock acquisition orders:
 
 .. code-block:: python
 
@@ -80,8 +80,8 @@ and explores every meaningfully different interleaving:
 Automatic Race Finding with DPOR
 ----------------------------------
 
-DPOR systematically explores all meaningfully different interleavings.
-No markers needed --- it detects shared-memory conflicts automatically:
+DPOR automatically detects shared-memory conflicts and explores alternative
+orderings without markers:
 
 .. code-block:: python
 
@@ -156,7 +156,7 @@ state in C extensions), but the error traces are less interpretable:
 
    result.assert_holds()
 
-Output:
+Example output (random bytecode schedules can vary across Python versions):
 
 .. code-block:: text
 

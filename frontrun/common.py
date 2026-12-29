@@ -186,6 +186,8 @@ class InterleavingResult:
         sql_anomaly: Classified SQL isolation anomaly (if any SQL I/O events
             were recorded).  A :class:`~frontrun._sql_anomaly.SqlAnomaly`
             instance, or None if the failure did not involve SQL.
+        races_detected: Whether ``error_on_any_race=True`` triggered a
+            failure on unsynchronised accesses.
         exhausted: Whether the search space was fully covered under the
             stated model.  ``True`` only when an exhaustive strategy
             (unbounded DPOR with ``preemption_bound=None``, marker schedule
@@ -196,11 +198,10 @@ class InterleavingResult:
             explorations).
         failure_kind: Structured category of the failure for
             ``execution="process"`` — one of ``"invariant"``,
-            ``"worker_error"``, ``"deadlock"``, ``"timeout"``,
-            ``"nondeterministic"``, ``"step_limit"``, ``"branch_limit"``.
-            ``None`` when the
-            invariant held or for thread/async execution (which encodes the
-            failure in ``explanation`` only).
+            ``"worker_error"``, or ``"deadlock"``.  ``None`` for a pass, an
+            inconclusive run, or thread/async execution (which encodes the
+            failure in ``explanation`` only).  See ``inconclusive_reason``
+            for incomplete process executions.
         inconclusive_reason: Machine-readable cause (and remedy) when
             ``property_holds`` is ``None`` — e.g. "total_timeout=0.01s elapsed
             before any interleaving completed; increase total_timeout".

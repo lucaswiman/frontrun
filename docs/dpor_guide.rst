@@ -44,7 +44,8 @@ Putting the two together:
 1. DPOR picks an interleaving (based on conflict analysis).
 2. ``setup()`` creates fresh state; the threads run under that interleaving.
 3. The invariant checks the final state.
-4. Repeat until all distinct interleavings are covered.
+4. Repeat until the search finishes, a bound is reached, or a failure
+   triggers ``stop_on_first``.
 
 
 What it can and cannot find
@@ -54,7 +55,7 @@ DPOR explores alternative interleavings only where it detects a *conflict*
 --- two threads accessing the same object with at least one write. The
 detection mechanisms are layered from fine-grained to coarse:
 
-**Fine-grained detection (precise, no false conflicts):**
+**Fine-grained detection:**
 
 - Attribute reads and writes (``self.x``, ``obj.field = ...``)
 - Subscript reads and writes (``d[key]``, ``lst[i] = ...``)
@@ -62,13 +63,13 @@ detection mechanisms are layered from fine-grained to coarse:
 - Thread spawn and join
 - **Redis commands** --- ``execute_command()`` is intercepted on redis-py
   clients when ``detect_io=True``, which covers Redis in both sync
-  and async contexts.  Each command is classified as a read or write on
-  specific keys; two threads operating on *different* keys are
-  independent.  See :doc:`redis`.
+  and async contexts.  Frontrun tracks individual keys when it can
+  identify them and falls back to broader scopes for unknown commands.
+  See :doc:`redis`.
 - **SQL statements** --- ``cursor.execute()`` is intercepted at the DBAPI
-  layer.  Statements are parsed to per-table (or per-row) resource IDs; two
-  threads touching *different* tables or rows are independent.  See
-  :doc:`sql-technical-details`.
+  layer.  Install ``frontrun[sql]`` for table and row detection.  When
+  the parser cannot identify the tables, Frontrun conservatively reports a
+  database-wide write.  See :doc:`sql-technical-details`.
 
 **Coarse endpoint-level detection (can cause combinatorial explosion):**
 
@@ -170,14 +171,14 @@ The ``frontrun.explore()`` function is the main entry point:
 ``preemption_bound`` *(default: 2)*
     Maximum number of preemptions (context switches away from a runnable
     thread) per execution. A bound of 2 catches the vast majority of real
-    bugs. Set to ``None`` for unbounded exploration, but be aware that
-    this can be exponentially slower.
+    bugs. Set to ``None`` to remove the preemption limit (other bounds,
+    including ``max_executions``, still apply, and unbounded search can be
+    exponentially slower).
 
 ``stop_on_first`` *(default: True)*
     If ``True``, stop exploring as soon as the first invariant violation
     is found.  Set to ``False`` to continue exploring and collect all
-    failing interleavings.  Use ``False`` when you want an exhaustive
-    census of every distinct race in the program.
+    failing interleavings within the search bounds.
 
 ``max_executions`` *(default: None)*
     Safety cap on total executions. Useful for CI where you want a time
@@ -576,6 +577,7 @@ Python-level attribute accesses.
 
    import asyncio
 
+   import redis
    import redis.asyncio as aioredis
 
    import frontrun
@@ -611,15 +613,17 @@ the classic TOCTOU (check-then-act) race window.
 
 - Any two operations on the *same* key where at least one is a write.
 - Pipeline batches: each command in the pipeline is reported individually.
-- ``MULTI``/``EXEC`` transactions: commands between ``MULTI`` and ``EXEC`` are
-  buffered and reported atomically.
+- Transactional pipelines (``MULTI``/``EXEC``): queued commands are reported
+  together at ``execute()``.
 
 **What is independent (no conflict, no extra interleavings):**
 
 - Two reads on the same key (e.g. two ``GET`` commands).
-- Any operations on *different* keys, even on the same Redis server.
-- Server-level commands (``PING``, ``INFO``, ``CONFIG``, etc.) that carry no
-  key-level semantics.
+- Ordinary single-key operations on *different* keys.
+- Stateless server commands such as ``PING`` and ``INFO``.
+
+Database-wide commands (such as ``FLUSHDB``/``FLUSHALL``) and unrecognised
+commands fall back conservatively and can conflict with operations on any key.
 
 For the full command classification and technical details, see :doc:`redis`.
 
