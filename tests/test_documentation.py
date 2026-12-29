@@ -24,3 +24,8 @@ def test_guide_pages_do_not_collide_with_sphinx_generated_pages() -> None:
     # The HTML builder silently overwrites a guide named search.rst with its search form.
     guides = {path.stem for path in (ROOT / "docs").glob("*.rst")}
     assert not guides.intersection({"search", "genindex", "py-modindex"})
+
+
+def test_package_ships_pep561_py_typed_marker() -> None:
+    assert (ROOT / "frontrun" / "py.typed").is_file()
+
