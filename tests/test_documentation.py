@@ -28,4 +28,3 @@ def test_guide_pages_do_not_collide_with_sphinx_generated_pages() -> None:
 
 def test_package_ships_pep561_py_typed_marker() -> None:
     assert (ROOT / "frontrun" / "py.typed").is_file()
-
